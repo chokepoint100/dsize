@@ -1,10 +1,6 @@
 @echo off
-rem dsize portable launcher. Double-click to scan C:\  or run:  dsize D:\   /  dsize C:\ --load
+rem dsize portable launcher.
+rem Double-click: pick drive(s) from a list.   Or run:  dsize D:\   /  dsize C:\ E:\   /  dsize C:\ --load
 setlocal
-set "PY=%~dp0python\python.exe"
-if "%~1"=="" (
-  "%PY%" -I "%~dp0dsize.py" C:\
-) else (
-  "%PY%" -I "%~dp0dsize.py" %*
-)
+"%~dp0python\python.exe" -I "%~dp0dsize.py" %*
 if errorlevel 1 pause

@@ -3,7 +3,9 @@ r"""
 dsize.py - lightweight TreeSize-style disk auditor (stdlib only, Python 3.9+).
 
 Usage:
+    python dsize.py                pick drive(s) from a list of connected drives
     python dsize.py C:\            scan a drive/folder, then open the browser
+    python dsize.py C:\ D:\        scan several drives (switch with 'drive D')
     python dsize.py C:\ --load     reopen the last saved scan without rescanning
     python dsize.py C:\ --min 5    keep files >= 5 MB in the file index (default 10)
 
@@ -24,7 +26,7 @@ import stat
 import sys
 import time
 
-VERSION = "1.1"
+VERSION = "1.2"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -506,8 +508,15 @@ def recycle(path):
 class Browser(cmd.Cmd):
     intro = None
 
-    def __init__(self, root, sc, cache_file=None):
+    def __init__(self, root, sc, cache_file=None, min_mb=None):
         cmd.Cmd.__init__(self)
+        self.min_mb = min_mb
+        self.scans = {}               # this session's scans: normcase(root) -> (root, sc, cache_file)
+        self.drive_list = None
+        self._switch(root, sc, cache_file)
+
+    def _switch(self, root, sc, cache_file):
+        self.scans[os.path.normcase(sc.root)] = (root, sc, cache_file)
         self.top_node = self.cur = root
         self.sc = sc
         self.cache_file = cache_file
@@ -515,6 +524,54 @@ class Browser(cmd.Cmd):
         self.last_list = []
         self.last_rows = (None, [])   # (description, [(type, size, mtime, path)])
         self.set_prompt()
+
+    def _show_new(self):
+        print()
+        self.do_info("")
+        print()
+        self.do_ls("")
+
+    # --- drives ---
+    def do_drives(self, arg):
+        """drives       list connected drives with size, free space and saved scans"""
+        self.drive_list = list_drives()
+        show_drives(self.drive_list, self.sc.root)
+        print("%sSwitch with:  drive <#|letter|path>   e.g.  drive 2   drive D   drive E:\\Photos   (add --rescan to rescan)%s"
+              % (C["d"], C["x"]))
+
+    def do_drive(self, arg):
+        """drive <#|letter|path> [--rescan]   switch to another drive or folder (no argument: list drives)
+                 Uses this session's scan or the saved one (asks first); otherwise scans it."""
+        args = arg.split()
+        rescan = "--rescan" in args
+        arg = " ".join(a for a in args if a != "--rescan")
+        if not arg.strip():
+            return self.do_drives("")
+        targets = parse_drive_choice(arg, self.drive_list or list_drives())
+        if len(targets) != 1:
+            print("Pick one drive at a time here (all drives you scan stay available).")
+            return
+        path = norm_root(targets[0])
+        if not os.path.isdir(path):
+            print("%s is not available." % path)
+            return
+        key = os.path.normcase(path)
+        if key in self.scans and not rescan:
+            self._switch(*self.scans[key])
+        else:
+            cp = cache_path(path)
+            load = False
+            if os.path.exists(cp) and not rescan:
+                ans = input("Saved scan of %s from %s. Use it?  Enter = use it, r = rescan: "
+                            % (path, time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(cp)))))
+                load = ans.strip().lower() not in ("r", "n", "no", "rescan")
+            self._switch(*open_scan(path, load, self.min_mb))
+        self._show_new()
+
+    def do_rescan(self, arg):
+        """rescan       scan the current drive/folder again (the old scan is kept for diff)"""
+        self._switch(*open_scan(self.sc.root, False, self.min_mb))
+        self._show_new()
 
     def set_prompt(self):
         self.prompt = "%s%s%s [%s] > " % (C["c"], self.cur.path(), C["x"], hs(self.cur.size))
@@ -1117,6 +1174,7 @@ class Browser(cmd.Cmd):
         if arg:
             return cmd.Cmd.do_help(self, arg)
         print("dsize %s - TreeSize-style disk auditor" % VERSION)
+        print("%sDrives  %s  drives | drive <#|letter|path> [--rescan] | rescan" % (C["b"], C["x"]))
         print("%sNavigate%s  ls [n] | cd <#|name|path|..|/> | up | tree [depth] [minGB] | open" % (C["b"], C["x"]))
         print("%sAnalyse %s  top [n] | old [years] [n] | find <pattern> | ext | age | hogs | info | diff [n]" % (C["b"], C["x"]))
         print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [file.csv]" % (C["b"], C["x"]))
@@ -1146,43 +1204,188 @@ def save_cache(cp, root, sc, rotate=True):
         print("(could not save scan cache: %s)" % ex)
 
 
+DRIVE_KINDS = {2: "USB/removable", 3: "local disk", 4: "network", 5: "CD/DVD", 6: "RAM disk"}
+
+
+def list_drives():
+    """[(root, kind, label, DiskUsage or None)] for every connected drive."""
+    if not IS_WIN:
+        try:
+            du = DiskUsage(*shutil.disk_usage("/"))
+        except OSError:
+            du = None
+        return [("/", "local disk", "", du)]
+    import ctypes
+    k = ctypes.windll.kernel32
+    k.SetErrorMode(1)    # SEM_FAILCRITICALERRORS: no "insert a disk" pop-ups for empty card readers/DVD drives
+    mask = k.GetLogicalDrives()
+    out = []
+    for i in range(26):
+        if not (mask >> i) & 1:
+            continue
+        root = "%s:\\" % chr(65 + i)
+        t = k.GetDriveTypeW(root)
+        if t < 2:
+            continue
+        label = ctypes.create_unicode_buffer(261)
+        if not k.GetVolumeInformationW(root, label, 261, None, None, None, None, 0):
+            label.value = ""
+        try:
+            du = DiskUsage(*shutil.disk_usage(root))
+        except OSError:
+            du = None
+        out.append((root, DRIVE_KINDS.get(t, "drive"), label.value, du))
+    return out
+
+
+def show_drives(drives, current=None):
+    print("%s    #  Drive  %-20s %-13s %9s %9s %9s  %-20s %s%s" % (C["b"], "Label", "Type", "Size", "Used", "Free",
+                                                                   "", "Saved scan", C["x"]))
+    for i, (root, kind, label, du) in enumerate(drives, 1):
+        cp = cache_path(root)
+        saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(cp))) if os.path.exists(cp) else "-"
+        mark = "*" if current and os.path.normcase(root) == os.path.normcase(current) else " "
+        if du:
+            frac = du.used / float(du.total or 1)
+            col = C["r"] if frac > 0.9 else C["y"] if frac > 0.75 else ""
+            print("%s  %s%2d  %-5s  %-20s %-13s %9s %9s %9s  %s %3.0f%%  %s%s" % (
+                col, mark, i, root, label[:20], kind, hs(du.total), hs(du.used), hs(du.free), bar(frac, 15),
+                frac * 100, saved, C["x"]))
+        else:
+            print("%s  %s%2d  %-5s  %-20s %-13s  (not ready - no disk inserted or no access)%s" % (
+                C["d"], mark, i, root, label[:20], kind, C["x"]))
+    if current:
+        print("%s  * = the drive you are looking at%s" % (C["d"], C["x"]))
+
+
+def parse_drive_choice(text, drives):
+    """'1 3', 'C D', 'c: e:', 'all' or a folder path -> list of paths. Raises ValueError."""
+    text = text.strip().strip('"')
+    if not text:
+        raise ValueError("Nothing chosen.")
+    out = []
+    for tok in text.replace(",", " ").split():
+        letter = tok.rstrip("\\/:")
+        if tok.lower() == "all":
+            out += [d[0] for d in drives if d[3]]
+        elif tok.isdigit():
+            i = int(tok)
+            if not 1 <= i <= len(drives):
+                raise ValueError("There is no drive number %d (1-%d)." % (i, len(drives)))
+            if not drives[i - 1][3]:
+                raise ValueError("%s is not ready (no disk inserted or no access)." % drives[i - 1][0])
+            out.append(drives[i - 1][0])
+        elif len(letter) == 1 and letter.isalpha() and len(tok) <= 3:
+            hit = next((d for d in drives if d[0][0].upper() == letter.upper()), None)
+            if hit is None:
+                raise ValueError("No drive %s: is connected." % letter.upper())
+            if not hit[3]:
+                raise ValueError("%s is not ready (no disk inserted or no access)." % hit[0])
+            out.append(hit[0])
+        else:
+            p = norm_root(text)
+            if os.path.isdir(p):
+                return [p]
+            raise ValueError("'%s' is not a drive number, a drive letter or an existing folder." % text)
+    seen, uniq = set(), []
+    for p in out:
+        if os.path.normcase(p) not in seen:
+            seen.add(os.path.normcase(p))
+            uniq.append(p)
+    return uniq
+
+
+def pick_start(load=False):
+    """Ask which drive(s) to scan. Returns [(path, load)]; empty list = quit."""
+    drives = list_drives()
+    ready = [d[0] for d in drives if d[3]]
+    default = next((r for r in ready if r.upper().startswith("C:")), ready[0] if ready else None)
+    print("%sConnected drives%s" % (C["b"], C["x"]))
+    show_drives(drives)
+    while True:
+        try:
+            ans = input("\nScan which?  number(s) or letter(s), e.g.  1   or  C D   or  all   - or a folder path\n"
+                        "(Enter = %s, q = quit) > " % (default or "-"))
+        except (EOFError, KeyboardInterrupt):
+            return []
+        if ans.strip().lower() in ("q", "quit", "exit"):
+            return []
+        try:
+            if ans.strip():
+                chosen = parse_drive_choice(ans, drives)
+            elif default:
+                chosen = [default]
+            else:
+                raise ValueError("No drive is ready.")
+            break
+        except ValueError as ex:
+            print(ex)
+    saved = [p for p in chosen if os.path.exists(cache_path(p))]
+    if saved and not load:
+        try:
+            ans = input("Saved scans exist for %s.\nUse them instead of scanning again?  y = use saved, Enter = scan now: "
+                        % ", ".join("%s (%s)" % (norm_root(p), fd(os.path.getmtime(cache_path(p)))) for p in saved))
+        except (EOFError, KeyboardInterrupt):
+            return []
+        load = ans.strip().lower() in ("y", "yes")
+    return [(p, load) for p in chosen]
+
+
+def open_scan(path, load, min_mb):
+    """Load the saved scan (if asked and present) or scan now. Returns (root, sc, cache_file).
+    Ctrl+C during a scan raises KeyboardInterrupt."""
+    cp = cache_path(path)
+    if load and os.path.exists(cp):
+        with open(cp, "rb") as f:
+            root, sc = pickle.load(f)
+        print("Loaded scan of %s from %s" % (sc.root, time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(cp)))))
+        if min_mb is not None and min_mb * 1024 * 1024 != sc.min_bytes:
+            print("%sNote: this scan indexed files >= %s; --min only applies to a new scan.%s"
+                  % (C["y"], hs(sc.min_bytes), C["x"]))
+        return root, sc, cp
+    if load:
+        print("No saved scan of %s yet - scanning now." % norm_root(path))
+    print("Scanning %s  (read-only, Ctrl+C to stop)" % norm_root(path))
+    sc = Scanner(path, 10 if min_mb is None else min_mb)
+    root = sc.scan()
+    save_cache(cp, root, sc)
+    return root, sc, cp
+
+
 def main():
     ap = argparse.ArgumentParser(description="Lightweight TreeSize-style disk auditor.")
-    ap.add_argument("path", nargs="?", default="C:\\" if IS_WIN else "/")
-    ap.add_argument("--load", action="store_true", help="reuse the last saved scan of this path")
+    ap.add_argument("path", nargs="*", help="drive(s) or folder(s) to scan; leave out to pick from a list")
+    ap.add_argument("--load", action="store_true", help="reuse the last saved scan instead of rescanning")
     ap.add_argument("--min", type=float, default=None, help="index files >= this many MB (default 10)")
     a = ap.parse_args()
 
     sys.setrecursionlimit(10000)
-    cp = cache_path(a.path)
-    if a.load and os.path.exists(cp):
-        with open(cp, "rb") as f:
-            root, sc = pickle.load(f)
-        print("Loaded scan from %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(cp))))
-        if a.min is not None and a.min * 1024 * 1024 != sc.min_bytes:
-            print("%sNote: this scan indexed files >= %s; --min only applies to a new scan.%s"
-                  % (C["y"], hs(sc.min_bytes), C["x"]))
-    else:
-        if a.load:
-            print("No saved scan of %s yet - scanning now." % norm_root(a.path))
-        if IS_WIN:
-            try:
-                import ctypes
-                if not ctypes.windll.shell32.IsUserAnAdmin():
-                    print("%sTip: run the terminal as Administrator for a complete scan.%s" % (C["y"], C["x"]))
-            except Exception:
-                pass
-        print("Scanning %s  (read-only, Ctrl+C to stop)" % norm_root(a.path))
-        sc = Scanner(a.path, 10 if a.min is None else a.min)
+    print("%sdsize %s%s - disk space auditor" % (C["b"], VERSION, C["x"]))
+    if IS_WIN:
         try:
-            root = sc.scan()
+            import ctypes
+            if not ctypes.windll.shell32.IsUserAnAdmin():
+                print("%sTip: run as Administrator (dsize-admin.cmd) for a complete scan.%s" % (C["y"], C["x"]))
+        except Exception:
+            pass
+    picks = [(p, a.load) for p in a.path] if a.path else pick_start(a.load)
+    opened = []
+    for p, load in picks:
+        try:
+            opened.append(open_scan(p, load, a.min))
         except KeyboardInterrupt:
             print("\nStopped.")
-            return
-        save_cache(cp, root, sc)
-    b = Browser(root, sc, cp)
+            break
+    if not opened:
+        return
+    b = Browser(*opened[0], min_mb=a.min)
+    for root, sc, cp in opened[1:]:
+        b.scans[os.path.normcase(sc.root)] = (root, sc, cp)
     print()
     b.do_info("")
+    if len(opened) > 1:
+        print("\n%sScanned: %s. Showing %s - switch with:  drive <letter>   (drives lists them all)%s"
+              % (C["g"], ", ".join(o[1].root for o in opened), opened[0][1].root, C["x"]))
     print("\nType 'help' for commands.\n")
     b.do_ls("")
     try:

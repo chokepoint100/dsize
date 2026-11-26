@@ -1,18 +1,30 @@
-dsize 1.1 - portable disk auditor for Windows
+dsize 1.2 - portable disk auditor for Windows
 =============================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
 
 START
-  Double-click dsize-admin.cmd   scan C:\ as Administrator (most complete)
-  Double-click dsize.cmd         scan C:\ without admin rights
-  From a terminal in this folder:
-    dsize D:\                    scan another drive or folder
+  Double-click dsize-admin.cmd   run as Administrator (most complete scan)
+  Double-click dsize.cmd         run without admin rights
+  Both show every connected drive (size, used, free, last scan) and ask which to scan:
+    1         drive number 1
+    C E       drives C: and E: (letters or numbers, several allowed)
+    all       every drive that is ready
+    D:\Photos a single folder
+    Enter     C:
+  If a drive was scanned before, you can reuse that scan instead of waiting.
+
+  From a terminal in this folder you can skip the list:
+    dsize D:\                    scan one drive or folder
+    dsize C:\ E:\                scan several
     dsize C:\ --load             reopen the last scan without rescanning
     dsize C:\ --min 5            index files >= 5 MB (default 10)
 
 Inside dsize type  help . Main commands:
+  drives        list connected drives again
+  drive E       switch to drive E (or: drive 3, drive E:\Photos); add --rescan to rescan
+  rescan        scan the current drive again (old scan is kept for diff)
   ls, cd <#>, up, tree, top, old, find *.iso, ext, age, hogs, info
   diff          what grew or shrank since the previous scan of the same drive
   print [name]  save the last list as a .csv + a .txt checklist (Documents\dsize_reports)
