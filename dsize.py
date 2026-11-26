@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""
-dsize.py - lightweight TreeSize-style disk auditor (read-only, stdlib only).
+r"""
+dsize.py - lightweight TreeSize-style disk auditor (stdlib only, Python 3.9+).
 
 Usage:
     python dsize.py C:\            scan a drive/folder, then open the browser
     python dsize.py C:\ --load     reopen the last saved scan without rescanning
     python dsize.py C:\ --min 5    keep files >= 5 MB in the file index (default 10)
 
-Inside the browser type 'help'. This tool NEVER deletes or changes anything.
+Inside the browser type 'help'. Scanning is read-only. Files are only moved or
+deleted by the 'move' and 'delete' commands, after you type a confirmation.
 """
 import argparse
 import cmd
+import collections
 import csv
 import fnmatch
+import glob
 import heapq
 import os
 import pickle
@@ -21,14 +24,32 @@ import stat
 import sys
 import time
 
-REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+VERSION = "1.1"
+IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
+DiskUsage = collections.namedtuple("DiskUsage", "total used free")   # shutil's own type can't be pickled
 AGE_BUCKETS = [(1, "< 1 year"), (2, "1-2 years"), (3, "2-3 years"), (5, "3-5 years"), (99, "5+ years")]
 
+# Windows file attributes and reparse tags
+REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+ATTR_SYSTEM = 0x4
+ATTR_SPARSE = 0x200
+ATTR_COMPRESSED = 0x800
+ATTR_OFFLINE = 0x1000
+ATTR_RECALL_ON_DATA = 0x400000           # OneDrive "online-only" files
+CLOUD_ATTRS = ATTR_OFFLINE | ATTR_RECALL_ON_DATA
+TAG_MOUNT_POINT = 0xA0000003             # junctions and mounted volumes
+TAG_SYMLINK = 0xA000000C
+TAG_WOF = 0x80000017                     # CompactOS / WOF-compressed files
+
 # ---------- pretty output ----------
-if os.name == "nt":
+if IS_WIN:
     os.system("")  # enables ANSI colours in Windows terminals
+try:
+    sys.stdout.reconfigure(errors="replace")   # never crash on characters the console/pipe can't show
+except Exception:
+    pass
 C = {"b": "\033[1m", "c": "\033[36m", "y": "\033[33m", "g": "\033[32m", "r": "\033[31m", "d": "\033[2m", "x": "\033[0m"}
 
 
@@ -38,6 +59,28 @@ def hs(n):
         if abs(n) < 1024 or unit == "TB":
             return ("%.0f %s" if unit == "B" else "%.1f %s") % (n, unit)
         n /= 1024.0
+
+
+def hsd(n):
+    """Signed size for differences."""
+    return ("+" if n > 0 else "-" if n < 0 else " ") + hs(abs(n))
+
+
+def fd(mt, empty=""):
+    """Safe date: Windows localtime() fails on dates before 1970 or after 3000."""
+    if not mt:
+        return empty
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(mt))
+    except (OSError, OverflowError, ValueError):
+        return "????-??-??"
+
+
+def hms(sec):
+    sec = int(sec)
+    h, r = divmod(sec, 3600)
+    m, s = divmod(r, 60)
+    return "%d:%02d:%02d" % (h, m, s) if h else "%02d:%02d" % (m, s)
 
 
 def bar(frac, width=20):
@@ -52,6 +95,95 @@ def age_label(mtime):
         if yrs < limit:
             return label
     return AGE_BUCKETS[-1][1]
+
+
+# ---------- paths ----------
+def lp(p):
+    """Long-path form (\\\\?\\) so Windows APIs accept paths over 260 characters."""
+    if not IS_WIN or p.startswith("\\\\?\\"):
+        return p
+    p = os.path.abspath(p)
+    if p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + p[2:]
+    return "\\\\?\\" + p
+
+
+def disp(p):
+    """Strip the long-path prefix for display."""
+    if p.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + p[8:]
+    if p.startswith("\\\\?\\"):
+        return p[4:]
+    return p
+
+
+def norm_root(p):
+    p = p.strip().strip('"')          # Windows turns "D:\My Stuff\" into D:\My Stuff"
+    if IS_WIN and len(p) == 2 and p[1] == ":":
+        p += "\\"                     # "D:" would mean "current folder on D:"
+    return os.path.abspath(p)
+
+
+def documents_dir():
+    """Real Documents folder (it moves to OneDrive\\Documents when OneDrive backs it up)."""
+    if IS_WIN:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+                d = os.path.expandvars(winreg.QueryValueEx(k, "Personal")[0])
+            if os.path.isdir(d):
+                return d
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Documents")
+
+
+def reports_dir():
+    d = os.path.join(documents_dir(), "dsize_reports")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def data_dir():
+    d = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "dsize")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def log_action(action, size, path, result):
+    try:
+        with open(os.path.join(data_dir(), "actions.log"), "a", encoding="utf-8") as f:
+            f.write("%s\t%s\t%d\t%s\t%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), action, size, path, result))
+    except OSError:
+        pass
+
+
+_gcfs = None
+
+
+def disk_size(path, fallback):
+    """Real on-disk size of a compressed/sparse file (GetCompressedFileSizeW)."""
+    global _gcfs
+    if not IS_WIN or _gcfs is False:
+        return fallback
+    try:
+        if _gcfs is None:
+            import ctypes
+            from ctypes import wintypes
+            f = ctypes.WinDLL("kernel32", use_last_error=True).GetCompressedFileSizeW
+            f.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+            f.restype = wintypes.DWORD
+            _gcfs = (ctypes, wintypes, f)
+        ctypes, wintypes, f = _gcfs
+        hi = wintypes.DWORD(0)
+        lo = f(path, ctypes.byref(hi))
+        if lo == 0xFFFFFFFF and ctypes.get_last_error():
+            return fallback
+        return (hi.value << 32) + lo
+    except Exception:
+        _gcfs = False
+        return fallback
 
 
 # ---------- data model ----------
@@ -72,14 +204,47 @@ class Node(object):
         while n is not None:
             parts.append(n.name)
             n = n.parent
-        p = os.sep.join(reversed(parts))
-        return p if not p.endswith(":") else p + os.sep
+        parts.reverse()
+        head = parts[0]
+        if len(parts) == 1:
+            return head + os.sep if head.endswith(":") else head
+        if not head.endswith(("\\", "/")):
+            head += os.sep
+        return head + os.sep.join(parts[1:])
+
+
+def child_ci(node, name):
+    """Child folder by name, ignoring case (Windows names are case-insensitive)."""
+    if node is None:
+        return None
+    hit = node.children.get(name)
+    if hit is None:
+        low = name.lower()
+        hit = next((v for k, v in node.children.items() if k.lower() == low), None)
+    return hit
+
+
+def find_node(top, p):
+    """Node for an absolute path inside the scanned tree, or None."""
+    p = os.path.normcase(os.path.normpath(p)).rstrip("\\/")
+    rootp = os.path.normcase(top.path()).rstrip("\\/")
+    if p == rootp:
+        return top
+    if not p.startswith(rootp + os.sep):
+        return None
+    n = top
+    for part in p[len(rootp) + 1:].split(os.sep):
+        n = child_ci(n, part)
+        if n is None:
+            return None
+    return n
 
 
 # ---------- scanner ----------
 class Scanner(object):
     def __init__(self, root, min_mb=10):
-        self.root = os.path.abspath(root)
+        self.root = norm_root(root)
+        self.min_mb = min_mb
         self.min_bytes = min_mb * 1024 * 1024
         self.big = []          # list of (size, mtime, path) for files >= min_bytes
         self.ext = {}          # ext -> [bytes, count]
@@ -89,8 +254,13 @@ class Scanner(object):
         self.scanned_bytes = 0
         self.scanned_files = 0
         self.scanned_dirs = 0
+        self.cloud_bytes = self.cloud_files = 0     # online-only files: no local space
+        self.hardlink_bytes = 0                     # WinSxS files shared with System32
+        self.compress_saved = 0                     # logical minus on-disk size
+        self.changes = []                           # (action, size, path) done after the scan
+        self.scanned_at = time.time()
         try:
-            du = shutil.disk_usage(self.root)
+            du = DiskUsage(*shutil.disk_usage(self.root))
             # if scanning a whole drive, "used" is the best progress target
             self.target = du.used if os.path.splitdrive(self.root)[1] in ("\\", "/", "") else 0
             self.disk = du
@@ -110,7 +280,7 @@ class Scanner(object):
             frac = self.scanned_bytes / float(self.target)
             eta = (el / frac - el) if 0.02 < frac < 1 else 0
             head = "%s %5.1f%%  %s / %s  ETA %s" % (bar(frac), min(frac, 1) * 100, hs(self.scanned_bytes),
-                                                    hs(self.target), time.strftime("%M:%S", time.gmtime(eta)) if eta else "--:--")
+                                                    hs(self.target), hms(eta) if eta else "--:--")
         else:
             head = "%s  %s" % ("scanning", hs(self.scanned_bytes))
         line = "%s | %s files %.0f/s | %s" % (head, "{:,}".format(self.scanned_files), rate, current)
@@ -119,14 +289,27 @@ class Scanner(object):
         sys.stdout.write("\r" + line.ljust(cols - 1))
         sys.stdout.flush()
 
+    @staticmethod
+    def is_link(e, attrs, tag):
+        """Symlinks and junctions are skipped (no double counting). Other reparse
+        points - OneDrive files, dedup, CompactOS - are real data and are counted."""
+        if e.is_symlink():
+            return True
+        if not attrs & REPARSE:
+            return False
+        if not tag:                      # no tag info available: only skip folders
+            return e.is_dir(follow_symlinks=False)
+        return tag in (TAG_MOUNT_POINT, TAG_SYMLINK)
+
     def scan(self):
         self.started = time.time()
         name = self.root.rstrip("\\/") or self.root
         root = Node(name)
-        stack = [(self.root, root)]
+        winsxs = os.path.normcase(os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "WinSxS")) if IS_WIN else None
+        stack = [(lp(self.root), root, False)]
         min_b, big, ext, age = self.min_bytes, self.big, self.ext, self.age
         while stack:
-            path, node = stack.pop()
+            path, node, hardlinks = stack.pop()
             self.scanned_dirs += 1
             try:
                 it = os.scandir(path)
@@ -138,36 +321,55 @@ class Scanner(object):
                     try:
                         st = e.stat(follow_symlinks=False)
                         attrs = getattr(st, "st_file_attributes", 0)
-                        if e.is_symlink() or (attrs & REPARSE):
-                            self.skipped_links += 1   # junctions/symlinks: avoid double counting
+                        tag = getattr(st, "st_reparse_tag", None)
+                        if self.is_link(e, attrs, tag):
+                            self.skipped_links += 1
                             continue
                         if e.is_dir(follow_symlinks=False):
                             child = Node(e.name, node)
                             node.children[e.name] = child
-                            stack.append((e.path, child))
+                            hl = hardlinks or (winsxs is not None and os.path.normcase(disp(e.path)) == winsxs)
+                            stack.append((e.path, child, hl))
+                            continue
+                        sz, mt = st.st_size, st.st_mtime
+                        if attrs & CLOUD_ATTRS:
+                            self.cloud_bytes += sz
+                            self.cloud_files += 1
+                            continue
+                        if attrs & (ATTR_SPARSE | ATTR_COMPRESSED) or tag == TAG_WOF:
+                            real = disk_size(e.path, sz)
+                            if real < sz:
+                                self.compress_saved += sz - real
+                                sz = real
+                        if hardlinks:
+                            # WinSxS: files hard-linked into System32 are counted once, there
+                            try:
+                                if os.lstat(e.path).st_nlink > 1:
+                                    self.hardlink_bytes += sz
+                                    continue
+                            except OSError:
+                                pass
+                        node.own += sz
+                        node.files += 1
+                        if mt > node.newest:
+                            node.newest = mt
+                        self.scanned_bytes += sz
+                        self.scanned_files += 1
+                        x = os.path.splitext(e.name)[1].lower() or "(none)"
+                        rec = ext.get(x)
+                        if rec is None:
+                            ext[x] = [sz, 1]
                         else:
-                            sz, mt = st.st_size, st.st_mtime
-                            node.own += sz
-                            node.files += 1
-                            if mt > node.newest:
-                                node.newest = mt
-                            self.scanned_bytes += sz
-                            self.scanned_files += 1
-                            x = os.path.splitext(e.name)[1].lower() or "(none)"
-                            rec = ext.get(x)
-                            if rec is None:
-                                ext[x] = [sz, 1]
-                            else:
-                                rec[0] += sz
-                                rec[1] += 1
-                            a = age[age_label(mt)]
-                            a[0] += sz
-                            a[1] += 1
-                            if sz >= min_b:
-                                big.append((sz, mt, e.path))
+                            rec[0] += sz
+                            rec[1] += 1
+                        a = age[age_label(mt)]
+                        a[0] += sz
+                        a[1] += 1
+                        if sz >= min_b:
+                            big.append((sz, mt, disp(e.path)))
                     except OSError:
                         self.errors += 1
-            self.progress(path)
+            self.progress(disp(path))
         self.progress("finalising...", final=True)
         self._rollup(root)
         self.elapsed = time.time() - self.started
@@ -191,14 +393,125 @@ class Scanner(object):
                     n.parent.newest = n.newest
 
 
+# ---------- safety rules for move/delete ----------
+WIN_TOP_BLOCK = {
+    "windows": "Windows system folder",
+    "program files": "installed programs - uninstall via Settings > Apps",
+    "program files (x86)": "installed programs - uninstall via Settings > Apps",
+    "windows.old": "previous Windows - remove via Disk Cleanup",
+    "$recycle.bin": "Recycle Bin - empty it instead",
+    "system volume information": "restore points - manage in System Protection",
+    "recovery": "recovery partition files",
+    "boot": "boot files",
+    "$winreagent": "Windows update files",
+    "$windows.~bt": "Windows upgrade files - remove via Disk Cleanup",
+    "$windows.~ws": "Windows upgrade files - remove via Disk Cleanup",
+    "pagefile.sys": "page file - change in System > Advanced > Performance",
+    "hiberfil.sys": "hibernation file - use: powercfg /h off",
+    "swapfile.sys": "swap file - managed by Windows",
+    "bootmgr": "boot file",
+}
+USER_DIR_BLOCK = {"appdata", "appdata\\local", "appdata\\roaming", "appdata\\locallow", "documents", "desktop",
+                  "downloads", "pictures", "music", "videos", "onedrive", "favorites", "contacts", "saved games"}
+UNIX_BLOCK = {"bin", "boot", "dev", "etc", "lib", "lib64", "proc", "sbin", "sys", "usr", "var"}
+
+
+def protected_reason(path):
+    """Why a path must never be moved/deleted by dsize, or None if allowed."""
+    p = os.path.normcase(os.path.abspath(disp(path))).rstrip("\\/")
+    drive, rest = os.path.splitdrive(p)
+    parts = [x for x in rest.split(os.sep) if x]
+    if not parts:
+        return "drive root"
+    if IS_WIN:
+        first = parts[0]
+        if first in WIN_TOP_BLOCK:
+            return WIN_TOP_BLOCK[first]
+        if first == "programdata" and (len(parts) == 1 or parts[1] in ("microsoft", "package cache", "regid.1991-06.com.microsoft")):
+            return "shared Windows/installer data - use Disk Cleanup or the program's uninstaller"
+        if first == "users":
+            if len(parts) <= 2:
+                return "user profile folder"
+            if "\\".join(parts[2:]) in USER_DIR_BLOCK:
+                return "a main user folder - pick items inside it instead"
+            if parts[2:4] == ["appdata", "local"] and len(parts) >= 5 and parts[4] == "microsoft" and len(parts) <= 6:
+                return "Windows app data"
+        try:
+            if os.lstat(lp(p)).st_file_attributes & ATTR_SYSTEM:
+                return "marked as a system file"
+        except (OSError, AttributeError):
+            pass
+    else:
+        if parts[0] in UNIX_BLOCK or (parts[0] == "home" and len(parts) <= 2):
+            return "system or home folder"
+    here = os.path.normcase(os.path.dirname(os.path.abspath(sys.argv[0] or __file__)))
+    if here == p or here.startswith(p + os.sep):
+        return "dsize's own folder"
+    return None
+
+
+def parse_sel(arg, n):
+    """'1 3 5-7', 'all' -> sorted 0-based indexes, or raise ValueError."""
+    out = set()
+    for tok in arg.replace(",", " ").split():
+        if tok.lower() == "all":
+            out.update(range(n))
+        elif "-" in tok:
+            a, b = tok.split("-", 1)
+            a, b = int(a), int(b)
+            if a < 1 or b > n or a > b:
+                raise ValueError("range %s is outside 1-%d" % (tok, n))
+            out.update(range(a - 1, b))
+        else:
+            i = int(tok)
+            if i < 1 or i > n:
+                raise ValueError("number %d is outside 1-%d" % (i, n))
+            out.add(i - 1)
+    if not out:
+        raise ValueError("no items selected")
+    return sorted(out)
+
+
+# ---------- Recycle Bin (Windows shell) ----------
+def recycle(path):
+    """Send one file/folder to the Recycle Bin. Returns None on success, or an error text."""
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        if ctypes.sizeof(ctypes.c_void_p) == 4:
+            _pack_ = 1
+        _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", ctypes.c_void_p),
+                    ("pTo", ctypes.c_void_p), ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", wintypes.BOOL),
+                    ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", ctypes.c_void_p)]
+
+    FO_DELETE = 3
+    # ALLOWUNDO=Recycle Bin, NOCONFIRMATION+SILENT (we already confirmed), NOERRORUI,
+    # WANTNUKEWARNING = Windows asks before deleting anything too big for the Recycle Bin.
+    flags = 0x40 | 0x10 | 0x4 | 0x400 | 0x4000
+    buf = ctypes.create_unicode_buffer(disp(path) + "\0")   # list must end with two NULs
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = FO_DELETE
+    op.pFrom = ctypes.cast(buf, ctypes.c_void_p)
+    op.fFlags = flags
+    rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if rc:
+        return "Windows error 0x%X" % rc
+    if op.fAnyOperationsAborted:
+        return "cancelled"
+    return None
+
+
 # ---------- interactive browser ----------
 class Browser(cmd.Cmd):
     intro = None
 
-    def __init__(self, root, sc):
+    def __init__(self, root, sc, cache_file=None):
         cmd.Cmd.__init__(self)
         self.top_node = self.cur = root
         self.sc = sc
+        self.cache_file = cache_file
+        self.prev = None
         self.last_list = []
         self.last_rows = (None, [])   # (description, [(type, size, mtime, path)])
         self.set_prompt()
@@ -208,6 +521,15 @@ class Browser(cmd.Cmd):
 
     def emptyline(self):
         pass
+
+    def onecmd(self, line):
+        # one bad command must not end the session
+        try:
+            return cmd.Cmd.onecmd(self, line)
+        except KeyboardInterrupt:
+            print("\n(cancelled)")
+        except Exception as ex:
+            print("%sError: %s%s" % (C["r"], ex, C["x"]))
 
     # --- navigation ---
     def do_ls(self, arg):
@@ -221,9 +543,8 @@ class Browser(cmd.Cmd):
         for i, k in enumerate(self.last_list, 1):
             frac = k.size / float(total)
             col = C["r"] if frac > 0.25 else C["y"] if frac > 0.05 else ""
-            newest = time.strftime("%Y-%m-%d", time.localtime(k.newest)) if k.newest else "-"
             print("%s%3d  %-10s %5.1f%%  %s %10s  %-10s  %s%s" % (col, i, hs(k.size), frac * 100, bar(frac),
-                                                                   "{:,}".format(k.files), newest, k.name, C["x"]))
+                                                                   "{:,}".format(k.files), fd(k.newest, "-"), k.name, C["x"]))
         if self.cur.own:
             print("%s     %-10s %5.1f%%  (files directly in this folder)%s" % (C["d"], hs(self.cur.own),
                                                                              self.cur.own * 100.0 / total, C["x"]))
@@ -231,7 +552,7 @@ class Browser(cmd.Cmd):
             print("%s     ... %d more folders (ls %d to see all)%s" % (C["d"], len(kids) - n, len(kids), C["x"]))
 
     def do_cd(self, arg):
-        """cd <#|name|..|/>   enter a folder by list number or name; '..' up, '/' to root"""
+        """cd <#|name|path|..|/>   enter a folder by list number, name or full path; '..' up, '/' to root"""
         arg = arg.strip().strip('"')
         if arg in ("..", "up"):
             if self.cur.parent:
@@ -240,11 +561,16 @@ class Browser(cmd.Cmd):
             self.cur = self.top_node
         elif arg.isdigit() and 0 < int(arg) <= len(self.last_list):
             self.cur = self.last_list[int(arg) - 1]
+        elif os.path.isabs(arg) or (len(arg) > 1 and arg[1] == ":"):
+            target = find_node(self.top_node, arg)
+            if target is None:
+                print("'%s' is not inside this scan (%s)." % (arg, self.top_node.path()))
+                return
+            self.cur = target
         else:
             target = self.cur
             for part in [p for p in arg.replace("/", "\\").split("\\") if p]:
-                match = target.children.get(part) or next(
-                    (v for k, v in target.children.items() if k.lower() == part.lower()), None)
+                match = target.parent if part == ".." else child_ci(target, part)
                 if match is None:
                     print("No folder '%s' here. Use 'ls' and 'cd <#>'." % part)
                     return
@@ -267,18 +593,20 @@ class Browser(cmd.Cmd):
             kids = [k for k in sorted(n.children.values(), key=lambda k: k.size, reverse=True) if k.size >= min_b]
             for i, k in enumerate(kids):
                 last = i == len(kids) - 1
-                print("%s%s%s %s%-9s%s %s" % (pre, "└─" if last else "├─", "", C["y"], hs(k.size), C["x"], k.name))
+                print("%s%s %s%-9s%s %s" % (pre, "└─" if last else "├─", C["y"], hs(k.size), C["x"], k.name))
                 if d > 1:
                     walk(k, d - 1, pre + ("   " if last else "│  "))
         print("%s%s %s%s" % (C["b"], hs(self.cur.size), self.cur.path(), C["x"]))
         walk(self.cur, depth, "")
 
     # --- analysis ---
-    def _big_here(self):
-        base = self.cur.path().rstrip("\\/") + os.sep
-        if self.cur is self.top_node:
-            return self.sc.big
-        return [b for b in self.sc.big if b[2].startswith(base)]
+    def _big_here(self, sc=None, node=None):
+        sc = sc or self.sc
+        node = node or self.cur
+        if node is self.top_node and sc is self.sc:
+            return sc.big
+        base = os.path.normcase(node.path().rstrip("\\/") + os.sep)
+        return [b for b in sc.big if os.path.normcase(b[2]).startswith(base)]
 
     def do_top(self, arg):
         """top [n]      largest files under current folder (default 30)"""
@@ -288,7 +616,7 @@ class Browser(cmd.Cmd):
         if not rows:
             print("No files >= %s here (change with --min on startup)." % hs(self.sc.min_bytes))
         for i, (sz, mt, p) in enumerate(rows, 1):
-            print("%3d  %s%-10s%s %s  %s" % (i, C["y"], hs(sz), C["x"], time.strftime("%Y-%m-%d", time.localtime(mt)), p))
+            print("%3d  %s%-10s%s %s  %s" % (i, C["y"], hs(sz), C["x"], fd(mt), p))
 
     def do_old(self, arg):
         """old [years] [n]   largest files not modified for N years under current folder (default 2)"""
@@ -296,12 +624,13 @@ class Browser(cmd.Cmd):
         yrs = float(a[0]) if a else 2
         n = int(a[1]) if len(a) > 1 else 30
         cutoff = NOW - yrs * YEAR
-        rows = heapq.nlargest(n, [b for b in self._big_here() if b[1] < cutoff])
-        tot = sum(b[0] for b in self._big_here() if b[1] < cutoff)
+        old = [b for b in self._big_here() if b[1] < cutoff]
+        rows = heapq.nlargest(n, old)
         self.remember('old %g years in %s' % (yrs, self.cur.path()), [('file', a, b, c) for a, b, c in rows])
-        print("%sFiles >= %s untouched for %.0f+ years: %s total%s" % (C["b"], hs(self.sc.min_bytes), yrs, hs(tot), C["x"]))
+        print("%sFiles >= %s untouched for %g+ years: %s total%s" % (C["b"], hs(self.sc.min_bytes), yrs,
+                                                                     hs(sum(b[0] for b in old)), C["x"]))
         for i, (sz, mt, p) in enumerate(rows, 1):
-            print("%3d  %-10s %s  %s" % (i, hs(sz), time.strftime("%Y-%m-%d", time.localtime(mt)), p))
+            print("%3d  %-10s %s  %s" % (i, hs(sz), fd(mt), p))
 
     def do_find(self, arg):
         """find <pattern>   search big files by wildcard, e.g. find *.iso   find *setup*"""
@@ -313,9 +642,9 @@ class Browser(cmd.Cmd):
         self.remember('find %s in %s' % (pat, self.cur.path()), [('file', a, b, c) for a, b, c in rows])
         print("%s%d matches, %s total%s" % (C["b"], len(rows), hs(sum(r[0] for r in rows)), C["x"]))
         if len(rows) > 50:
-            print('  (showing 50 - use print to save all %d)' % len(rows))
-        for sz, mt, p in rows[:50]:
-            print("  %-10s %s  %s" % (hs(sz), time.strftime("%Y-%m-%d", time.localtime(mt)), p))
+            print('  (showing 50 - use print to save all %d, or move/delete work on all of them)' % len(rows))
+        for i, (sz, mt, p) in enumerate(rows[:50], 1):
+            print("%3d  %-10s %s  %s" % (i, hs(sz), fd(mt), p))
 
     def do_ext(self, arg):
         """ext [n]      space by file type across the whole scan (default 25)"""
@@ -344,7 +673,14 @@ class Browser(cmd.Cmd):
             ("Windows\\LiveKernelReports", "Crash dumps - safe to remove"),
             ("ProgramData\\Microsoft\\Windows\\WER", "Error reports - safe via Disk Cleanup"),
         ]
-        for u in (self.top_node.children.get("Users") or Node("x")).children.values():
+        top_path = self.top_node.path()
+        base = os.path.splitdrive(top_path)[0] + os.sep if IS_WIN else top_path
+
+        def node_at(rel):
+            return find_node(self.top_node, os.path.join(base, rel.replace("\\", os.sep)))
+
+        users = node_at("Users")
+        for u in (users.children.values() if users else ()):
             for rel, why in (("AppData\\Local\\Temp", "User temp files - safe"),
                              ("Downloads", "Review manually"),
                              ("AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache", "Browser cache - safe"),
@@ -357,15 +693,13 @@ class Browser(cmd.Cmd):
                 checks.append(("Users\\%s\\%s" % (u.name, rel), why))
         found = []
         for rel, why in checks:
-            n = self.top_node
-            for part in rel.split("\\"):
-                n = n.children.get(part) if n else None
+            n = node_at(rel)
             if n and n.size > 50 * 1024 * 1024:
                 found.append((n.size, rel, why))
         for sz, rel, why in sorted(found, reverse=True):
             print("  %s%-10s%s %-60s %s%s%s" % (C["y"], hs(sz), C["x"], rel, C["d"], why, C["x"]))
         if not found:
-            print("  Nothing over 50 MB in the usual places.")
+            print("  Nothing over 50 MB in the usual places%s." % ("" if users else " (scan a whole drive for this check)"))
 
     def do_info(self, arg):
         """info         scan summary"""
@@ -376,64 +710,399 @@ class Browser(cmd.Cmd):
         print("  Scanned: %s in %s files, %s folders, %.0fs" % (hs(sc.scanned_bytes), "{:,}".format(sc.scanned_files),
                                                                 "{:,}".format(sc.scanned_dirs), getattr(sc, "elapsed", 0)))
         if sc.target and sc.target > sc.scanned_bytes:
-            print("  %sUnaccounted: %s%s (hidden system files like pagefile/hiberfil, restore points,"
-                  " or folders we couldn't read - run as Administrator to reduce)" % (C["y"], hs(sc.target - sc.scanned_bytes), C["x"]))
+            print("  %sUnaccounted: %s%s (hidden system files, restore points, or folders we couldn't read"
+                  " - run as Administrator to reduce)" % (C["y"], hs(sc.target - sc.scanned_bytes), C["x"]))
         print("  Unreadable items: %s, junctions/links skipped: %s" % ("{:,}".format(sc.errors), "{:,}".format(sc.skipped_links)))
+        if getattr(sc, "cloud_files", 0):
+            print("  Online-only cloud files (OneDrive etc., not using local space): %s in %s files"
+                  % (hs(sc.cloud_bytes), "{:,}".format(sc.cloud_files)))
+        if getattr(sc, "hardlink_bytes", 0):
+            print("  WinSxS files shared with System32 (counted once, not in WinSxS): %s" % hs(sc.hardlink_bytes))
+        if getattr(sc, "compress_saved", 0):
+            print("  Saved by NTFS/CompactOS compression (sizes shown are on-disk): %s" % hs(sc.compress_saved))
+        ch = getattr(sc, "changes", [])
+        if ch:
+            print("  %sChanged since the scan by dsize: %d items, %s%s" % (C["y"], len(ch), hs(sum(c[1] for c in ch)), C["x"]))
+
+    def do_diff(self, arg):
+        """diff [n]     compare with the previous scan of this drive: what grew or shrank here"""
+        n = int(arg) if arg.strip().isdigit() else 20
+        if self.prev is None:
+            pp = prev_path(self.cache_file) if self.cache_file else None
+            if not pp or not os.path.exists(pp):
+                print("No previous scan saved yet. It is kept automatically each time you rescan this path.")
+                return
+            with open(pp, "rb") as f:
+                self.prev = pickle.load(f)
+        proot, psc = self.prev
+        pnode = find_node(proot, self.cur.path())
+        when = fd(getattr(psc, "scanned_at", 0) or os.path.getmtime(prev_path(self.cache_file)))
+        old_size = pnode.size if pnode else 0
+        print("%sCompared with scan from %s: %s -> %s (%s)%s" % (C["b"], when, hs(old_size), hs(self.cur.size),
+                                                                 hsd(self.cur.size - old_size), C["x"]))
+        rows = []
+        names = set(self.cur.children) | set(pnode.children if pnode else ())
+        for name in names:
+            now_n = self.cur.children.get(name)
+            was_n = child_ci(pnode, name) if pnode else None
+            d = (now_n.size if now_n else 0) - (was_n.size if was_n else 0)
+            if d:
+                rows.append((d, name, now_n, was_n))
+        rows.sort(key=lambda r: abs(r[0]), reverse=True)
+        self.last_list = [r[2] for r in rows[:n] if r[2] is not None]
+        keep = []
+        for d, name, now_n, was_n in rows[:n]:
+            tag = "" if now_n and was_n else " (new)" if now_n else " (gone)"
+            col = C["r"] if d > 0 else C["g"]
+            print("  %s%-11s%s %-10s %s%s" % (col, hsd(d), C["x"], hs(now_n.size if now_n else 0), name, tag))
+            if now_n is not None and d > 0:
+                keep.append(('folder', now_n.size, now_n.newest, now_n.path()))
+        if not rows:
+            print("  No change in the subfolders here.")
+        own_d = self.cur.own - (pnode.own if pnode else 0)
+        if own_d:
+            print("  %-11s files directly in this folder" % hsd(own_d))
+        was = set(os.path.normcase(b[2]) for b in self._big_here(psc, pnode)) if pnode else set()
+        new = sorted((b for b in self._big_here() if os.path.normcase(b[2]) not in was), reverse=True)
+        if new:
+            print("%sNew big files since then (%d, %s):%s" % (C["b"], len(new), hs(sum(b[0] for b in new)), C["x"]))
+            for sz, mt, p in new[:10]:
+                print("  %-10s %s  %s" % (hs(sz), fd(mt), p))
+        keep += [('file', a, b, c) for a, b, c in new]
+        self.remember('diff in %s' % self.cur.path(), keep)
+        if self.last_list:
+            print("%s(cd <#> uses the order above; print/move/delete use the grown folders + new files)%s" % (C["d"], C["x"]))
 
     def do_export(self, arg):
-        """export [file.csv]   save folder sizes (from here, 4 levels) + big files to CSV"""
-        fn = arg.strip() or "dsize_export.csv"
-        with open(fn, "w", newline="", encoding="utf-8") as f:
+        """export [file.csv]   save folder sizes (from here, 4 levels) + big files to CSV (in dsize_reports)"""
+        fn = arg.strip().strip('"') or "export_%s.csv" % time.strftime("%Y%m%d_%H%M%S")
+        if not os.path.isabs(fn):
+            fn = os.path.join(reports_dir(), fn)
+        with open(fn, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
             w.writerow(["type", "size_bytes", "size", "files", "last_modified", "path"])
             stack = [(self.cur, 0)]
             while stack:
                 n, d = stack.pop()
-                w.writerow(["folder", n.size, hs(n.size), n.files,
-                            time.strftime("%Y-%m-%d", time.localtime(n.newest)) if n.newest else "", n.path()])
+                w.writerow(["folder", n.size, hs(n.size), n.files, fd(n.newest), n.path()])
                 if d < 4:
                     stack.extend((k, d + 1) for k in n.children.values() if k.size > 100 * 1024 * 1024)
             for sz, mt, p in sorted(self._big_here(), reverse=True):
-                w.writerow(["file", sz, hs(sz), 1, time.strftime("%Y-%m-%d", time.localtime(mt)), p])
-        print("Saved %s" % os.path.abspath(fn))
+                w.writerow(["file", sz, hs(sz), 1, fd(mt), p])
+        print("Saved %s" % fn)
 
     def remember(self, desc, rows):
         self.last_rows = (desc, rows)
 
     def do_print(self, arg):
-        """print [name]  save the last ls/top/old/find result to a file and open it
+        """print [name]  save the last ls/top/old/find/diff result to a file and open it
                  e.g.  find *.iso   then   print isos
-                 Saved in Documents\\dsize_reports as .csv (opens in Excel) and .txt"""
+                 Saved in Documents\\dsize_reports as .csv (opens in Excel) and .txt checklist.
+                 Tick [x] lines in the .txt, save it, then use 'ticked' to act on them."""
         desc, rows = self.last_rows
         if not rows:
-            print("Nothing to print yet - run ls, top, old or find first.")
+            print("Nothing to print yet - run ls, top, old, find or diff first.")
             return
-        folder = os.path.join(os.path.expanduser("~"), "Documents", "dsize_reports")
-        os.makedirs(folder, exist_ok=True)
         name = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in (arg.strip() or desc.split()[0]))
-        base = os.path.join(folder, "%s_%s" % (name, time.strftime("%Y%m%d_%H%M%S")))
+        base = os.path.join(reports_dir(), "%s_%s" % (name, time.strftime("%Y%m%d_%H%M%S")))
         total = sum(r[1] for r in rows)
         with open(base + ".csv", "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
             w.writerow(["#", "type", "size", "size_bytes", "last_modified", "folder", "name", "full_path"])
             for i, (t, sz, mt, p) in enumerate(rows, 1):
-                w.writerow([i, t, hs(sz), sz, time.strftime("%Y-%m-%d", time.localtime(mt)) if mt else "",
-                            os.path.dirname(p.rstrip("\\/")), os.path.basename(p.rstrip("\\/")), p])
+                w.writerow([i, t, hs(sz), sz, fd(mt), os.path.dirname(p.rstrip("\\/")), os.path.basename(p.rstrip("\\/")), p])
         with open(base + ".txt", "w", encoding="utf-8") as f:
             f.write("dsize report: %s\nCreated: %s\nItems: %d   Total: %s\n" % (desc, time.strftime("%Y-%m-%d %H:%M"), len(rows), hs(total)))
-            f.write("Tick [x] what you decide to remove, then delete it yourself in Explorer.\n\n")
+            f.write("Tick [x] what you want gone and save this file. Then in dsize type:  ticked\n"
+                    "and then  delete all  (Recycle Bin) or  move all  (to a holding folder).\n\n")
             for i, (t, sz, mt, p) in enumerate(rows, 1):
-                f.write("[ ] %4d  %-10s %s  %s\n" % (i, hs(sz), time.strftime("%Y-%m-%d", time.localtime(mt)) if mt else "          ", p))
+                f.write("[ ] %4d  %-10s %-10s  %s\n" % (i, hs(sz), fd(mt), p))
         print("Saved %d items (%s):\n  %s.csv\n  %s.txt" % (len(rows), hs(total), base, base))
-        if os.name == "nt":
+        if IS_WIN:
             try:
                 os.startfile(base + ".txt")
             except OSError:
                 pass
 
+    def do_ticked(self, arg):
+        """ticked [file.txt]   load the items you ticked [x] in a print checklist (default: newest one)"""
+        fn = arg.strip().strip('"')
+        if not fn:
+            txts = glob.glob(os.path.join(reports_dir(), "*.txt"))
+            if not txts:
+                print("No checklists in %s yet - use print first." % reports_dir())
+                return
+            fn = max(txts, key=os.path.getmtime)
+        elif not os.path.isabs(fn):
+            fn = os.path.join(reports_dir(), fn if fn.lower().endswith(".txt") else fn + ".txt")
+        nums = []
+        with open(fn, encoding="utf-8-sig", errors="replace") as f:
+            for line in f:
+                s = line.lstrip()
+                if s[:3].lower() == "[x]":
+                    tok = s[3:].split()
+                    if tok and tok[0].isdigit():
+                        nums.append(int(tok[0]))
+        by_num = {}
+        with open(fn[:-4] + ".csv", newline="", encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                by_num[int(r["#"])] = (r["type"], int(r["size_bytes"]), None, r["full_path"])
+        rows = [by_num[i] for i in nums if i in by_num]
+        print("%s%s: %d ticked items, %s%s" % (C["b"], os.path.basename(fn), len(rows), hs(sum(r[1] for r in rows)), C["x"]))
+        if not rows:
+            print("  Nothing ticked. Change [ ] to [x] on the lines you want, save the file, then run ticked again.")
+            return
+        for i, (t, sz, mt, p) in enumerate(rows, 1):
+            print("%3d  %-10s %-6s %s" % (i, hs(sz), t, p))
+        self.remember("ticked %s" % os.path.basename(fn), rows)
+        print("%sNow: delete all  (Recycle Bin)   or   move all  (holding folder)%s" % (C["d"], C["x"]))
+
+    # --- changes (the only commands that touch files) ---
+    def _pick(self, arg, verb):
+        desc, rows = self.last_rows
+        if not rows:
+            print("Nothing selected. List items first with ls, top, old, find, diff or ticked,"
+                  " then e.g.  %s 1 3 5-7  or  %s all" % (verb, verb))
+            return None
+        if not arg.strip():
+            print("Say which items from the last list (%s): e.g.  %s 1 3 5-7  or  %s all" % (desc, verb, verb))
+            return None
+        return [rows[i] for i in parse_sel(arg, len(rows))]
+
+    def _check(self, items):
+        """Safety + freshness checks. Returns (ok_items, problems)."""
+        ok, bad, seen = [], [], []
+        for t, sz, mt, p in sorted(items, key=lambda r: len(r[3])):   # folders before their contents
+            why = protected_reason(p)
+            if why is None:
+                try:
+                    st = os.lstat(lp(p))
+                    if t == "file" and mt and abs(st.st_mtime - mt) > 2:
+                        why = "changed since the scan (modified %s) - rescan first" % fd(st.st_mtime)
+                except OSError:
+                    why = "no longer exists"
+            if why is None:
+                np = os.path.normcase(p).rstrip("\\/")
+                if any(np == s or np.startswith(s + os.sep) for s in seen):
+                    why = "already included in a selected folder"
+            if why:
+                bad.append((p, why))
+            else:
+                ok.append((t, sz, mt, p))
+                seen.append(os.path.normcase(p).rstrip("\\/"))
+        return ok, bad
+
+    def _confirm(self, title, items, bad, phrase, notes=()):
+        print("%s%s%s" % (C["b"], title, C["x"]))
+        for i, (t, sz, mt, p) in enumerate(items, 1):
+            print("  %3d  %-10s %-6s %s" % (i, hs(sz), t, p))
+        if bad:
+            print("%sLeft out for safety (%d):%s" % (C["y"], len(bad), C["x"]))
+            for p, why in bad:
+                print("       %s  %s- %s%s" % (p, C["d"], why, C["x"]))
+        if not items:
+            print("Nothing left to do.")
+            return False
+        print("%sTotal: %d items, %s%s" % (C["b"], len(items), hs(sum(r[1] for r in items)), C["x"]))
+        for n in notes:
+            print("  %s" % n)
+        try:
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["r"], phrase, C["x"]))
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip() != phrase:
+            print("Cancelled - nothing was changed.")
+            return False
+        return True
+
+    def _forget(self, path, action, size):
+        """Update the in-memory tree after an item is moved/deleted."""
+        np = os.path.normcase(path).rstrip("\\/")
+        node = find_node(self.top_node, path)
+        if node is not None and node is not self.top_node:
+            parent, sz, nf = node.parent, node.size, node.files
+            parent.children.pop(node.name, None)
+            if self.cur is node or find_node(node, self.cur.path()) is not None:
+                self.cur = parent
+        else:
+            parent, sz, nf = find_node(self.top_node, os.path.dirname(path.rstrip("\\/"))), size, 1
+            if parent is not None:
+                parent.own -= sz
+        n = parent
+        while n is not None:
+            n.size -= sz
+            n.files -= nf
+            n = n.parent
+        self.sc.big = [b for b in self.sc.big
+                       if os.path.normcase(b[2]) != np and not os.path.normcase(b[2]).startswith(np + os.sep)]
+        self.sc.scanned_bytes -= sz
+        self.sc.scanned_files -= nf
+        if not hasattr(self.sc, "changes"):
+            self.sc.changes = []
+        self.sc.changes.append((action, sz, path))
+
+    def _after(self):
+        self.last_rows = (None, [])
+        self.last_list = []
+        if self.cache_file:
+            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+        self.set_prompt()
+        print("%sList cleared so numbers can't point at the wrong items - run ls/top/find again.%s" % (C["d"], C["x"]))
+
+    def do_delete(self, arg):
+        """delete <#s|all> [--permanent]   delete items from the last list (e.g. delete 1 3 5-7)
+                 Default: to the Recycle Bin (restore from there). --permanent skips the Bin.
+                 You see the full list and must type the confirmation shown. System
+                 folders, Program Files, user profile folders etc. are always refused."""
+        permanent = "--permanent" in arg.split()
+        arg = " ".join(a for a in arg.split() if a != "--permanent")
+        if not permanent and not IS_WIN:
+            print("The Recycle Bin is only available on Windows. Use  delete ... --permanent  here.")
+            return
+        items = self._pick(arg, "delete")
+        if items is None:
+            return
+        items, bad = self._check(items)
+        if permanent:
+            title, phrase = "PERMANENTLY DELETE (no Recycle Bin, cannot be undone):", "PERMANENTLY DELETE %d" % len(items)
+        else:
+            title, phrase = "Send to the Recycle Bin:", "DELETE %d" % len(items)
+        if not self._confirm(title, items, bad, phrase):
+            return
+        done = 0
+        for t, sz, mt, p in items:
+            if permanent:
+                try:
+                    if os.path.isdir(lp(p)) and not os.path.islink(lp(p)):
+                        shutil.rmtree(lp(p))
+                    else:
+                        os.remove(lp(p))
+                    err = None
+                except OSError as ex:
+                    err = str(ex)
+            else:
+                err = recycle(p)
+            action = "delete-permanent" if permanent else "recycle"
+            log_action(action, sz, p, err or "ok")
+            if err:
+                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, err))
+            else:
+                done += 1
+                print("  %sdone%s   %s" % (C["g"], C["x"], p))
+                self._forget(p, action, sz)
+        print("%d of %d done. Log: %s" % (done, len(items), os.path.join(data_dir(), "actions.log")))
+        self._after()
+
+    def do_move(self, arg):
+        """move <#s|all> [to <folder>]   move items from the last list to a holding folder
+                 Default holding folder: <drive>\\_dsize_moved\\<date_time>\\ (keeps the
+                 original folder structure). Undo with 'restore'. Same confirmation and
+                 safety rules as delete."""
+        dest = None
+        if " to " in " %s " % arg:
+            arg, dest = (" %s " % arg).split(" to ", 1)
+            dest = norm_root(dest)
+        items = self._pick(arg, "move")
+        if items is None:
+            return
+        items, bad = self._check(items)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        if dest is None:
+            top = self.top_node.path()
+            dest = os.path.join(os.path.splitdrive(top)[0] + os.sep if IS_WIN else top, "_dsize_moved", stamp)
+        else:
+            dest = os.path.join(dest, stamp)
+        why = protected_reason(dest)
+        if why:
+            print("Refusing to move into %s (%s)." % (dest, why))
+            return
+        plan = []
+        for t, sz, mt, p in items:
+            rel = os.path.splitdrive(p)[1].lstrip("\\/")
+            plan.append((t, sz, mt, p, os.path.join(dest, rel)))
+        notes = ["Destination: %s" % dest]
+        drives = set(os.path.splitdrive(os.path.normcase(x[3]))[0] for x in items)
+        if IS_WIN and drives and drives != {os.path.splitdrive(os.path.normcase(dest))[0]}:
+            notes.append("%sOther drive: files are copied then removed - slower, and needs free space there.%s" % (C["y"], C["x"]))
+        notes.append("Undo later with:  restore %s" % stamp)
+        if not self._confirm("Move to holding folder:", items, bad, "MOVE %d" % len(items), notes):
+            return
+        manifest = os.path.join(data_dir(), "moves_%s.csv" % stamp)
+        done = 0
+        with open(manifest, "w", newline="", encoding="utf-8-sig") as mf:
+            w = csv.writer(mf)
+            w.writerow(["original", "moved_to", "size_bytes", "type"])
+            for t, sz, mt, p, target in plan:
+                try:
+                    if os.path.exists(lp(target)):
+                        raise OSError("something already exists at %s" % target)
+                    os.makedirs(lp(os.path.dirname(target)), exist_ok=True)
+                    shutil.move(lp(p), lp(target))
+                    err = None
+                except (OSError, shutil.Error) as ex:
+                    err = str(ex)
+                log_action("move", sz, p, err or "-> %s" % target)
+                if err:
+                    print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, err))
+                else:
+                    done += 1
+                    w.writerow([p, target, sz, t])
+                    mf.flush()
+                    print("  %sdone%s   %s" % (C["g"], C["x"], p))
+                    self._forget(p, "move", sz)
+        print("%d of %d moved to %s\nWhen you're sure, delete that folder yourself in Explorer; or undo with: restore %s"
+              % (done, len(items), dest, stamp))
+        self._after()
+
+    def do_restore(self, arg):
+        """restore [batch]   put back items from a 'move' (no argument lists the batches)"""
+        batches = sorted(glob.glob(os.path.join(data_dir(), "moves_*.csv")))
+        if not arg.strip():
+            if not batches:
+                print("No moves recorded.")
+            for b in batches[-15:]:
+                with open(b, newline="", encoding="utf-8-sig") as f:
+                    rows = list(csv.DictReader(f))
+                left = [r for r in rows if os.path.exists(lp(r["moved_to"]))]
+                print("  %s  %d items, %s still in holding folder" % (os.path.basename(b)[6:-4], len(rows),
+                                                                    hs(sum(int(r["size_bytes"]) for r in left))))
+            if batches:
+                print("Use: restore <batch>   e.g. restore %s" % os.path.basename(batches[-1])[6:-4])
+            return
+        name = arg.strip()
+        fn = os.path.join(data_dir(), "moves_%s.csv" % ("" if name == "last" else name))
+        if name == "last" and batches:
+            fn = batches[-1]
+        if not os.path.exists(fn):
+            print("No batch '%s'. Type restore to list them." % name)
+            return
+        with open(fn, newline="", encoding="utf-8-sig") as f:
+            rows = [r for r in csv.DictReader(f)]
+        items, bad = [], []
+        for r in rows:
+            if not os.path.exists(lp(r["moved_to"])):
+                bad.append((r["moved_to"], "not in the holding folder any more"))
+            elif os.path.exists(lp(r["original"])):
+                bad.append((r["original"], "something already exists at the original place"))
+            else:
+                items.append((r["type"], int(r["size_bytes"]), None, r["original"], r["moved_to"]))
+        shown = [(t, sz, mt, p) for t, sz, mt, p, _ in items]
+        if not self._confirm("Move back to the original places:", shown, bad, "RESTORE %d" % len(items)):
+            return
+        for t, sz, mt, p, src in items:
+            try:
+                os.makedirs(lp(os.path.dirname(p)), exist_ok=True)
+                shutil.move(lp(src), lp(p))
+                log_action("restore", sz, p, "ok")
+                print("  %sdone%s   %s" % (C["g"], C["x"], p))
+            except (OSError, shutil.Error) as ex:
+                log_action("restore", sz, p, str(ex))
+                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, ex))
+        print("Restored items are back on disk; rescan to see them in the tree.")
+
     def do_open(self, arg):
-        """open         open current folder in Explorer (to review/delete yourself)"""
-        if os.name == "nt":
+        """open         open current folder in Explorer"""
+        if IS_WIN:
             os.startfile(self.cur.path())
         else:
             print(self.cur.path())
@@ -447,26 +1116,41 @@ class Browser(cmd.Cmd):
     def do_help(self, arg):
         if arg:
             return cmd.Cmd.do_help(self, arg)
-        print(__doc__.split("Inside")[0].strip().splitlines()[0])
-        print("%sNavigate%s  ls [n] | cd <#|name|..|/> | up | tree [depth] [minGB] | open" % (C["b"], C["x"]))
-        print("%sAnalyse %s  top [n] | old [years] [n] | find <pattern> | ext | age | hogs | info" % (C["b"], C["x"]))
-        print("%sOther   %s  print [name] (save last result) | export [file.csv] | quit       (help <command> for details)" % (C["b"], C["x"]))
-        print("%sRead-only: nothing is ever deleted by this tool.%s" % (C["d"], C["x"]))
+        print("dsize %s - TreeSize-style disk auditor" % VERSION)
+        print("%sNavigate%s  ls [n] | cd <#|name|path|..|/> | up | tree [depth] [minGB] | open" % (C["b"], C["x"]))
+        print("%sAnalyse %s  top [n] | old [years] [n] | find <pattern> | ext | age | hogs | info | diff [n]" % (C["b"], C["x"]))
+        print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [file.csv]" % (C["b"], C["x"]))
+        print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
+        print("          quit       (help <command> for details)")
+        print("%sScanning is read-only. delete/move always show the list and need a typed confirmation.%s" % (C["d"], C["x"]))
 
 
 def cache_path(root):
-    tag = "".join(ch if ch.isalnum() else "_" for ch in os.path.abspath(root)).strip("_") or "root"
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    d = os.path.join(base, "dsize")
-    os.makedirs(d, exist_ok=True)
-    return os.path.join(d, "scan_%s.pkl" % tag)
+    tag = "".join(ch if ch.isalnum() else "_" for ch in norm_root(root)).strip("_") or "root"
+    return os.path.join(data_dir(), "scan_%s.pkl" % tag)
+
+
+def prev_path(cp):
+    return cp[:-4] + ".prev.pkl"
+
+
+def save_cache(cp, root, sc, rotate=True):
+    try:
+        if rotate and os.path.exists(cp):
+            os.replace(cp, prev_path(cp))     # keep the previous scan for 'diff'
+        tmp = cp + ".tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump((root, sc), f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, cp)
+    except Exception as ex:
+        print("(could not save scan cache: %s)" % ex)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Lightweight TreeSize-style disk auditor (read-only).")
-    ap.add_argument("path", nargs="?", default="C:\\" if os.name == "nt" else "/")
+    ap = argparse.ArgumentParser(description="Lightweight TreeSize-style disk auditor.")
+    ap.add_argument("path", nargs="?", default="C:\\" if IS_WIN else "/")
     ap.add_argument("--load", action="store_true", help="reuse the last saved scan of this path")
-    ap.add_argument("--min", type=float, default=10, help="index files >= this many MB (default 10)")
+    ap.add_argument("--min", type=float, default=None, help="index files >= this many MB (default 10)")
     a = ap.parse_args()
 
     sys.setrecursionlimit(10000)
@@ -475,27 +1159,28 @@ def main():
         with open(cp, "rb") as f:
             root, sc = pickle.load(f)
         print("Loaded scan from %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(cp))))
+        if a.min is not None and a.min * 1024 * 1024 != sc.min_bytes:
+            print("%sNote: this scan indexed files >= %s; --min only applies to a new scan.%s"
+                  % (C["y"], hs(sc.min_bytes), C["x"]))
     else:
-        if os.name == "nt":
+        if a.load:
+            print("No saved scan of %s yet - scanning now." % norm_root(a.path))
+        if IS_WIN:
             try:
                 import ctypes
                 if not ctypes.windll.shell32.IsUserAnAdmin():
                     print("%sTip: run the terminal as Administrator for a complete scan.%s" % (C["y"], C["x"]))
             except Exception:
                 pass
-        print("Scanning %s  (read-only, Ctrl+C to stop)" % os.path.abspath(a.path))
-        sc = Scanner(a.path, a.min)
+        print("Scanning %s  (read-only, Ctrl+C to stop)" % norm_root(a.path))
+        sc = Scanner(a.path, 10 if a.min is None else a.min)
         try:
             root = sc.scan()
         except KeyboardInterrupt:
             print("\nStopped.")
             return
-        try:
-            with open(cp, "wb") as f:
-                pickle.dump((root, sc), f, protocol=pickle.HIGHEST_PROTOCOL)
-        except Exception as ex:
-            print("(could not save scan cache: %s)" % ex)
-    b = Browser(root, sc)
+        save_cache(cp, root, sc)
+    b = Browser(root, sc, cp)
     print()
     b.do_info("")
     print("\nType 'help' for commands.\n")

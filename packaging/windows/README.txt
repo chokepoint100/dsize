@@ -1,0 +1,36 @@
+dsize 1.1 - portable disk auditor for Windows
+=============================================
+
+No install needed. Python 3.11 is included in the "python" folder.
+Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
+
+START
+  Double-click dsize-admin.cmd   scan C:\ as Administrator (most complete)
+  Double-click dsize.cmd         scan C:\ without admin rights
+  From a terminal in this folder:
+    dsize D:\                    scan another drive or folder
+    dsize C:\ --load             reopen the last scan without rescanning
+    dsize C:\ --min 5            index files >= 5 MB (default 10)
+
+Inside dsize type  help . Main commands:
+  ls, cd <#>, up, tree, top, old, find *.iso, ext, age, hogs, info
+  diff          what grew or shrank since the previous scan of the same drive
+  print [name]  save the last list as a .csv + a .txt checklist (Documents\dsize_reports)
+  ticked        load the lines you marked [x] in the newest checklist
+  delete 1 3 5-7         send items from the last list to the Recycle Bin
+  delete 2 --permanent   delete without the Recycle Bin
+  move all               move items to <drive>:\_dsize_moved\<date_time>\
+  restore                list / undo moves
+
+SAFETY
+  - Scanning never changes anything.
+  - delete/move show the full list and only run after you type the exact
+    phrase shown (e.g. DELETE 3, PERMANENTLY DELETE 3, MOVE 3).
+  - Always refused: drive roots, Windows, Program Files, ProgramData\Microsoft,
+    Windows.old, Recycle Bin, pagefile/hiberfil, user profile and main user
+    folders (Desktop, Documents, Downloads... - items inside them are fine),
+    files marked System, and files changed since the scan.
+  - Every action is logged in %LOCALAPPDATA%\dsize\actions.log
+  - Use Disk Cleanup / DISM / Settings > Apps for the system items dsize refuses.
+
+Scan data lives in %LOCALAPPDATA%\dsize (delete that folder to reset).

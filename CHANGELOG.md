@@ -6,6 +6,33 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.1] - 2026-11-26
+
+### Added
+- `delete <#s|all> [--permanent]` (Recycle Bin by default), `move <#s|all> [to <folder>]` (default `<drive>:\_dsize_moved\<date_time>\`, keeps the folder structure), and `restore [batch]` to undo moves.
+  - Safety checks before any change:
+    - The full list and total are shown, and you must type the exact phrase (`DELETE 3`, `PERMANENTLY DELETE 3`, `MOVE 3`, `RESTORE 3`).
+    - Protected locations are refused: drive roots, Windows, Program Files, ProgramData\Microsoft, user profile folders, system files and dsize's own folder.
+    - Files changed since the scan are skipped.
+    - The list is cleared after each action, so the numbers can't point at the wrong items.
+  - Every action is logged to `%LOCALAPPDATA%\dsize\actions.log`.
+- `diff [n]` compares with the previous scan of the same path. The previous scan is kept automatically.
+- `ticked [file]` loads the items marked `[x]` in a `print` checklist.
+- Portable Windows package: dsize with its own Python 3.11.9, plus `dsize.cmd` and `dsize-admin.cmd` launchers.
+
+### Fixed (Windows)
+- OneDrive Files-On-Demand, dedup and CompactOS files were skipped as "links". Now only symlinks and junctions are skipped, and online-only cloud files are reported separately.
+- Files dated before 1970 or after 3000 crashed `top`, `old`, `find`, `print` and `export`.
+- Any bad argument or locked file ended the whole session.
+- `export` wrote into `C:\Windows\System32` when run from an Administrator terminal. It now writes to `Documents\dsize_reports`.
+- WinSxS files hard-linked into System32 were counted twice.
+- Compressed and sparse files were counted at their logical size, not their size on disk.
+- Paths over 260 characters could not be read.
+- `"D:\My Stuff\"` arrived as `D:\My Stuff"`, and `D:` scanned the current folder instead of the drive.
+- Reports went to `~\Documents` even when OneDrive had moved Documents.
+- `hogs` was case-sensitive. `cd` didn't accept full paths. The ETA wrapped after 60 minutes. Piped output crashed on bar characters. `--load` ignored a new `--min` without saying so.
+- The scan cache never saved, because `shutil`'s disk-usage tuple can't be pickled. This means `--load` never worked before.
+
 ## [1.0] - 2026-11-26
 
 ### Added
