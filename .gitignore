@@ -1,0 +1,28 @@
+# build output
+dist/
+build/
+*.zip
+*.part
+*.nupkg
+python/
+
+# dsize data (never commit scans or reports)
+*.pkl
+*.pkl.tmp
+dsize_reports/
+actions.log
+moves_*.csv
+playlist.m3u8
+dsize_export.csv
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS / editors
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
