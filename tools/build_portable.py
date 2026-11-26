@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""
+Build the portable Windows package: dist/dsize-portable-<version>.zip
+
+The zip holds dsize.py, the Windows launchers and a trimmed copy of the official
+64-bit Python 3.11.9 from the Python Software Foundation's NuGet package, so it
+runs on Windows without installing anything. Runs on any OS (stdlib only).
+
+    python tools/build_portable.py                 download Python, build the zip
+    python tools/build_portable.py --nupkg FILE    use an already downloaded python.3.11.9.nupkg
+"""
+import argparse
+import hashlib
+import os
+import re
+import sys
+import urllib.request
+import zipfile
+
+PY_VERSION = "3.11.9"
+NUPKG_URL = "https://api.nuget.org/v3-flatcontainer/python/%s/python.%s.nupkg" % (PY_VERSION, PY_VERSION)
+NUPKG_SHA256 = "9283876d58c017e0e846f95b490da3bca0fc0a6ee1134b2870677cfb7eec3c67"
+
+# Parts of Python that dsize never uses (keeps the zip around 10 MB)
+SKIP = ("Lib/site-packages/", "Lib/test/", "Lib/idlelib/", "Lib/tkinter/", "Lib/turtledemo/", "Lib/ensurepip/",
+        "Lib/lib2to3/", "Lib/venv/", "Lib/unittest/test/", "tcl/", "include/", "libs/", "Scripts/",
+        "DLLs/_tkinter.pyd", "DLLs/tcl86t.dll", "DLLs/tk86t.dll", "Lib/turtle.py")
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
+    ap.add_argument("--nupkg", help="path to python.%s.nupkg (otherwise downloaded)" % PY_VERSION)
+    ap.add_argument("--out", default=os.path.join(ROOT, "dist"), help="output folder (default dist/)")
+    a = ap.parse_args()
+
+    src = open(os.path.join(ROOT, "dsize.py"), encoding="utf-8").read()
+    version = re.search(r'^VERSION = "([^"]+)"', src, re.M).group(1)
+
+    if a.nupkg:
+        data = open(a.nupkg, "rb").read()
+    else:
+        print("Downloading %s" % NUPKG_URL)
+        data = urllib.request.urlopen(NUPKG_URL).read()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != NUPKG_SHA256:
+        sys.exit("Python package checksum mismatch (%s) - refusing to build." % digest)
+
+    os.makedirs(a.out, exist_ok=True)
+    out = os.path.join(a.out, "dsize-portable-%s.zip" % version)
+    tmp = out + ".part"
+    import io
+    with zipfile.ZipFile(io.BytesIO(data)) as nz, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for name in nz.namelist():
+            if not name.startswith("tools/") or name.endswith("/") or "__pycache__/" in name:
+                continue
+            rel = name[len("tools/"):]
+            if rel.startswith(SKIP):
+                continue
+            z.writestr("dsize/python/" + rel, nz.read(name))
+        z.write(os.path.join(ROOT, "dsize.py"), "dsize/dsize.py")
+        win = os.path.join(ROOT, "packaging", "windows")
+        for f in sorted(os.listdir(win)):
+            text = open(os.path.join(win, f), encoding="utf-8").read().replace("\r\n", "\n")
+            z.writestr("dsize/" + f, text.replace("\n", "\r\n"))     # Windows line endings for .cmd/.txt
+    os.replace(tmp, out)
+    print("Built %s (%.1f MB)" % (out, os.path.getsize(out) / 1048576.0))
+
+
+if __name__ == "__main__":
+    main()
