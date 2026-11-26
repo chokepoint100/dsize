@@ -6,6 +6,20 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.2] - 2026-11-26
+
+### Added
+- When started without a path (for example by double-clicking `dsize.cmd`), dsize lists every connected drive with its label, type, size, used and free space, and date of the last saved scan. You pick drives by number, by letter, with `all`, or by typing a folder path. dsize offers to reuse saved scans.
+- Several paths on the command line (`dsize C:\ E:\`) are all scanned.
+- Browser commands `drives`, `drive <#|letter|path> [--rescan]` and `rescan`.
+
+### Changed
+- `dsize.cmd` no longer defaults to `C:\`. Without arguments it shows the drive list.
+- Empty card readers and DVD drives show as "not ready" without Windows error pop-ups.
+
+### Notes
+- Confirmed working on Windows by the user (2026-11-27).
+
 ## [1.1] - 2026-11-26
 
 ### Added
