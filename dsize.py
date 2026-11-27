@@ -26,7 +26,7 @@ import stat
 import sys
 import time
 
-VERSION = "1.2"
+VERSION = "1.3"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -44,6 +44,49 @@ CLOUD_ATTRS = ATTR_OFFLINE | ATTR_RECALL_ON_DATA
 TAG_MOUNT_POINT = 0xA0000003             # junctions and mounted volumes
 TAG_SYMLINK = 0xA000000C
 TAG_WOF = 0x80000017                     # CompactOS / WOF-compressed files
+
+# Multimedia file types (the scan indexes these from MEDIA_MIN bytes up, for the 'media' command)
+MEDIA_TYPES = {
+    "video": ".mp4 .m4v .mkv .avi .mov .wmv .flv .webm .mpg .mpeg .m2ts .mts .ts .3gp .3g2 .vob .ogv .divx"
+             " .rm .rmvb .asf .f4v",
+    "audio": ".mp3 .m4a .m4b .aac .wav .flac .ogg .oga .opus .wma .aiff .aif .alac .ape .mid .midi .amr .ac3 .dts",
+    "image": ".jpg .jpeg .jfif .png .gif .bmp .tif .tiff .webp .heic .heif .avif .psd .raw .dng .cr2 .cr3 .nef"
+             " .nrw .arw .orf .rw2 .raf .srw .pef",
+}
+MEDIA_EXT = {x: kind for kind, exts in MEDIA_TYPES.items() for x in exts.split()}
+MEDIA_MIN = 100 * 1024          # skip icons/thumbnails
+MEDIA_WORDS = {"video": "video", "videos": "video", "movie": "video", "movies": "video",
+               "audio": "audio", "music": "audio", "song": "audio", "songs": "audio",
+               "image": "image", "images": "image", "photo": "image", "photos": "image", "picture": "image",
+               "pictures": "image", "pics": "image"}
+APP_TOP = {"windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
+           "system volume information", "windows.old", "$windows.~bt", "$windows.~ws"}
+RUNNABLE = {".exe", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msi", ".msp",
+            ".scr", ".pif", ".lnk", ".hta", ".cpl", ".reg", ".jar", ".url", ".appref-ms"}
+
+
+def media_kind(path):
+    return MEDIA_EXT.get(os.path.splitext(path)[1].lower())
+
+
+def in_app_folder(path):
+    """True for program/system folders and AppData (game assets, caches, app icons)."""
+    parts = [x for x in os.path.splitdrive(path.lower())[1].replace("/", "\\").split("\\") if x]
+    return bool(parts) and (parts[0] in APP_TOP or "appdata" in parts[:-1])
+
+
+def parse_size(tok):
+    """'50MB', '1.5gb', '500k', '>100MB' -> bytes, or None if not a size."""
+    t = tok.lower().lstrip(">=+")
+    for unit, mult in (("tb", 1024 ** 4), ("gb", 1024 ** 3), ("mb", 1024 ** 2), ("kb", 1024),
+                       ("t", 1024 ** 4), ("g", 1024 ** 3), ("m", 1024 ** 2), ("k", 1024)):
+        if t.endswith(unit):
+            try:
+                return float(t[: -len(unit)]) * mult
+            except ValueError:
+                return None
+    return None
+
 
 # ---------- pretty output ----------
 if IS_WIN:
@@ -260,6 +303,7 @@ class Scanner(object):
         self.hardlink_bytes = 0                     # WinSxS files shared with System32
         self.compress_saved = 0                     # logical minus on-disk size
         self.changes = []                           # (action, size, path) done after the scan
+        self.media = []                             # (size, mtime, path) for media files >= MEDIA_MIN
         self.scanned_at = time.time()
         try:
             du = DiskUsage(*shutil.disk_usage(self.root))
@@ -309,7 +353,7 @@ class Scanner(object):
         root = Node(name)
         winsxs = os.path.normcase(os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "WinSxS")) if IS_WIN else None
         stack = [(lp(self.root), root, False)]
-        min_b, big, ext, age = self.min_bytes, self.big, self.ext, self.age
+        min_b, big, ext, age, media = self.min_bytes, self.big, self.ext, self.age, self.media
         while stack:
             path, node, hardlinks = stack.pop()
             self.scanned_dirs += 1
@@ -369,6 +413,10 @@ class Scanner(object):
                         a[1] += 1
                         if sz >= min_b:
                             big.append((sz, mt, disp(e.path)))
+                            if x in MEDIA_EXT:
+                                media.append(big[-1])
+                        elif x in MEDIA_EXT and sz >= MEDIA_MIN:
+                            media.append((sz, mt, disp(e.path)))
                     except OSError:
                         self.errors += 1
             self.progress(disp(path))
@@ -990,8 +1038,10 @@ class Browser(cmd.Cmd):
             n.size -= sz
             n.files -= nf
             n = n.parent
-        self.sc.big = [b for b in self.sc.big
-                       if os.path.normcase(b[2]) != np and not os.path.normcase(b[2]).startswith(np + os.sep)]
+        keep = lambda b: os.path.normcase(b[2]) != np and not os.path.normcase(b[2]).startswith(np + os.sep)
+        self.sc.big = [b for b in self.sc.big if keep(b)]
+        if getattr(self.sc, "media", None):
+            self.sc.media = [b for b in self.sc.media if keep(b)]
         self.sc.scanned_bytes -= sz
         self.sc.scanned_files -= nf
         if not hasattr(self.sc, "changes"):
@@ -1157,12 +1207,168 @@ class Browser(cmd.Cmd):
                 print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, ex))
         print("Restored items are back on disk; rescan to see them in the tree.")
 
-    def do_open(self, arg):
-        """open         open current folder in Explorer"""
-        if IS_WIN:
-            os.startfile(self.cur.path())
+    # --- multimedia ---
+    def do_media(self, arg):
+        """media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all]
+                 list multimedia files under the current folder, biggest first (default 50)
+                 video|audio|image  only that kind (also: movies, music, photos, pictures)
+                 n          how many to show, e.g. 100
+                 size       minimum size, e.g. 500MB  1GB  2m
+                 *name*     name pattern, e.g. *holiday*  *.mkv  IMG_2019*
+                 Ny         not modified for N years, e.g. 3y
+                 new|old|name   sort newest first / oldest first / by name (default: biggest)
+                 all        include program, Windows and AppData folders (hidden by default)
+                 e.g.  media video 1GB      media photos *2019*      media music new 100
+                 Then: play <#s|all>, open <#>, show <#>, print, move, delete."""
+        sc = self.sc
+        if not hasattr(sc, "media"):
+            print("This scan was made by an older dsize. Type  rescan  to build the media list.")
+            return
+        kinds, n, min_b, pats, yrs, order, include_app = set(), 50, 0, [], None, "size", False
+        for tok in arg.split():
+            low = tok.lower()
+            if low in MEDIA_WORDS:
+                kinds.add(MEDIA_WORDS[low])
+            elif low.isdigit():
+                n = int(low)
+            elif parse_size(low) is not None:
+                min_b = parse_size(low)
+            elif low.endswith("y") and low[:-1].replace(".", "", 1).isdigit():
+                yrs = float(low[:-1])
+            elif low in ("new", "newest", "old", "oldest", "name"):
+                order = low[:3] if low != "name" else "name"
+            elif low in ("all", "--all", "system"):
+                include_app = True
+            elif low.startswith("."):
+                pats.append("*" + low)
+            else:
+                pats.append(low if any(c in low for c in "*?") else "*" + low + "*")
+        base = None if self.cur is self.top_node else os.path.normcase(self.cur.path().rstrip("\\/") + os.sep)
+        cutoff = NOW - yrs * YEAR if yrs else None
+        rows, hidden = [], 0
+        for b in sc.media:
+            sz, mt, p = b
+            if sz < min_b or (cutoff and mt >= cutoff):
+                continue
+            k = media_kind(p)
+            if kinds and k not in kinds:
+                continue
+            if base and not os.path.normcase(p).startswith(base):
+                continue
+            if pats and not any(fnmatch.fnmatch(os.path.basename(p).lower(), pt) for pt in pats):
+                continue
+            if not include_app and in_app_folder(p):
+                hidden += 1
+                continue
+            rows.append(b)
+        by = {}
+        for sz, mt, p in rows:
+            r = by.setdefault(media_kind(p), [0, 0])
+            r[0] += 1
+            r[1] += sz
+        print("%s%s media files, %s%s   %s" % (C["b"], "{:,}".format(len(rows)), hs(sum(r[0] for r in rows)), C["x"],
+              "   ".join("%s: %s (%s)" % (k, "{:,}".format(by[k][0]), hs(by[k][1])) for k in ("video", "audio", "image") if k in by)))
+        if order == "new":
+            rows.sort(key=lambda r: r[1], reverse=True)
+        elif order == "old":
+            rows.sort(key=lambda r: r[1])
+        elif order == "name":
+            rows.sort(key=lambda r: os.path.basename(r[2]).lower())
         else:
-            print(self.cur.path())
+            rows.sort(reverse=True)
+        shown = rows[:n]
+        for i, (sz, mt, p) in enumerate(shown, 1):
+            k = media_kind(p)
+            col = C["c"] if k == "video" else C["g"] if k == "audio" else C["y"]
+            print("%4d  %s%-5s%s %-10s %s  %s" % (i, col, k, C["x"], hs(sz), fd(mt), p))
+        if len(rows) > n:
+            print("%s      ... %d more (media ... %d to show all, or print to save the list)%s"
+                  % (C["d"], len(rows) - n, len(rows), C["x"]))
+        if hidden:
+            print("%s      %d files in program/Windows/AppData folders hidden (add 'all' to include)%s"
+                  % (C["d"], hidden, C["x"]))
+        if not rows and not hidden:
+            print("  Nothing matches. Images/audio are indexed from %s, everything else from %s."
+                  % (hs(MEDIA_MIN), hs(sc.min_bytes)))
+        self.remember("media %s in %s" % (arg.strip() or "all", self.cur.path()), [("file", a, b, c) for a, b, c in shown])
+        if shown:
+            print("%sNext: play 1  |  play 1-5  |  open 3  |  show 3 (in Explorer)  |  print  |  move/delete%s"
+                  % (C["d"], C["x"]))
+
+    def _items(self, arg, verb):
+        rows = self._pick(arg, verb)
+        if rows is None:
+            return None
+        missing = [r for r in rows if not os.path.exists(lp(r[3]))]
+        for r in missing:
+            print("  %s no longer exists" % r[3])
+        return [r for r in rows if r not in missing]
+
+    def do_open(self, arg):
+        """open [#]      open item # from the last list with its default app (video plays, photo opens);
+                 no number: open the current folder in Explorer"""
+        if not arg.strip():
+            if IS_WIN:
+                os.startfile(self.cur.path())
+            else:
+                print(self.cur.path())
+            return
+        rows = self._items(arg, "open")
+        if not rows:
+            return
+        if len(rows) > 5:
+            print("That would open %d windows - pick up to 5, or use 'play' for a playlist." % len(rows))
+            return
+        for t, sz, mt, p in rows:
+            if t == "file" and os.path.splitext(p)[1].lower() in RUNNABLE:
+                print("  Not opening %s - it would run a program. Use  show  to see it in Explorer." % p)
+                continue
+            print("  opening %s" % p)
+            if IS_WIN:
+                os.startfile(p)
+
+    def do_show(self, arg):
+        """show <#>     show item # from the last list selected in Explorer (no number: current folder)"""
+        if not arg.strip():
+            return self.do_open("")
+        rows = self._items(arg, "show")
+        for t, sz, mt, p in (rows or [])[:5]:
+            print("  %s" % p)
+            if IS_WIN:
+                import subprocess
+                subprocess.Popen('explorer /select,"%s"' % p)
+
+    def do_play(self, arg):
+        """play <#s|all>  play items from the last list: one file opens in its player;
+                 several audio/video files become a playlist (e.g. play 1-10, play all).
+                 Several photos open the first one - use the arrow keys in the viewer for the rest."""
+        rows = self._items(arg, "play")
+        if not rows:
+            return
+        files = [r for r in rows if r[0] == "file" and media_kind(r[3])]
+        if not files:
+            print("Nothing playable selected - play works on video, audio and image files (see 'media').")
+            return
+        av = [r for r in files if media_kind(r[3]) in ("video", "audio")]
+        if len(files) == 1 or not av:
+            return self._launch(files[0][3])
+        pl = os.path.join(data_dir(), "playlist.m3u8")
+        with open(pl, "w", encoding="utf-8") as f:
+            f.write("#EXTM3U\n")
+            for t, sz, mt, p in av:
+                f.write("#EXTINF:-1,%s\n%s\n" % (os.path.splitext(os.path.basename(p))[0], p))
+        print("Playlist of %d files (%s): %s" % (len(av), hs(sum(r[1] for r in av)), pl))
+        if len(av) < len(files):
+            print("  (%d photos left out of the playlist)" % (len(files) - len(av)))
+        self._launch(pl)
+
+    def _launch(self, p):
+        print("  opening %s" % p)
+        if IS_WIN:
+            try:
+                os.startfile(p)
+            except OSError as ex:
+                print("  Windows could not open it (%s). Is a player installed for this file type?" % ex)
 
     def do_quit(self, arg):
         """quit         exit"""
@@ -1178,6 +1384,8 @@ class Browser(cmd.Cmd):
         print("%sNavigate%s  ls [n] | cd <#|name|path|..|/> | up | tree [depth] [minGB] | open" % (C["b"], C["x"]))
         print("%sAnalyse %s  top [n] | old [years] [n] | find <pattern> | ext | age | hogs | info | diff [n]" % (C["b"], C["x"]))
         print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [file.csv]" % (C["b"], C["x"]))
+        print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s> | open <#> | show <#>"
+              % (C["b"], C["x"]))
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
         print("          quit       (help <command> for details)")
         print("%sScanning is read-only. delete/move always show the list and need a typed confirmation.%s" % (C["d"], C["x"]))

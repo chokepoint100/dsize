@@ -1,59 +1,35 @@
-# dsize – project handover
+# dsize – project handover (v1.3, 2026-11-27)
 
-**What it is:** a lightweight, read-only TreeSize-style disk auditor for Windows. It's one Python file that uses only the standard library (no pip installs). It targets Python 3.11 and stays compatible with 3.9.
+**What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
+Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Location on PC:** `C:\myscripts\dsize.py` (the source file is attached to this chat as well)
+**Files:** `dsize.py` (source) and `dsize-portable-1.3.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
 
-## Usage
-```
-python dsize.py C:\              scan, then open the interactive browser
-python dsize.py C:\ --load       reopen the last saved scan without rescanning
-python dsize.py C:\ --min 5      index files >= 5 MB (default 10)
-```
-- Run the terminal as Administrator for a complete scan.
-- Scan cache: `%LOCALAPPDATA%\dsize\scan_<path>.pkl`
-- Print reports go to: `Documents\dsize_reports\<name>_<timestamp>.csv/.txt`
+## New in 1.3
+- Scan also indexes video/audio/image files from 100 KB up (`sc.media`; other files still from `--min`). Scans from 1.2 need `rescan` for this.
+- `media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all]`: lists media under the current folder with per-type totals. Program Files, Windows, ProgramData and AppData are hidden unless `all`.
+- `play <#s|all>` (one file opens in its default app; several audio/video files become `%LOCALAPPDATA%\dsize\playlist.m3u8`), `open <#>` (default app, max 5, refuses .exe/.bat/.lnk etc.), `show <#>` (Explorer with the file selected). `open` with no number still opens the current folder.
 
-## Commands
-| Command | Purpose |
-|---|---|
-| `ls [n]` | Subfolders by size, with % bars, file counts, newest date |
-| `cd <#/name/../>`, `up` | Navigate |
-| `tree [depth] [minGB]` | Folder tree |
-| `top [n]` | Largest files under the current folder |
-| `old [years] [n]` | Large files not modified for N years |
-| `find <pattern>` | Wildcard search of indexed files |
-| `ext`, `age` | Space by file type, space by age |
-| `hogs` | Known space hogs (temp, caches, update leftovers, crash dumps) |
-| `info` | Drive summary, unaccounted space, errors |
-| `print [name]` | Save the last ls/top/old/find result as a .csv and a .txt checklist, and open it |
-| `export [file]` | CSV of folders (4 levels) plus big files |
-| `open` | Open the current folder in Explorer |
+## New in 1.2
+- No path given (e.g. double-clicking dsize.cmd): lists every connected drive (label, type, size, used, free, last saved scan) and asks which to scan: numbers, letters, `all`, or a folder path; Enter = C:. Offers to reuse saved scans.
+- Several paths on the command line (`dsize C:\ E:\`) scan them all.
+- Browser: `drives` (list), `drive <#|letter|path> [--rescan]` (switch; reuses this session's scan or asks to reuse the saved one), `rescan`.
+- Empty card readers/DVD drives show as "not ready" without Windows pop-ups (SetErrorMode).
 
-## Design notes
-- Iterative `os.scandir` walk. Skips symlinks and junctions (reparse points) so nothing is double counted.
-- Progress bar uses scanned bytes against the drive's used bytes, with an ETA.
-- The tree is stored as Node objects (size, files, own, newest). A file index is kept for files at or above `--min`. Totals are tracked by extension and by age bucket.
-- It never deletes anything (this is deliberate).
+## New in 1.1
+- Windows fixes: OneDrive/dedup/CompactOS files counted (only symlinks + junctions skipped); online-only cloud files reported separately; safe dates (pre-1970/1601 no longer crash); one bad command no longer ends the session; export goes to the reports folder; WinSxS hard links counted once; compressed/sparse files counted at on-disk size; long paths (\\?\); `"D:\x\"` and `D:` arguments; real Documents folder via registry (OneDrive backup); case-insensitive hogs + works from drive root; `cd` accepts full paths; ETA over 1 hour; no crash on unprintable characters; warning when `--load` ignores `--min`.
+- Bug found while testing: the scan cache never saved (shutil's disk-usage tuple can't be pickled), so `--load` never worked. Fixed.
+- `diff [n]`: compare with the previous scan of the same path (kept automatically as `scan_<path>.prev.pkl`).
+- `ticked [file]`: load items marked [x] in a print checklist.
+- `delete <#s|all> [--permanent]` (Recycle Bin by default), `move <#s|all> [to <folder>]` (default `<drive>:\_dsize_moved\<stamp>\`, keeps structure), `restore [batch]`.
+  - Confirmation: full list + total, then type the exact phrase (`DELETE 3`, `PERMANENTLY DELETE 3`, `MOVE 3`, `RESTORE 3`).
+  - Refused: drive roots, Windows, Program Files, ProgramData itself/\Microsoft/\Package Cache, Windows.old, $Recycle.Bin, System Volume Information, pagefile/hiberfil/swapfile, user profile + main user folders, AppData\Local\Microsoft (top levels), System-attribute items, files modified since the scan, dsize's own folder.
+  - Log: `%LOCALAPPDATA%\dsize\actions.log`; move manifests `moves_<stamp>.csv`.
+  - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Written and tested in the Linux sandbox. It hasn't been run on Windows yet.
+- Tested on Linux sample folders (scan, cache, diff, print/ticked, move/restore, permanent delete, cancel, stale-file and protection rules).
+- NOT yet run on Windows: Recycle Bin call, compressed-size call, registry lookup, long-path prefix, launchers.
 
-## Ideas / backlog
-- Duplicate-file finder (size, then partial hash, then full hash)
-- Compare two scans (what grew since last time)
-- Optional "move to _to_delete folder" staging from a print list
-- Scan multiple drives (C:, E:)
-
-## Context from the first audit (2026-11-26, C: 476 GB, 49 GB free)
-The biggest reclaimable items found:
-- iPhone .ipsw firmware file (8.7 GB)
-- Nox .npbk backups (10.4 GB)
-- Norton installer leftovers (6.1 GB)
-- bitmonero (5.4 GB)
-- Defender quarantine (3.4 GB)
-- WinSxS cleanup
-- hiberfil (12.8 GB)
-- Search index (9 GB)
-- StarCraft II (25 GB)
-- `Downloads\old_download_reviewbeforedelete` (11.4 GB)
+## Backlog
+- Duplicate-file finder (size → partial hash → full hash)
