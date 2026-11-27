@@ -18,6 +18,7 @@ import collections
 import csv
 import fnmatch
 import glob
+import hashlib
 import heapq
 import os
 import pickle
@@ -26,7 +27,7 @@ import stat
 import sys
 import time
 
-VERSION = "1.3"
+VERSION = "1.4"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -194,6 +195,39 @@ def data_dir():
     d = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "dsize")
     os.makedirs(d, exist_ok=True)
     return d
+
+
+_elevated = None
+
+
+def is_elevated():
+    global _elevated
+    if _elevated is None:
+        _elevated = False
+        if IS_WIN:
+            try:
+                import ctypes
+                _elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())
+            except Exception:
+                pass
+    return _elevated
+
+
+def launch(p):
+    """Open a file/folder with its default app. Returns None or an error text.
+    From an Administrator window, Windows silently refuses to start Store apps (Photos,
+    Media Player, ...), so the file is handed to Explorer, which opens it as you."""
+    if not IS_WIN:
+        return "opening files is only supported on Windows (%s)" % p
+    try:
+        if is_elevated():
+            import subprocess
+            subprocess.Popen(["explorer.exe", disp(p)])
+        else:
+            os.startfile(disp(p))
+        return None
+    except OSError as ex:
+        return str(ex)
 
 
 def log_action(action, size, path, result):
@@ -553,6 +587,28 @@ def recycle(path):
 
 
 # ---------- interactive browser ----------
+def _read_at(f, off, n):
+    f.seek(off)
+    return f.read(n)
+
+
+def quick_hash(path, size):
+    """SHA-256 of the first, middle and last 64 KB - cheap pre-check before the full hash."""
+    h = hashlib.sha256()
+    with open(lp(path), "rb") as f:
+        for off in sorted({0, max(0, size // 2 - 32768), max(0, size - 65536)}):
+            h.update(_read_at(f, off, 65536))
+    return h.hexdigest()
+
+
+def full_hash(path, size=None):
+    h = hashlib.sha256()
+    with open(lp(path), "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 class Browser(cmd.Cmd):
     intro = None
 
@@ -657,12 +713,12 @@ class Browser(cmd.Cmd):
             print("%s     ... %d more folders (ls %d to see all)%s" % (C["d"], len(kids) - n, len(kids), C["x"]))
 
     def do_cd(self, arg):
-        """cd <#|name|path|..|/>   enter a folder by list number, name or full path; '..' up, '/' to root"""
+        """cd <#|name|path|..|home>   enter a folder by list number, name or full path; '..' up; home (or / ~) = scan root"""
         arg = arg.strip().strip('"')
         if arg in ("..", "up"):
             if self.cur.parent:
                 self.cur = self.cur.parent
-        elif arg in ("/", "\\", "~", "root"):
+        elif arg.lower() in ("/", "\\", "~", "root", "home", "top"):
             self.cur = self.top_node
         elif arg.isdigit() and 0 < int(arg) <= len(self.last_list):
             self.cur = self.last_list[int(arg) - 1]
@@ -683,6 +739,10 @@ class Browser(cmd.Cmd):
             self.cur = target
         self.set_prompt()
         self.do_ls("")
+
+    def do_home(self, arg):
+        """home         jump back to the root of the current scan (same as cd home, cd /, cd ~)"""
+        self.do_cd("home")
 
     def do_up(self, arg):
         """up           same as cd .."""
@@ -924,10 +984,7 @@ class Browser(cmd.Cmd):
                 f.write("[ ] %4d  %-10s %-10s  %s\n" % (i, hs(sz), fd(mt), p))
         print("Saved %d items (%s):\n  %s.csv\n  %s.txt" % (len(rows), hs(total), base, base))
         if IS_WIN:
-            try:
-                os.startfile(base + ".txt")
-            except OSError:
-                pass
+            launch(base + ".txt")
 
     def do_ticked(self, arg):
         """ticked [file.txt]   load the items you ticked [x] in a print checklist (default: newest one)"""
@@ -1295,6 +1352,165 @@ class Browser(cmd.Cmd):
             print("%sNext: play 1  |  play 1-5  |  open 3  |  show 3 (in Explorer)  |  print  |  move/delete%s"
                   % (C["d"], C["x"]))
 
+    # --- identical-file search ---
+    def do_match(self, arg):
+        r"""match <#|file path> [in <#|folder path|here|all>]
+                 find exact copies of one file, compared by content (SHA-256), not by name.
+                 <#>      a file from the last list (top, find, media, old, diff...)
+                 in here  search only the current folder;  in 3  folder #3 from ls;
+                 in D:\Backup  any folder in the scan;  default: the whole scan
+                 e.g.  media video   then   match 2          match "C:\Users\me\a.mp4" in here
+                 Copies found become the list for print / show / open / move / delete."""
+        text = arg.strip()
+        scope_txt = "all"
+        low = text.lower()
+        if " in " in " %s " % low:
+            i = (" %s " % low).rindex(" in ")
+            text, scope_txt = (" %s " % text)[:i].strip(), (" %s " % text)[i + 4:].strip() or "all"
+        text = text.strip('"')
+        if not text:
+            print("Say which file: match <#> (from the last list) or match <full path>.")
+            return
+        # source
+        if text.isdigit():
+            desc, rows = self.last_rows
+            i = int(text)
+            if not rows or not 1 <= i <= len(rows):
+                print("No item %s in the last list - list files first (top, find, media...)." % text)
+                return
+            if rows[i - 1][0] != "file":
+                print("Item %s is a folder - match works on a file." % text)
+                return
+            src = rows[i - 1][3]
+        else:
+            src = norm_root(text if os.path.isabs(text) or text[1:2] == ":" else os.path.join(self.cur.path(), text))
+        if not os.path.isfile(lp(src)):
+            print("Not a file (or no longer there): %s" % src)
+            return
+        # scope
+        sl = scope_txt.strip('"').lower()
+        if sl in ("all", "scan", "everything", "home", "root"):
+            scope = self.top_node
+        elif sl in ("here", ".", "this"):
+            scope = self.cur
+        elif sl.isdigit() and 0 < int(sl) <= len(self.last_list):
+            scope = self.last_list[int(sl) - 1]
+        else:
+            p = scope_txt.strip('"')
+            if os.path.isabs(p) or p[1:2] == ":":
+                scope = find_node(self.top_node, p)
+            else:       # relative: try the current folder first, then the scan root
+                scope = (find_node(self.top_node, os.path.join(self.cur.path(), p))
+                         or find_node(self.top_node, os.path.join(self.top_node.path(), p)))
+            if scope is None:
+                print("'%s' is not a folder inside this scan (%s)." % (scope_txt, self.top_node.path()))
+                return
+        size = os.stat(lp(src)).st_size
+        if size == 0:
+            print("The file is empty - every empty file would match.")
+            return
+        base = os.path.normcase(scope.path().rstrip("\\/") + os.sep)
+        nsrc = os.path.normcase(src)
+        print("%sSource:%s %s  (%s)" % (C["b"], C["x"], src, hs(size)))
+        # candidates with the same size
+        if size >= self.sc.min_bytes:
+            how = "file index"
+            pool = {os.path.normcase(b[2]): b[2] for b in self.sc.big + list(getattr(self.sc, "media", []))
+                    if os.path.normcase(b[2]).startswith(base) or scope is self.top_node}
+            cands = []
+            for np, p in pool.items():
+                if np == nsrc:
+                    continue
+                try:
+                    if os.stat(lp(p)).st_size == size:
+                        cands.append(p)
+                except OSError:
+                    pass
+        else:
+            how = "disk walk"
+            print("  Small file (under %s) - walking %s on disk to find files of the same size. Ctrl+C stops."
+                  % (hs(self.sc.min_bytes), scope.path()))
+            cands = self._walk_same_size(scope.path(), size, nsrc)
+        print("  %d other file(s) of exactly %s bytes in %s (%s)" % (len(cands), "{:,}".format(size), scope.path(), how))
+        if not cands:
+            print("  No copies - nothing else has the same size.")
+            return
+        # compare: quick sample hash first, then full SHA-256
+        try:
+            src_quick = quick_hash(src, size)
+            src_full = None
+            same = []
+            for n, p in enumerate(cands, 1):
+                sys.stdout.write("\r  comparing %d/%d %s" % (n, len(cands), os.path.basename(p)[:50].ljust(50)))
+                sys.stdout.flush()
+                try:
+                    if quick_hash(p, size) != src_quick:
+                        continue
+                    if src_full is None:
+                        src_full = full_hash(src, size)
+                    if full_hash(p, size) == src_full:
+                        same.append(p)
+                except OSError as ex:
+                    print("\n  could not read %s (%s)" % (p, ex))
+        finally:
+            sys.stdout.write("\r" + " " * 70 + "\r")
+        if src_full:
+            print("  SHA-256 %s" % src_full)
+        rows = []
+        for p in same:
+            try:
+                st = os.stat(lp(p))
+                if hasattr(os.path, "samefile") and os.path.samefile(lp(p), lp(src)):
+                    print("  (%s is the same file via a hard link - left out)" % p)
+                    continue
+                rows.append(("file", size, st.st_mtime, p))
+            except OSError:
+                pass
+        rows.sort(key=lambda r: r[3].lower())
+        if not rows:
+            print("  %sNo identical copies%s - same size, different content." % (C["g"], C["x"]))
+        else:
+            print("%s%d identical cop%s (%s could be freed):%s" % (C["b"], len(rows), "y" if len(rows) == 1 else "ies",
+                                                                hs(size * len(rows)), C["x"]))
+            for i, (t, sz, mt, p) in enumerate(rows, 1):
+                print("%4d  %-10s %s  %s" % (i, hs(sz), fd(mt), p))
+            print("%sThe source is not in this list. Next: show 1 | open 1 | print | move 1 | delete 1%s" % (C["d"], C["x"]))
+        if rows:          # keep the previous list when nothing was found, so its numbers stay usable
+            self.remember("match %s" % os.path.basename(src), rows)
+
+    do_same = do_match
+
+    def _walk_same_size(self, root, size, nsrc):
+        out, stack, seen = [], [lp(root)], 0
+        last = 0
+        while stack:
+            path = stack.pop()
+            try:
+                it = os.scandir(path)
+            except OSError:
+                continue
+            with it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                        if Scanner.is_link(e, getattr(st, "st_file_attributes", 0), getattr(st, "st_reparse_tag", None)):
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                            continue
+                        seen += 1
+                        if st.st_size == size and not getattr(st, "st_file_attributes", 0) & CLOUD_ATTRS \
+                                and os.path.normcase(disp(e.path)) != nsrc:
+                            out.append(disp(e.path))
+                    except OSError:
+                        pass
+            if time.time() - last > 0.25:
+                last = time.time()
+                sys.stdout.write("\r  %s files checked, %d same size" % ("{:,}".format(seen), len(out)))
+                sys.stdout.flush()
+        sys.stdout.write("\r" + " " * 70 + "\r")
+        return out
+
     def _items(self, arg, verb):
         rows = self._pick(arg, verb)
         if rows is None:
@@ -1308,10 +1524,9 @@ class Browser(cmd.Cmd):
         """open [#]      open item # from the last list with its default app (video plays, photo opens);
                  no number: open the current folder in Explorer"""
         if not arg.strip():
-            if IS_WIN:
-                os.startfile(self.cur.path())
-            else:
-                print(self.cur.path())
+            err = launch(self.cur.path())
+            if err:
+                print(err)
             return
         rows = self._items(arg, "open")
         if not rows:
@@ -1323,9 +1538,7 @@ class Browser(cmd.Cmd):
             if t == "file" and os.path.splitext(p)[1].lower() in RUNNABLE:
                 print("  Not opening %s - it would run a program. Use  show  to see it in Explorer." % p)
                 continue
-            print("  opening %s" % p)
-            if IS_WIN:
-                os.startfile(p)
+            self._launch(p)
 
     def do_show(self, arg):
         """show <#>     show item # from the last list selected in Explorer (no number: current folder)"""
@@ -1364,11 +1577,9 @@ class Browser(cmd.Cmd):
 
     def _launch(self, p):
         print("  opening %s" % p)
-        if IS_WIN:
-            try:
-                os.startfile(p)
-            except OSError as ex:
-                print("  Windows could not open it (%s). Is a player installed for this file type?" % ex)
+        err = launch(p)
+        if err:
+            print("  %sCould not open it: %s%s  (Is an app set for this file type? Try: show)" % (C["y"], err, C["x"]))
 
     def do_quit(self, arg):
         """quit         exit"""
@@ -1381,8 +1592,9 @@ class Browser(cmd.Cmd):
             return cmd.Cmd.do_help(self, arg)
         print("dsize %s - TreeSize-style disk auditor" % VERSION)
         print("%sDrives  %s  drives | drive <#|letter|path> [--rescan] | rescan" % (C["b"], C["x"]))
-        print("%sNavigate%s  ls [n] | cd <#|name|path|..|/> | up | tree [depth] [minGB] | open" % (C["b"], C["x"]))
+        print("%sNavigate%s  ls [n] | cd <#|name|path|..> | up | home | tree [depth] [minGB] | open" % (C["b"], C["x"]))
         print("%sAnalyse %s  top [n] | old [years] [n] | find <pattern> | ext | age | hogs | info | diff [n]" % (C["b"], C["x"]))
+        print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
         print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [file.csv]" % (C["b"], C["x"]))
         print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s> | open <#> | show <#>"
               % (C["b"], C["x"]))

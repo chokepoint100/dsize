@@ -1,9 +1,15 @@
-# dsize – project handover (v1.3, 2026-11-27)
+# dsize – project handover (v1.4, 2026-11-27)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.3.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.4.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.4
+- `match <#|file> [in <scope>]`: exact copies by size -> quick sample hash -> full SHA-256. Index for files >= --min, disk walk for smaller ones. Hard links excluded.
+- `home` / `cd home`.
+- `launch()`: when elevated, files are opened via explorer.exe (Store apps refuse to start from an admin process) - fixes .png not opening from dsize-admin.cmd.
+- Full change history: CHANGELOG.md. Git repo with tags: dsize-github-repo.zip.
 
 ## New in 1.3
 - Scan also indexes video/audio/image files from 100 KB up (`sc.media`; other files still from `--min`). Scans from 1.2 need `rescan` for this.
