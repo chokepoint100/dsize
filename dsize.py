@@ -26,10 +26,11 @@ import pickle
 import re
 import shutil
 import stat
+import struct as _st
 import sys
 import time
 
-VERSION = "1.7"
+VERSION = "1.8"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -633,6 +634,13 @@ DOC_WORDS = {"pdf": "pdf", "pdfs": "pdf", "word": "word", "doc": "word", "docs":
 DOC_TEXT_MAX = 200 * 1024 * 1024        # don't read inside files bigger than this
 
 
+def fdt(mt):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(mt))
+    except (OSError, OverflowError, ValueError):
+        return "????-??-??"
+
+
 def doc_kind(path):
     return DOC_EXT.get(os.path.splitext(path)[1].lower())
 
@@ -715,6 +723,834 @@ def doc_text(path, size):
             return raw.decode("cp1252", "replace"), None
     except (OSError, KeyError, ValueError, RuntimeError) as ex:
         return None, "unreadable (%s)" % ex.__class__.__name__
+
+
+# ---------- file metadata (stdlib only, best effort per format) ----------
+
+META_LABELS = [
+    ("title", "Title"), ("artist", "Artist"), ("albumartist", "Album artist"), ("album", "Album"),
+    ("track", "Track"), ("genre", "Genre"), ("author", "Author"), ("last_saved_by", "Last saved by"),
+    ("company", "Company"), ("subject", "Subject"), ("keywords", "Keywords"), ("description", "Description"),
+    ("comment", "Comment"), ("publisher", "Publisher"), ("language", "Language"),
+    ("date_taken", "Date taken"), ("created", "Created (in file)"), ("modified_meta", "Modified (in file)"),
+    ("year", "Year"), ("duration", "Duration"), ("width", "Width"), ("height", "Height"),
+    ("camera", "Camera"), ("lens", "Lens"), ("iso", "ISO"), ("exposure", "Exposure"), ("aperture", "Aperture"),
+    ("focal", "Focal length"), ("gps", "GPS"), ("pages", "Pages"), ("slides", "Slides"), ("words", "Words"),
+    ("lines", "Lines"), ("bitrate", "Bitrate"), ("samplerate", "Sample rate"), ("channels", "Channels"),
+    ("application", "Made with"), ("software", "Software"), ("copyright", "Copyright"),
+]
+META_ALIASES = {
+    "author": ("author", "artist", "albumartist", "last_saved_by"), "creator": ("author", "artist"),
+    "artist": ("artist", "albumartist", "author"), "camera": ("camera",), "make": ("camera",), "model": ("camera",),
+    "date": ("date_taken", "created", "modified_meta", "year"), "taken": ("date_taken",),
+    "app": ("application", "software"), "program": ("application", "software"),
+    "minutes": ("duration",), "mins": ("duration",), "length": ("duration",), "seconds": ("duration",),
+    "secs": ("duration",), "resolution": ("width",), "page": ("pages",), "tag": ("keywords",), "tags": ("keywords",),
+}
+META_NUMERIC = {"duration", "width", "height", "pages", "slides", "words", "lines", "year", "iso", "bitrate",
+                "samplerate", "channels", "track"}
+
+
+def _clean(s):
+    s = re.sub(r"[\x00-\x1f]+", " ", s or "").strip()
+    return s
+
+
+def _year_of(*vals):
+    for v in vals:
+        m = re.search(r"(1[89]\d\d|20\d\d)", str(v or ""))
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _norm_date(s):
+    """'2019:07:14 10:22:01' / '2019-07-14T10:22:01Z' / 'D:20190714102201' -> '2019-07-14 10:22'."""
+    m = re.search(r"(\d{4})[:\-]?(\d{2})[:\-]?(\d{2})(?:[ T]?(\d{2}):?(\d{2}))?", str(s or ""))
+    if not m:
+        return _clean(str(s or ""))
+    y, mo, d, h, mi = m.groups()
+    return "%s-%s-%s%s" % (y, mo, d, " %s:%s" % (h, mi) if h else "")
+
+
+def _ratio(v):
+    try:
+        n, d = v
+        return n / float(d) if d else 0.0
+    except (TypeError, ValueError):
+        return None
+
+
+# --- images ---
+def _tiff_exif(data, meta):
+    if data[:2] not in (b"II", b"MM"):
+        return
+    e = "<" if data[:2] == b"II" else ">"
+    L = len(data)
+    sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}
+
+    def ifd(off):
+        out = {}
+        if not 0 < off < L - 2:
+            return out
+        n = _st.unpack_from(e + "H", data, off)[0]
+        for i in range(min(n, 400)):
+            p = off + 2 + i * 12
+            if p + 12 > L:
+                break
+            tag, typ, cnt = _st.unpack_from(e + "HHI", data, p)
+            sz = sizes.get(typ, 1) * cnt
+            v = p + 8 if sz <= 4 else _st.unpack_from(e + "I", data, p + 8)[0]
+            if v + sz > L or cnt == 0:
+                continue
+            if typ == 2:
+                out[tag] = data[v:v + cnt].split(b"\0")[0].decode("utf-8", "replace").strip()
+            elif typ in (3, 4, 9):
+                f = {3: "H", 4: "I", 9: "i"}[typ]
+                vals = [_st.unpack_from(e + f, data, v + k * sizes[typ])[0] for k in range(min(cnt, 4))]
+                out[tag] = vals[0] if cnt == 1 else vals
+            elif typ in (5, 10):
+                f = "II" if typ == 5 else "ii"
+                vals = [_st.unpack_from(e + f, data, v + k * 8) for k in range(min(cnt, 4))]
+                out[tag] = vals[0] if cnt == 1 else vals
+        return out
+
+    i0 = ifd(_st.unpack_from(e + "I", data, 4)[0])
+    ex = ifd(i0[0x8769]) if isinstance(i0.get(0x8769), int) else {}
+    gp = ifd(i0[0x8825]) if isinstance(i0.get(0x8825), int) else {}
+    make, model = i0.get(0x010F, ""), i0.get(0x0110, "")
+    if model or make:
+        meta["camera"] = _clean(model if make and model.lower().startswith(make.split()[0].lower()) else
+                                ("%s %s" % (make, model)).strip())
+    for tag, key in ((0x010E, "description"), (0x013B, "author"), (0x0131, "software"), (0x8298, "copyright")):
+        if i0.get(tag):
+            meta[key] = _clean(str(i0[tag]))
+    dt = ex.get(0x9003) or ex.get(0x9004) or i0.get(0x0132)
+    if dt:
+        meta["date_taken"] = _norm_date(dt)
+    if ex.get(0xA434):
+        meta["lens"] = _clean(ex[0xA434])
+    iso = ex.get(0x8827)
+    if iso:
+        meta["iso"] = iso[0] if isinstance(iso, list) else iso
+    r = _ratio(ex.get(0x829A))
+    if r:
+        meta["exposure"] = ("1/%d s" % round(1 / r)) if r < 1 else ("%g s" % r)
+    r = _ratio(ex.get(0x829D))
+    if r:
+        meta["aperture"] = "f/%.1f" % r
+    r = _ratio(ex.get(0x920A))
+    if r:
+        meta["focal"] = "%g mm" % r
+    for tag, key in ((0xA002, "width"), (0xA003, "height")):
+        v = ex.get(tag)
+        if isinstance(v, int) and v:
+            meta.setdefault(key, v)
+    for tag, key in ((0x0100, "width"), (0x0101, "height")):
+        v = i0.get(tag)
+        if isinstance(v, int) and v and key not in meta:
+            meta[key] = v
+    try:
+        def dms(v):
+            return sum(_ratio(x) / f for x, f in zip(v, (1, 60, 3600)))
+        lat, lon = dms(gp[2]), dms(gp[4])
+        if gp.get(1, "N").upper().startswith("S"):
+            lat = -lat
+        if gp.get(3, "E").upper().startswith("W"):
+            lon = -lon
+        if lat or lon:
+            meta["gps"] = "%.5f, %.5f" % (lat, lon)
+    except (KeyError, TypeError, ZeroDivisionError):
+        pass
+
+
+def _meta_jpeg(f, meta):
+    data = f.read(512 * 1024)
+    i = 2
+    while i + 4 <= len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        mk = data[i + 1]
+        if mk in (0xD8, 0x01) or 0xD0 <= mk <= 0xD7:
+            i += 2
+            continue
+        if mk == 0xDA:
+            break
+        ln = _st.unpack_from(">H", data, i + 2)[0]
+        seg = data[i + 4:i + 2 + ln]
+        if mk == 0xE1 and seg[:6] == b"Exif\0\0":
+            _tiff_exif(seg[6:], meta)
+        elif mk in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and len(seg) >= 5:
+            meta["height"], meta["width"] = _st.unpack_from(">HH", seg, 1)
+        i += 2 + ln
+
+
+def _meta_png(f, meta):
+    if f.read(8) != b"\x89PNG\r\n\x1a\n":
+        return
+    for _ in range(2000):
+        h = f.read(8)
+        if len(h) < 8:
+            break
+        ln, typ = _st.unpack(">I4s", h)
+        if typ == b"IHDR":
+            meta["width"], meta["height"] = _st.unpack(">II", f.read(8))
+            f.seek(ln - 8 + 4, 1)
+        elif typ in (b"tEXt", b"iTXt", b"eXIf") and ln < 1 << 20:
+            body = f.read(ln)
+            f.seek(4, 1)
+            if typ == b"eXIf":
+                _tiff_exif(body, meta)
+                continue
+            key, _, val = body.partition(b"\0")
+            if typ == b"iTXt":
+                val = val[2:].split(b"\0", 2)[-1]
+            key = key.decode("latin-1").lower()
+            val = _clean(val.decode("utf-8", "replace"))
+            k = {"title": "title", "author": "author", "description": "description", "copyright": "copyright",
+                 "software": "software", "creation time": "created", "comment": "comment"}.get(key)
+            if k and val:
+                meta[k] = _norm_date(val) if k == "created" else val
+        elif typ == b"IEND":
+            break
+        else:
+            f.seek(ln + 4, 1)
+
+
+def _meta_image_basic(path, f, meta, ext):
+    head = f.read(64 * 1024)
+    if ext == ".gif" and head[:3] == b"GIF":
+        meta["width"], meta["height"] = _st.unpack_from("<HH", head, 6)
+    elif ext == ".bmp" and head[:2] == b"BM":
+        w, h = _st.unpack_from("<ii", head, 18)
+        meta["width"], meta["height"] = w, abs(h)
+    elif ext == ".webp" and head[:4] == b"RIFF":
+        if head[12:16] == b"VP8X":
+            meta["width"] = 1 + int.from_bytes(head[24:27], "little")
+            meta["height"] = 1 + int.from_bytes(head[27:30], "little")
+        elif head[12:16] == b"VP8 ":
+            meta["width"] = _st.unpack_from("<H", head, 26)[0] & 0x3FFF
+            meta["height"] = _st.unpack_from("<H", head, 28)[0] & 0x3FFF
+        j = head.find(b"EXIF")
+        if j > 0:
+            _tiff_exif(head[j + 8:].lstrip(b"Exif\0"), meta)
+    elif head[:4] in (b"II*\0", b"MM\0*"):          # TIFF and most camera RAW files
+        f.seek(0)
+        _tiff_exif(f.read(4 * 1024 * 1024), meta)
+    elif ext in (".heic", ".heif", ".avif"):
+        j = head.find(b"Exif\0\0")
+        if j > 0:
+            _tiff_exif(head[j + 6:], meta)
+
+
+# --- audio ---
+def _vorbis_comments(data, meta):
+    try:
+        vl = _st.unpack_from("<I", data, 0)[0]
+        p = 4 + vl
+        n = _st.unpack_from("<I", data, p)[0]
+        p += 4
+        for _ in range(min(n, 500)):
+            ln = _st.unpack_from("<I", data, p)[0]
+            kv = data[p + 4:p + 4 + ln].decode("utf-8", "replace")
+            p += 4 + ln
+            k, _, v = kv.partition("=")
+            k = {"title": "title", "artist": "artist", "album": "album", "albumartist": "albumartist",
+                 "album artist": "albumartist", "date": "year", "year": "year", "genre": "genre",
+                 "tracknumber": "track", "comment": "comment", "description": "comment",
+                 "copyright": "copyright"}.get(k.lower())
+            if k and v:
+                meta[k] = _clean(v)
+    except _st.error:
+        pass
+
+
+def _id3_text(b):
+    if not b:
+        return ""
+    enc, b = b[0], b[1:]
+    try:
+        s = b.decode({0: "latin-1", 1: "utf-16", 2: "utf-16-be", 3: "utf-8"}.get(enc, "latin-1"))
+    except UnicodeDecodeError:
+        s = b.decode("latin-1")
+    return _clean(s.replace("\0", " / ").strip(" /"))
+
+
+def _meta_mp3(f, meta, size):
+    head = f.read(10)
+    tagsize = 0
+    if head[:3] == b"ID3":
+        ver = head[3]
+        tagsize = 10 + ((head[6] << 21) | (head[7] << 14) | (head[8] << 7) | head[9])
+        data = f.read(min(tagsize - 10, 4 * 1024 * 1024))
+        p = 0
+        if head[5] & 0x40 and ver >= 3:
+            p = 4 + (_st.unpack_from(">I", data, 0)[0] if ver == 3 else
+                     ((data[0] << 21) | (data[1] << 14) | (data[2] << 7) | data[3]) - 4)
+        ids = {"TIT2": "title", "TT2": "title", "TPE1": "artist", "TP1": "artist", "TALB": "album",
+               "TAL": "album", "TPE2": "albumartist", "TP2": "albumartist", "TYER": "year", "TYE": "year",
+               "TDRC": "year", "TCON": "genre", "TCO": "genre", "TRCK": "track", "TRK": "track",
+               "TCOP": "copyright", "TENC": "software"}
+        while p + 10 <= len(data):
+            if ver == 2:
+                fid, ln = data[p:p + 3].decode("latin-1"), int.from_bytes(data[p + 3:p + 6], "big")
+                hl = 6
+            else:
+                fid = data[p:p + 4].decode("latin-1")
+                b = data[p + 4:p + 8]
+                ln = ((b[0] << 21) | (b[1] << 14) | (b[2] << 7) | b[3]) if ver == 4 else _st.unpack(">I", b)[0]
+                hl = 10
+            if not fid.strip("\0") or ln <= 0:
+                break
+            body = data[p + hl:p + hl + ln]
+            if fid in ids:
+                v = _id3_text(body)
+                if v:
+                    if ids[fid] == "genre":
+                        v = re.sub(r"^\(\d+\)", "", v) or v
+                    meta[ids[fid]] = v
+            elif fid in ("COMM", "COM") and len(body) > 4:
+                v = _id3_text(body[:1] + body[4:].split(b"\0", 1)[-1])
+                if v:
+                    meta["comment"] = v
+            p += hl + ln
+    # first MPEG frame: bitrate, sample rate, duration (Xing/Info frame count, else constant bitrate)
+    f.seek(tagsize)
+    buf = f.read(64 * 1024)
+    for i in range(len(buf) - 4):
+        if buf[i] == 0xFF and buf[i + 1] & 0xE0 == 0xE0:
+            b1, b2, b3 = buf[i + 1], buf[i + 2], buf[i + 3]
+            ver_bits, layer, bri, sri = (b1 >> 3) & 3, (b1 >> 1) & 3, b2 >> 4, (b2 >> 2) & 3
+            if layer != 1 or ver_bits == 1 or bri in (0, 15) or sri == 3:
+                continue
+            mpeg1 = ver_bits == 3
+            br = ([0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320] if mpeg1 else
+                  [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160])[bri]
+            sr = [44100, 48000, 32000][sri] // (1 if mpeg1 else 2 if ver_bits == 2 else 4)
+            mono = (b3 >> 6) == 3
+            spf = 1152 if mpeg1 else 576
+            xo = i + 4 + ((17 if mono else 32) if mpeg1 else (9 if mono else 17))
+            meta["samplerate"], meta["channels"] = sr, 1 if mono else 2
+            if buf[xo:xo + 4] in (b"Xing", b"Info") and _st.unpack_from(">I", buf, xo + 4)[0] & 1:
+                frames = _st.unpack_from(">I", buf, xo + 8)[0]
+                meta["duration"] = frames * spf / float(sr)
+                if meta["duration"]:
+                    meta["bitrate"] = int((size - tagsize) * 8 / meta["duration"] / 1000)
+            else:
+                meta["bitrate"] = br
+                meta["duration"] = (size - tagsize) * 8 / (br * 1000.0)
+            break
+    if "title" not in meta and size > 128:
+        f.seek(size - 128)
+        t = f.read(128)
+        if t[:3] == b"TAG":
+            for k, a, b in (("title", 3, 33), ("artist", 33, 63), ("album", 63, 93), ("year", 93, 97)):
+                v = _clean(t[a:b].decode("latin-1").strip("\0 "))
+                if v:
+                    meta.setdefault(k, v)
+
+
+def _meta_flac(f, meta):
+    if f.read(4) != b"fLaC":
+        return
+    for _ in range(64):
+        h = f.read(4)
+        if len(h) < 4:
+            break
+        last, typ, ln = h[0] & 0x80, h[0] & 0x7F, int.from_bytes(h[1:4], "big")
+        body = f.read(ln)
+        if typ == 0 and len(body) >= 18:
+            x = int.from_bytes(body[10:18], "big")
+            sr, ch, total = x >> 44, ((x >> 41) & 7) + 1, x & 0xFFFFFFFFF
+            meta["samplerate"], meta["channels"] = sr, ch
+            if sr:
+                meta["duration"] = total / float(sr)
+        elif typ == 4:
+            _vorbis_comments(body, meta)
+        if last:
+            break
+
+
+def _meta_ogg(f, meta, size):
+    head = f.read(128 * 1024)
+    sr = 48000 if b"OpusHead" in head else None
+    j = head.find(b"\x01vorbis")
+    if j >= 0 and sr is None:
+        sr = _st.unpack_from("<I", head, j + 12)[0]
+        meta["channels"] = head[j + 11]
+    for marker in (b"\x03vorbis", b"OpusTags"):
+        j = head.find(marker)
+        if j >= 0:
+            _vorbis_comments(head[j + len(marker):], meta)
+            break
+    if sr:
+        meta["samplerate"] = sr
+        f.seek(max(0, size - 64 * 1024))
+        tail = f.read()
+        k = tail.rfind(b"OggS")
+        if k >= 0 and k + 14 <= len(tail):
+            gran = _st.unpack_from("<q", tail, k + 6)[0]
+            if gran > 0:
+                meta["duration"] = gran / float(sr)
+
+
+def _meta_riff(f, meta, size):
+    head = f.read(12)
+    if head[:4] != b"RIFF":
+        return
+    form = head[8:12]
+    data = f.read(min(size, 2 * 1024 * 1024))
+    if form == b"WAVE":
+        j = data.find(b"fmt ")
+        if j >= 0:
+            ch, rate, byterate = _st.unpack_from("<HII", data, j + 10)
+            meta["channels"], meta["samplerate"] = ch, rate
+            k = data.find(b"data", j)
+            if k >= 0 and byterate:
+                meta["duration"] = _st.unpack_from("<I", data, k + 4)[0] / float(byterate)
+                meta["bitrate"] = byterate * 8 // 1000
+    elif form == b"AVI ":
+        j = data.find(b"avih")
+        if j >= 0:
+            usf, = _st.unpack_from("<I", data, j + 8)
+            frames, = _st.unpack_from("<I", data, j + 24)
+            meta["width"], meta["height"] = _st.unpack_from("<II", data, j + 40)
+            if usf and frames:
+                meta["duration"] = frames * usf / 1e6
+    j = data.find(b"INFO")
+    if j >= 0:
+        p, end = j + 4, min(len(data), j + 64 * 1024)
+        names = {b"INAM": "title", b"IART": "artist", b"IPRD": "album", b"ICRD": "year", b"IGNR": "genre",
+                 b"ICMT": "comment", b"ISFT": "software", b"ICOP": "copyright"}
+        while p + 8 <= end:
+            cid, ln = data[p:p + 4], _st.unpack_from("<I", data, p + 4)[0]
+            if cid in names:
+                meta[names[cid]] = _clean(data[p + 8:p + 8 + ln].decode("latin-1").strip("\0"))
+            elif not cid.isalnum():
+                break
+            p += 8 + ln + (ln & 1)
+
+
+def _meta_mp4(f, meta, size):
+    def atoms(buf, start, end):
+        p = start
+        while p + 8 <= end:
+            sz, typ = _st.unpack_from(">I4s", buf, p)
+            hl = 8
+            if sz == 1:
+                sz, hl = _st.unpack_from(">Q", buf, p + 8)[0], 16
+            elif sz == 0:
+                sz = end - p
+            if sz < hl:
+                break
+            yield typ, p + hl, min(p + sz, end)
+            p += sz
+
+    # find moov at top level by seeking (it can sit at the end of the file)
+    pos, moov = 0, None
+    while pos + 8 <= size:
+        f.seek(pos)
+        h = f.read(16)
+        if len(h) < 8:
+            break
+        sz, typ = _st.unpack_from(">I4s", h, 0)
+        if sz == 1:
+            sz = _st.unpack_from(">Q", h, 8)[0]
+        elif sz == 0:
+            sz = size - pos
+        if sz < 8:
+            break
+        if typ == b"moov":
+            f.seek(pos)
+            moov = f.read(min(sz, 64 * 1024 * 1024))
+            break
+        pos += sz
+    if not moov:
+        return
+    keys = []
+    names = {b"\xa9nam": "title", b"\xa9ART": "artist", b"aART": "albumartist", b"\xa9alb": "album",
+             b"\xa9day": "year", b"\xa9gen": "genre", b"\xa9cmt": "comment", b"\xa9too": "software",
+             b"cprt": "copyright", b"desc": "description", b"\xa9wrt": "author"}
+    mdta = {"com.apple.quicktime.make": "make", "com.apple.quicktime.model": "model",
+            "com.apple.quicktime.creationdate": "date_taken", "com.apple.quicktime.location.iso6709": "gps",
+            "com.apple.quicktime.software": "software", "com.apple.quicktime.title": "title"}
+    extra = {}
+
+    def walk(start, end, depth):
+        for typ, s, e in atoms(moov, start, end):
+            if typ == b"mvhd":
+                v = moov[s]
+                if v == 1:
+                    ct, _, ts, dur = _st.unpack_from(">QQIQ", moov, s + 4)
+                else:
+                    ct, _, ts, dur = _st.unpack_from(">IIII", moov, s + 4)
+                if ts:
+                    meta["duration"] = dur / float(ts)
+                if ct > 2082844800:
+                    meta["created"] = time.strftime("%Y-%m-%d %H:%M", time.gmtime(ct - 2082844800))
+            elif typ == b"tkhd" and e - s >= 84:
+                w, h = _st.unpack_from(">II", moov, e - 8)
+                if w >> 16 and h >> 16 and "width" not in meta:
+                    meta["width"], meta["height"] = w >> 16, h >> 16
+            elif typ in (b"trak", b"udta", b"mdia", b"ilst") and depth < 6:
+                walk(s, e, depth + 1)
+            elif typ == b"meta" and depth < 6:
+                walk(s + (4 if moov[s:s + 4] == b"\0\0\0\0" else 0), e, depth + 1)
+            elif typ == b"keys":
+                n = _st.unpack_from(">I", moov, s + 4)[0]
+                p = s + 8
+                for _ in range(min(n, 200)):
+                    ln = _st.unpack_from(">I", moov, p)[0]
+                    keys.append(moov[p + 8:p + ln].decode("utf-8", "replace"))
+                    p += max(ln, 8)
+            elif typ in names or (len(typ) == 4 and typ[:3] == b"\0\0\0" and keys):
+                for t2, s2, e2 in atoms(moov, s, e):
+                    if t2 == b"data":
+                        val = _clean(moov[s2 + 8:e2].decode("utf-8", "replace"))
+                        if typ in names:
+                            meta[names[typ]] = val
+                        else:
+                            idx = _st.unpack(">I", typ)[0] - 1
+                            if 0 <= idx < len(keys) and keys[idx] in mdta:
+                                extra[mdta[keys[idx]]] = val
+            elif typ == b"\xa9xyz":
+                meta["gps"] = _clean(moov[s + 4:e].decode("latin-1"))
+
+    walk(8, len(moov), 0)
+    if extra.get("make") or extra.get("model"):
+        meta["camera"] = ("%s %s" % (extra.get("make", ""), extra.get("model", ""))).strip()
+    for k in ("date_taken", "gps", "software", "title"):
+        if extra.get(k):
+            meta[k] = _norm_date(extra[k]) if k == "date_taken" else extra[k]
+
+
+def _meta_mkv(f, meta):
+    data = f.read(2 * 1024 * 1024)
+
+    def vint(p, keep_marker=False):
+        b = data[p]
+        n = 1
+        while n <= 8 and not b & (0x80 >> (n - 1)):
+            n += 1
+        if n > 8:
+            raise ValueError
+        v = b if keep_marker else b & (0xFF >> n)
+        for k in range(1, n):
+            v = (v << 8) | data[p + k]
+        return v, n
+
+    scale = 1000000
+
+    def walk(p, end, depth):
+        nonlocal scale
+        while p < end and p < len(data) - 2:
+            eid, n1 = vint(p, True)
+            sz, n2 = vint(p + n1)
+            s = p + n1 + n2
+            if eid == 0x1F43B675:          # Cluster: media data starts, stop
+                return
+            if eid in (0x18538067, 0x1549A966, 0x1654AE6B, 0xAE, 0xE0) and depth < 5:
+                walk(s, min(s + sz, len(data)), depth + 1)
+            elif eid == 0x2AD7B1:
+                scale = int.from_bytes(data[s:s + sz], "big")
+            elif eid == 0x4489:
+                meta["_mkvdur"] = _st.unpack(">f" if sz == 4 else ">d", data[s:s + sz])[0]
+            elif eid == 0x7BA9:
+                meta["title"] = _clean(data[s:s + sz].decode("utf-8", "replace"))
+            elif eid == 0x4D80:
+                meta["software"] = _clean(data[s:s + sz].decode("utf-8", "replace"))
+            elif eid == 0x4461 and sz == 8:
+                ns = _st.unpack(">q", data[s:s + 8])[0]
+                meta["created"] = time.strftime("%Y-%m-%d %H:%M", time.gmtime(978307200 + ns / 1e9))
+            elif eid == 0xB0 and "width" not in meta:
+                meta["width"] = int.from_bytes(data[s:s + sz], "big")
+            elif eid == 0xBA and "height" not in meta:
+                meta["height"] = int.from_bytes(data[s:s + sz], "big")
+            p = s + sz
+
+    try:
+        if data[:4] == b"\x1a\x45\xdf\xa3":
+            walk(0, len(data), 0)
+    except (ValueError, IndexError, _st.error):
+        pass
+    d = meta.pop("_mkvdur", None)
+    if d:
+        meta["duration"] = d * scale / 1e9
+
+
+# --- documents ---
+def _xml_tag(xml, *tags):
+    import html
+    for t in tags:
+        m = re.search(r"<%s(?:\s[^>]*)?>(.*?)</%s>" % (t, t), xml, re.S)
+        if m:
+            v = _clean(html.unescape(re.sub(r"<[^>]+>", " ", m.group(1))))
+            if v:
+                return v
+    return ""
+
+
+def _meta_office(path, meta, ext):
+    import zipfile
+    with zipfile.ZipFile(lp(path)) as z:
+        names = set(z.namelist())
+        if "docProps/core.xml" in names:
+            core = z.read("docProps/core.xml").decode("utf-8", "replace")
+            for key, tags in (("title", ("dc:title",)), ("subject", ("dc:subject",)), ("author", ("dc:creator",)),
+                              ("keywords", ("cp:keywords",)), ("description", ("dc:description",)),
+                              ("last_saved_by", ("cp:lastModifiedBy",)), ("created", ("dcterms:created",)),
+                              ("modified_meta", ("dcterms:modified",))):
+                v = _xml_tag(core, *tags)
+                if v:
+                    meta[key] = _norm_date(v) if key in ("created", "modified_meta") else v
+        if "docProps/app.xml" in names:
+            app = z.read("docProps/app.xml").decode("utf-8", "replace")
+            for key, tag in (("application", "Application"), ("company", "Company"), ("pages", "Pages"),
+                             ("words", "Words"), ("slides", "Slides")):
+                v = _xml_tag(app, tag)
+                if v:
+                    meta[key] = int(v) if key in ("pages", "words", "slides") and v.isdigit() else v
+        if "meta.xml" in names:          # OpenDocument
+            mx = z.read("meta.xml").decode("utf-8", "replace")
+            for key, tags in (("title", ("dc:title",)), ("subject", ("dc:subject",)),
+                              ("author", ("meta:initial-creator", "dc:creator")), ("last_saved_by", ("dc:creator",)),
+                              ("keywords", ("meta:keyword",)), ("created", ("meta:creation-date",)),
+                              ("modified_meta", ("dc:date",)), ("application", ("meta:generator",))):
+                v = _xml_tag(mx, *tags)
+                if v:
+                    meta[key] = _norm_date(v) if key in ("created", "modified_meta") else v
+            for key, attr in (("pages", "page-count"), ("words", "word-count")):
+                m = re.search(r'meta:%s="(\d+)"' % attr, mx)
+                if m:
+                    meta[key] = int(m.group(1))
+        if ext == ".epub" and "META-INF/container.xml" in names:
+            m = re.search(r'full-path="([^"]+)"', z.read("META-INF/container.xml").decode("utf-8", "replace"))
+            if m and m.group(1) in names:
+                opf = z.read(m.group(1)).decode("utf-8", "replace")
+                for key, tag in (("title", "dc:title"), ("author", "dc:creator"), ("publisher", "dc:publisher"),
+                                 ("language", "dc:language"), ("created", "dc:date"), ("subject", "dc:subject")):
+                    v = _xml_tag(opf, tag)
+                    if v:
+                        meta[key] = _norm_date(v) if key == "created" else v
+
+
+def _pdf_str(b):
+    b = b.strip()
+    if b.startswith(b"<") and not b.startswith(b"<<"):
+        try:
+            b = bytes.fromhex(re.sub(rb"[^0-9a-fA-F]", b"", b[1:-1]).decode())
+        except ValueError:
+            return ""
+    elif b.startswith(b"("):
+        b = b[1:-1]
+        b = re.sub(rb"\\([nrtbf()\\])", lambda x: {b"n": b"\n", b"r": b"\r", b"t": b"\t"}.get(x.group(1), x.group(1)), b)
+        b = re.sub(rb"\\([0-7]{1,3})", lambda x: bytes([int(x.group(1), 8) & 255]), b)
+    if b[:2] in (b"\xfe\xff", b"\xff\xfe"):
+        return _clean(b.decode("utf-16", "replace"))
+    try:
+        return _clean(b.decode("utf-8"))
+    except UnicodeDecodeError:
+        return _clean(b.decode("latin-1"))
+
+
+def _meta_pdf(f, meta, size):
+    data = f.read(min(size, 64 * 1024 * 1024))
+    m = re.match(rb"%PDF-(\d\.\d)", data)
+    if m:
+        meta["software"] = "PDF %s" % m.group(1).decode()
+    for key, name in (("title", b"Title"), ("author", b"Author"), ("subject", b"Subject"), ("keywords", b"Keywords"),
+                      ("application", b"Creator"), ("software", b"Producer"), ("created", b"CreationDate"),
+                      ("modified_meta", b"ModDate")):
+        for mm in re.finditer(rb"/" + name + rb"\s*(\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]*>)", data):
+            v = _pdf_str(mm.group(1))
+            if v:
+                meta[key] = _norm_date(v) if key in ("created", "modified_meta") else v
+    if "title" not in meta or "author" not in meta:      # XMP metadata (uncompressed in most files)
+        x = data.find(b"<x:xmpmeta")
+        if x >= 0:
+            xmp = data[x:x + 200000].decode("utf-8", "replace")
+            for key, tag in (("title", "dc:title"), ("author", "dc:creator"), ("created", "xmp:CreateDate"),
+                             ("application", "xmp:CreatorTool")):
+                if key not in meta:
+                    v = _xml_tag(xmp, tag)
+                    if v:
+                        meta[key] = _norm_date(v) if key == "created" else v
+    counts = [int(c) for c in re.findall(rb"/Type\s*/Pages\b[^>]*?/Count\s+(\d+)", data)]
+    counts += [int(c) for c in re.findall(rb"/Count\s+(\d+)[^>]*?/Type\s*/Pages\b", data)]
+    if counts:
+        meta["pages"] = max(counts)
+    else:
+        n = len(re.findall(rb"/Type\s*/Page\b", data))
+        if n:
+            meta["pages"] = n
+
+
+def _meta_text(f, meta, ext, size):
+    raw = f.read(min(size, 20 * 1024 * 1024))
+    if ext == ".rtf":
+        s = raw.decode("latin-1")
+        for key, w in (("title", "title"), ("subject", "subject"), ("author", "author"), ("company", "company"),
+                       ("keywords", "keywords"), ("last_saved_by", "operator")):
+            m = re.search(r"\{\\%s ([^}]*)\}" % w, s)
+            if m:
+                meta[key] = _clean(m.group(1))
+        m = re.search(r"\{\\creatim\\yr(\d+)\\mo(\d+)\\dy(\d+)", s)
+        if m:
+            meta["created"] = "%04d-%02d-%02d" % tuple(int(x) for x in m.groups())
+        return
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        s = raw.decode("utf-16", "replace")
+    else:
+        try:
+            s = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            s = raw.decode("cp1252", "replace")
+    meta["lines"] = s.count("\n") + (1 if s and not s.endswith("\n") else 0)
+    meta["words"] = len(s.split())
+
+
+def file_meta(path, size=None):
+    """Metadata dict for a file (best effort). Keys from META_LABELS; '_error' if it could not be read."""
+    meta = {}
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        if size is None:
+            size = os.stat(lp(path)).st_size
+        if ext in (".docx", ".docm", ".dotx", ".xlsx", ".xlsm", ".xltx", ".pptx", ".pptm", ".ppsx", ".potx",
+                   ".odt", ".ods", ".odp", ".epub"):
+            _meta_office(path, meta, ext)
+        else:
+            with open(lp(path), "rb") as f:
+                if ext in (".jpg", ".jpeg", ".jfif"):
+                    _meta_jpeg(f, meta)
+                elif ext == ".png":
+                    _meta_png(f, meta)
+                elif ext in MEDIA_EXT and MEDIA_EXT[ext] == "image":
+                    _meta_image_basic(path, f, meta, ext)
+                elif ext == ".mp3":
+                    _meta_mp3(f, meta, size)
+                elif ext == ".flac":
+                    _meta_flac(f, meta)
+                elif ext in (".ogg", ".oga", ".opus", ".ogv"):
+                    _meta_ogg(f, meta, size)
+                elif ext in (".wav", ".avi"):
+                    _meta_riff(f, meta, size)
+                elif ext in (".mp4", ".m4v", ".m4a", ".m4b", ".mov", ".3gp", ".3g2", ".f4v", ".alac", ".aac"):
+                    _meta_mp4(f, meta, size)
+                elif ext in (".mkv", ".webm"):
+                    _meta_mkv(f, meta)
+                elif ext == ".pdf":
+                    _meta_pdf(f, meta, size)
+                elif ext in (".txt", ".md", ".rst", ".tex", ".csv", ".rtf"):
+                    _meta_text(f, meta, ext, size)
+    except Exception as ex:      # damaged/unusual files must never break a listing
+        meta["_error"] = "%s" % ex.__class__.__name__
+    if "track" in meta:
+        m = re.match(r"\s*(\d+)", str(meta["track"]))
+        meta["track"] = int(m.group(1)) if m else meta["track"]
+    y = _year_of(meta.get("date_taken"), meta.get("year"), meta.get("created"))
+    if y:
+        meta["year"] = y
+    for k in ("iso", "width", "height", "pages", "words", "slides", "samplerate", "channels", "bitrate"):
+        if k in meta and not isinstance(meta[k], (int, float)):
+            m = re.match(r"\s*(\d+)", str(meta[k]))
+            if m:
+                meta[k] = int(m.group(1))
+            else:
+                del meta[k]
+    return meta
+
+
+def meta_fmt(key, v):
+    if key == "duration":
+        s = int(round(v))
+        return "%d:%02d:%02d" % (s // 3600, s % 3600 // 60, s % 60) if s >= 3600 else "%d:%02d" % (s // 60, s % 60)
+    if key == "bitrate":
+        return "%d kbps" % v
+    if key == "samplerate":
+        return "%.1f kHz" % (v / 1000.0)
+    if key in ("words", "lines") and isinstance(v, int):
+        return "{:,}".format(v)
+    return str(v)
+
+
+def meta_summary(meta):
+    """One short line: the most useful fields for the file type."""
+    parts = []
+    if meta.get("width") and meta.get("height"):
+        parts.append("%dx%d" % (meta["width"], meta["height"]))
+    for k in ("duration", "artist", "album", "title", "author", "camera", "date_taken", "pages", "slides", "words",
+              "created"):
+        if meta.get(k) and not (k == "created" and meta.get("date_taken")) and not (k == "words" and meta.get("pages")):
+            v = meta_fmt(k, meta[k])
+            parts.append("%s %s" % (v, k) if k in ("pages", "slides", "words") else v)
+    return "  |  ".join(parts[:6]) or "(no metadata found)"
+
+
+def parse_meta_filters(text):
+    """'artist=adele year>=2015 camera="EOS 80D" holiday' -> [(keys, op, value, name)].
+    A bare word (or "quoted phrase") must appear in any metadata field."""
+    out = []
+    for cond, quoted, bare in re.findall(r'(\w+\s*(?:>=|<=|!=|=|>|<|~)\s*(?:"[^"]*"|\S+))|"([^"]+)"|(\S+)', text):
+        if cond:
+            key, op, val = re.match(r'(\w+)\s*(>=|<=|!=|=|>|<|~)\s*"?(.*?)"?$', cond).groups()
+            key = key.lower()
+            out.append((META_ALIASES.get(key, (key,)), op, val, key))
+        else:
+            out.append((None, "~", quoted or bare, "any"))
+    return out
+
+
+def _num(val, key):
+    """'10m', '1:30', '90s', '1.5h', '1920' -> number (seconds for durations)."""
+    v = str(val).strip().lower()
+    if key in ("minutes", "mins"):
+        return float(v) * 60
+    if ":" in v:
+        return sum(float(x) * 60 ** i for i, x in enumerate(reversed(v.split(":"))))
+    m = re.match(r"^([\d.]+)\s*(h|hr|m|min|s|sec)?$", v)
+    if not m:
+        raise ValueError(val)
+    n, unit = float(m.group(1)), m.group(2)
+    if unit in ("h", "hr"):
+        return n * 3600
+    if unit in ("m", "min"):
+        return n * 60
+    return n
+
+
+def meta_matches(meta, filters):
+    for keys, op, val, name in filters:
+        if keys is None:
+            if not any(val.lower() in str(v).lower() for k, v in meta.items() if not k.startswith("_")):
+                return False
+            continue
+        vals = [meta[k] for k in keys if k in meta]
+        if op == "!=":           # none of the fields may contain it
+            if any(val.lower() in str(v).lower() for v in vals):
+                return False
+            continue
+        if not vals:
+            return False
+        ok = False
+        for v in vals:
+            if op in ("=", "~"):
+                ok = val.lower() in str(v).lower()
+            elif op == "!=":
+                ok = val.lower() not in str(v).lower()
+            else:
+                try:
+                    a = float(v) if not isinstance(v, (int, float)) else v
+                    b = _num(val, name)
+                except (TypeError, ValueError):
+                    continue
+                ok = {">": a > b, "<": a < b, ">=": a >= b, "<=": a <= b}[op]
+            if ok:
+                break
+        if not ok:
+            return False
+    return True
 
 
 class Browser(cmd.Cmd):
@@ -1430,12 +2266,15 @@ class Browser(cmd.Cmd):
                  Ny         not modified for N years, e.g. 3y
                  new|old|name   sort newest first / oldest first / by name (default: biggest)
                  all        include program, Windows and AppData folders (hidden by default)
+                 details    show a metadata line under each file (size in pixels, length, artist, camera...)
+                 with ...   filter by metadata, e.g. with artist=adele / camera=canon / duration>10m (help meta)
                  e.g.  media video 1GB      media photos *2019*      media music new 100
                  Then: play <#s|all>, open <#>, show <#>, print, move, delete."""
         sc = self.sc
         if not hasattr(sc, "media"):
             print("This scan was made by an older dsize. Type  rescan  to build the media list.")
             return
+        arg, mfilters, details = self._split_meta(arg)
         kinds, n, min_b, pats, yrs, order, include_app = set(), 50, 0, [], None, "size", False
         for tok in arg.split():
             low = tok.lower()
@@ -1473,6 +2312,8 @@ class Browser(cmd.Cmd):
                 hidden += 1
                 continue
             rows.append(b)
+        if mfilters:
+            rows = self._meta_filter(rows, mfilters)
         by = {}
         for sz, mt, p in rows:
             r = by.setdefault(media_kind(p), [0, 0])
@@ -1493,6 +2334,8 @@ class Browser(cmd.Cmd):
             k = media_kind(p)
             col = C["c"] if k == "video" else C["g"] if k == "audio" else C["y"]
             print("%4d  %s%-5s%s %-10s %s  %s" % (i, col, k, C["x"], hs(sz), fd(mt), p))
+            if details or mfilters:
+                print("        %s%s%s" % (C["d"], meta_summary(self._meta_for(p)), C["x"]))
         if len(rows) > n:
             print("%s      ... %d more (media ... %d to show all, or print to save the list)%s"
                   % (C["d"], len(rows) - n, len(rows), C["x"]))
@@ -1500,10 +2343,13 @@ class Browser(cmd.Cmd):
             print("%s      %d files in program/Windows/AppData folders hidden (add 'all' to include)%s"
                   % (C["d"], hidden, C["x"]))
         if not rows and not hidden:
-            print("  Nothing matches. Images/audio are indexed from %s, everything else from %s."
-                  % (hs(MEDIA_MIN), hs(sc.min_bytes)))
-        self.remember("media %s in %s" % (arg.strip() or "all", self.cur.path()), [("file", a, b, c) for a, b, c in shown])
+            if mfilters:
+                print("  No files match those metadata conditions here (see: help meta).")
+            else:
+                print("  Nothing matches. Images/audio are indexed from %s, everything else from %s."
+                      % (hs(MEDIA_MIN), hs(sc.min_bytes)))
         if shown:
+            self.remember("media %s in %s" % (arg.strip() or "all", self.cur.path()), [("file", a, b, c) for a, b, c in shown])
             print("%sNext: play 1  |  play 1-5  |  open 3  |  show 3 (in Explorer)  |  print  |  move/delete%s"
                   % (C["d"], C["x"]))
 
@@ -1835,6 +2681,108 @@ class Browser(cmd.Cmd):
         else:
             print("No copies of any remembered file in %s." % scope.path())
 
+    # --- metadata ---
+    def _split_meta(self, arg):
+        """Pull 'with <filters>' and 'details' out of a media/docs argument string."""
+        filters = []
+        m = re.search(r"(?:^|\s)(?:with|where)\s+(.+)$", arg, re.I)
+        if m:
+            filters = parse_meta_filters(m.group(1))
+            arg = arg[:m.start()]
+        toks = arg.split()
+        details = any(t.lower() in ("details", "detail", "meta") for t in toks)
+        return " ".join(t for t in toks if t.lower() not in ("details", "detail", "meta")), filters, details
+
+    def _meta_for(self, p):
+        if getattr(self, "_mcache", None) is None:
+            try:
+                with open(os.path.join(data_dir(), "meta_cache.pkl"), "rb") as f:
+                    self._mcache = pickle.load(f)
+            except Exception:
+                self._mcache = {}
+        try:
+            st = os.stat(lp(p))
+        except OSError:
+            return {"_error": "file not found"}
+        key = (os.path.normcase(p), st.st_size, st.st_mtime)
+        m = self._mcache.get(key)
+        if m is None:
+            m = file_meta(p, st.st_size)
+            self._mcache[key] = m
+            self._mdirty = True
+        return m
+
+    def _meta_save(self):
+        if getattr(self, "_mdirty", False):
+            try:
+                items = list(self._mcache.items())[-200000:]
+                with open(os.path.join(data_dir(), "meta_cache.pkl"), "wb") as f:
+                    pickle.dump(dict(items), f, protocol=pickle.HIGHEST_PROTOCOL)
+                self._mdirty = False
+            except Exception:
+                pass
+
+    def _meta_filter(self, rows, filters):
+        desc = "  ".join(("%s%s%s" % (name, op, val)) if keys else '"%s"' % val for keys, op, val, name in filters)
+        print("Reading metadata of %d file(s) for: %s   (Ctrl+C stops and keeps what was found)" % (len(rows), desc))
+        kept, last = [], 0
+        try:
+            for i, b in enumerate(rows, 1):
+                if time.time() - last > 0.25:
+                    last = time.time()
+                    sys.stdout.write("\r  %d/%d  %d match  %s" % (i, len(rows), len(kept), os.path.basename(b[2])[:40].ljust(40)))
+                    sys.stdout.flush()
+                if meta_matches(self._meta_for(b[2]), filters):
+                    kept.append(b)
+        except KeyboardInterrupt:
+            print("\n  %sStopped early - results are partial.%s" % (C["y"], C["x"]))
+        sys.stdout.write("\r" + " " * 90 + "\r")
+        self._meta_save()
+        return kept
+
+    def do_meta(self, arg):
+        """meta <#s>     show the metadata of items from the last list, e.g.  meta 1   meta 1-5
+                 photos: camera, date taken, size in pixels, lens, ISO, exposure, GPS
+                 music: title, artist, album, year, genre, track, length, bitrate
+                 video: length, width x height, title, date recorded (MP4/MOV/MKV/AVI)
+                 documents: title, author, last saved by, company, created/modified, pages/words/slides
+                 Search by metadata with 'with' in media and docs (all conditions must match):
+                   media photos with camera=canon year=2019     media music with artist=adele
+                   media video with duration>10m width>=1920    docs with author=chokepoint
+                   docs pdf with title=invoice pages>10         media with holiday   (word in any field)
+                 Operators: = (contains)  !=  >  <  >=  <=   Durations: 90s, 10m, 1h, 1:30:00
+                 Add 'details' to media/docs to show a metadata line under each file."""
+        rows = self._items(arg, "meta")
+        if not rows:
+            return
+        for t, sz, mt, p in rows[:20]:
+            print("%s%s%s" % (C["b"], p, C["x"]))
+            if t != "file":
+                print("  (folder)")
+                continue
+            try:
+                st = os.stat(lp(p))
+            except OSError:
+                print("  (no longer there)")
+                continue
+            print("  %-18s %s" % ("Size", hs(st.st_size)))
+            print("  %-18s %s" % ("Modified (disk)", fdt(st.st_mtime)))
+            if IS_WIN:
+                print("  %-18s %s" % ("Created (disk)", fdt(st.st_ctime)))
+            m = self._meta_for(p)
+            shown = 0
+            for key, label in META_LABELS:
+                if key in m and m[key] not in ("", None):
+                    print("  %-18s %s" % (label, meta_fmt(key, m[key])))
+                    shown += 1
+            if m.get("_error"):
+                print("  %s(could not read the file's metadata: %s)%s" % (C["y"], m["_error"], C["x"]))
+            elif not shown:
+                print("  %s(no metadata found - this file type may not carry any, or isn't supported)%s" % (C["d"], C["x"]))
+        if len(rows) > 20:
+            print("%s(showing the first 20 of %d)%s" % (C["d"], len(rows), C["x"]))
+        self._meta_save()
+
     # --- documents ---
     def do_docs(self, arg):
         r"""docs [pdf|word|excel|ppt|text] [n] [size] [*name*|word] [Ny] [new|old|name] [all] [contains <keywords>]
@@ -1846,6 +2794,8 @@ class Browser(cmd.Cmd):
                  Ny          not modified for N years, e.g. 3y
                  new|old|name   sort newest first / oldest first / by name
                  all         include program, Windows and AppData folders (hidden by default)
+                 details     show a metadata line under each file (title, author, pages...)
+                 with ...    filter by metadata, e.g. with author=chokepoint pages>10 (see: help meta)
                  contains <keywords>   search INSIDE the documents (case-insensitive, all words must
                              appear; use quotes for an exact phrase): docs word contains "annual report"
                  Inside-search reads Word/Excel/PowerPoint (.docx .xlsx .pptx and OpenDocument) fully,
@@ -1862,6 +2812,7 @@ class Browser(cmd.Cmd):
             q = m.group(1).strip()
             arg = arg[:m.start()]
             terms = [(a or b).lower() for a, b in re.findall(r'"([^"]+)"|(\S+)', q)]
+        arg, mfilters, details = self._split_meta(arg)
         kinds, n, min_b, pats, yrs, order, include_app = set(), 50, 0, [], None, "size", False
         for tok in arg.split():
             low = tok.lower()
@@ -1899,6 +2850,8 @@ class Browser(cmd.Cmd):
                 hidden += 1
                 continue
             rows.append(b)
+        if mfilters:
+            rows = self._meta_filter(rows, mfilters)
         snippets, unread, stopped = {}, [], False
         if terms:
             print("Searching inside %d document(s) for %s ... (Ctrl+C stops and shows what was found so far)"
@@ -1942,6 +2895,8 @@ class Browser(cmd.Cmd):
         shown = rows[:n]
         for i, (sz, mt, p) in enumerate(shown, 1):
             print("%4d  %s%-5s%s %-10s %s  %s" % (i, C["c"], doc_kind(p), C["x"], hs(sz), fd(mt), p))
+            if details or mfilters:
+                print("        %s%s%s" % (C["d"], meta_summary(self._meta_for(p)), C["x"]))
             if p in snippets:
                 print("        %s...%s...%s" % (C["d"], snippets[p], C["x"]))
         if len(rows) > n:
@@ -2049,6 +3004,8 @@ class Browser(cmd.Cmd):
         print("%sMemory  %s  mem | mem add <#s|path> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
               % (C["b"], C["x"]))
         print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [file.csv]" % (C["b"], C["x"]))
+        print("%sMeta    %s  meta <#s> | media/docs ... with artist=x camera=y author=z year>=2019 duration>10m | details"
+              % (C["b"], C["x"]))
         print("%sDocs    %s  docs [pdf|word|excel|ppt|text] [n] [size] [name] [Ny] [new|old|name] [all] [contains <keywords>]"
               % (C["b"], C["x"]))
         print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s> | open <#> | show <#>"
