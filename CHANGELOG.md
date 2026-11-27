@@ -6,6 +6,32 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.7] - 2026-11-27
+
+### Added
+- `docs [pdf|word|excel|ppt|text] [n] [size] [name] [Ny] [new|old|name] [all] [contains <keywords>]` lists documents under the current folder, with the same filters as `media`. Totals are shown for each type.
+  - Types covered:
+    - pdf: .pdf
+    - word: .doc .docx .docm .dot(x) .rtf .odt .wpd .pages
+    - excel: .xls .xlsx .xlsm .xlsb .xlt(x) .csv .ods .numbers
+    - ppt: .ppt .pptx .pptm .pps(x) .pot(x) .odp .key
+    - text: .txt .md .rst .tex .epub
+  - A plain word or `*pattern*` filters by file name (`docs invoice`, `docs *2023*.pdf`).
+  - `contains <keywords>` searches inside the files. It is case-insensitive, every word must appear, and quotes match an exact phrase (`docs word contains "annual report"`). Each hit shows a snippet of the surrounding text. Ctrl+C stops the search and keeps the partial results. Files that couldn't be read are counted by reason (password-protected/damaged, PDF without readable text, too big, unreadable).
+  - How well inside-search works by format:
+    - Fully read: Word/Excel/PowerPoint 2007+ (.docx/.xlsx/.pptx and macro versions, including headers, footers, comments and slide notes), OpenDocument, EPUB, plain text (UTF-8/UTF-16/ANSI), RTF.
+    - Mostly read: old binary .doc/.xls/.ppt (raw 8-bit and UTF-16 text runs).
+    - Best effort: PDF (text strings from content streams). Scanned PDFs and PDFs with embedded-font encodings have no searchable text.
+- The scan indexes every non-empty document regardless of size. Scans from 1.6 need `rescan`.
+
+### Changed
+- `match` and `mem check` also use the document index when looking for same-size files.
+- `docs` results work with `open`, `show`, `print`, `mem add`, `move` and `delete`. An empty search keeps the previous list.
+
+### Notes
+- Requested by the user.
+- Tested on Linux with generated samples of every format, including a Word file whose words were split across XML runs, a UTF-16 text file, a damaged .docx and a PDF with no text. Not yet tested on real-world Windows files.
+
 ## [1.6] - 2026-11-27
 
 ### Added
@@ -119,7 +145,8 @@ Each entry lists what changed, why, and how it was tested.
 - Initial version: a read-only, single-file, stdlib-only TreeSize-style disk auditor with an interactive browser: `ls`, `cd`, `up`, `tree`, `top`, `old`, `find`, `ext`, `age`, `hogs`, `info`, `print`, `export` and `open`.
 - Written and tested in a Linux sandbox. It had not been run on Windows.
 
-[Unreleased]: ../../compare/v1.6...HEAD
+[Unreleased]: ../../compare/v1.7...HEAD
+[1.7]: ../../compare/v1.6...v1.7
 [1.6]: ../../compare/v1.5...v1.6
 [1.5]: ../../compare/v1.4...v1.5
 [1.4]: ../../compare/v1.3...v1.4

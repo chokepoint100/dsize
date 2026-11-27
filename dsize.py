@@ -29,7 +29,7 @@ import stat
 import sys
 import time
 
-VERSION = "1.6"
+VERSION = "1.7"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -342,6 +342,7 @@ class Scanner(object):
         self.compress_saved = 0                     # logical minus on-disk size
         self.changes = []                           # (action, size, path) done after the scan
         self.media = []                             # (size, mtime, path) for media files >= MEDIA_MIN
+        self.docs = []                              # (size, mtime, path) for documents (any size > 0)
         self.scanned_at = time.time()
         try:
             du = DiskUsage(*shutil.disk_usage(self.root))
@@ -391,7 +392,7 @@ class Scanner(object):
         root = Node(name)
         winsxs = os.path.normcase(os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "WinSxS")) if IS_WIN else None
         stack = [(lp(self.root), root, False)]
-        min_b, big, ext, age, media = self.min_bytes, self.big, self.ext, self.age, self.media
+        min_b, big, ext, age, media, docs = self.min_bytes, self.big, self.ext, self.age, self.media, self.docs
         while stack:
             path, node, hardlinks = stack.pop()
             self.scanned_dirs += 1
@@ -455,6 +456,8 @@ class Scanner(object):
                                 media.append(big[-1])
                         elif x in MEDIA_EXT and sz >= MEDIA_MIN:
                             media.append((sz, mt, disp(e.path)))
+                        if x in DOC_EXT and sz > 0:
+                            docs.append((sz, mt, disp(e.path)))
                     except OSError:
                         self.errors += 1
             self.progress(disp(path))
@@ -611,6 +614,107 @@ def full_hash(path, size=None):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# ---------- documents ----------
+DOC_TYPES = {
+    "pdf": ".pdf",
+    "word": ".doc .docx .docm .dot .dotx .rtf .odt .wpd .pages",
+    "excel": ".xls .xlsx .xlsm .xlsb .xlt .xltx .csv .ods .numbers",
+    "ppt": ".ppt .pptx .pptm .pps .ppsx .pot .potx .odp .key",
+    "text": ".txt .md .rst .tex .epub",
+}
+DOC_ORDER = ("pdf", "word", "excel", "ppt", "text")
+DOC_EXT = {x: kind for kind, exts in DOC_TYPES.items() for x in exts.split()}
+DOC_WORDS = {"pdf": "pdf", "pdfs": "pdf", "word": "word", "doc": "word", "docs": "word", "docx": "word",
+             "excel": "excel", "xls": "excel", "xlsx": "excel", "sheet": "excel", "sheets": "excel",
+             "spreadsheet": "excel", "spreadsheets": "excel", "ppt": "ppt", "pptx": "ppt", "powerpoint": "ppt",
+             "slides": "ppt", "presentation": "ppt", "presentations": "ppt", "text": "text", "txt": "text"}
+DOC_TEXT_MAX = 200 * 1024 * 1024        # don't read inside files bigger than this
+
+
+def doc_kind(path):
+    return DOC_EXT.get(os.path.splitext(path)[1].lower())
+
+
+def _xml_text(data):
+    """Text from Office/OpenDocument XML: paragraph/cell ends become spaces, other tags vanish."""
+    import html
+    s = data.decode("utf-8", "replace")
+    s = re.sub(r"</(?:w:p|a:p|text:p|text:h|si|c|row|table:table-cell)>|<(?:w:tab|w:br|text:tab|text:s|a:br)\b[^>]*/?>",
+               " ", s)
+    return html.unescape(re.sub(r"<[^>]+>", "", s))
+
+
+def _pdf_text(raw):
+    """Best-effort PDF text: literal strings from (de)compressed content streams."""
+    import zlib
+    parts = []
+    for m in re.finditer(rb"stream\r?\n", raw):
+        start = m.end()
+        end = raw.find(b"endstream", start)
+        if end < 0:
+            break
+        chunk = raw[start:end]
+        try:
+            chunk = zlib.decompress(chunk)
+        except zlib.error:
+            try:
+                chunk = zlib.decompressobj().decompress(chunk)
+            except zlib.error:
+                pass
+        if b"Tj" in chunk or b"TJ" in chunk:
+            for s in re.findall(rb"\((?:\\.|[^\\)])*\)", chunk):
+                s = s[1:-1]
+                s = re.sub(rb"\\([nrtbf()\\])", lambda x: {b"n": b"\n", b"r": b"\r", b"t": b"\t"}.get(x.group(1), x.group(1)), s)
+                s = re.sub(rb"\\([0-7]{1,3})", lambda x: bytes([int(x.group(1), 8) & 255]), s)
+                parts.append(s.decode("latin-1"))
+            parts.append(" ")
+    return "".join(parts)
+
+
+def doc_text(path, size):
+    """(text, None) or (None, reason) - plain text of a document for keyword search."""
+    ext = os.path.splitext(path)[1].lower()
+    if size > DOC_TEXT_MAX:
+        return None, "too big"
+    try:
+        if ext in (".docx", ".docm", ".dotx", ".xlsx", ".xlsm", ".xltx", ".pptx", ".pptm", ".ppsx", ".potx",
+                   ".odt", ".ods", ".odp", ".epub"):
+            import zipfile
+            try:
+                z = zipfile.ZipFile(lp(path))
+            except zipfile.BadZipFile:
+                return None, "password-protected or damaged"
+            with z:
+                names = z.namelist()
+                want = [n for n in names if n == "content.xml" or n == "word/document.xml"
+                        or re.match(r"word/(header|footer|footnotes|endnotes|comments)\d*\.xml$", n)
+                        or n == "xl/sharedStrings.xml" or re.match(r"xl/worksheets/sheet\d+\.xml$", n)
+                        or re.match(r"ppt/(slides/slide|notesSlides/notesSlide)\d+\.xml$", n)
+                        or (ext == ".epub" and n.lower().endswith((".xhtml", ".html", ".htm")))]
+                return " ".join(_xml_text(z.read(n)) for n in want), None
+        with open(lp(path), "rb") as f:
+            raw = f.read()
+        if ext == ".pdf":
+            text = _pdf_text(raw)
+            if not text.strip():
+                return None, "PDF without readable text (scanned/encoded)"
+            return text, None
+        if ext in (".doc", ".dot", ".xls", ".xlt", ".xlsb", ".ppt", ".pps", ".pot", ".wpd"):
+            # old binary Office: text is stored as 8-bit or UTF-16 runs - search both
+            return raw.decode("latin-1") + " " + raw.decode("utf-16-le", "ignore"), None
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            return raw.decode("utf-16", "replace"), None
+        if ext == ".rtf":
+            s = raw.decode("latin-1")
+            return re.sub(r"\\[a-z]+-?\d* ?|[{}]", "", s), None
+        try:
+            return raw.decode("utf-8"), None
+        except UnicodeDecodeError:
+            return raw.decode("cp1252", "replace"), None
+    except (OSError, KeyError, ValueError, RuntimeError) as ex:
+        return None, "unreadable (%s)" % ex.__class__.__name__
 
 
 class Browser(cmd.Cmd):
@@ -1148,6 +1252,8 @@ class Browser(cmd.Cmd):
         self.sc.big = [b for b in self.sc.big if keep(b)]
         if getattr(self.sc, "media", None):
             self.sc.media = [b for b in self.sc.media if keep(b)]
+        if getattr(self.sc, "docs", None):
+            self.sc.docs = [b for b in self.sc.docs if keep(b)]
         self.sc.scanned_bytes -= sz
         self.sc.scanned_files -= nf
         if not hasattr(self.sc, "changes"):
@@ -1446,6 +1552,7 @@ class Browser(cmd.Cmd):
             how = "file index"
             base = os.path.normcase(scope.path().rstrip("\\/") + os.sep)
             pool = {os.path.normcase(b[2]): b[2] for b in self.sc.big + list(getattr(self.sc, "media", []))
+                    + list(getattr(self.sc, "docs", []))
                     if scope is self.top_node or os.path.normcase(b[2]).startswith(base)}
             out = {}
             for np, p in pool.items():
@@ -1728,6 +1835,133 @@ class Browser(cmd.Cmd):
         else:
             print("No copies of any remembered file in %s." % scope.path())
 
+    # --- documents ---
+    def do_docs(self, arg):
+        r"""docs [pdf|word|excel|ppt|text] [n] [size] [*name*|word] [Ny] [new|old|name] [all] [contains <keywords>]
+                 list documents under the current folder, biggest first (default 50)
+                 pdf|word|excel|ppt|text   only that kind (several allowed; also: doc, xls, slides, txt)
+                 n           how many to show, e.g. 100
+                 size        minimum size, e.g. 5MB
+                 *name* or a plain word   match the FILE NAME, e.g.  docs invoice   docs *2023*.pdf
+                 Ny          not modified for N years, e.g. 3y
+                 new|old|name   sort newest first / oldest first / by name
+                 all         include program, Windows and AppData folders (hidden by default)
+                 contains <keywords>   search INSIDE the documents (case-insensitive, all words must
+                             appear; use quotes for an exact phrase): docs word contains "annual report"
+                 Inside-search reads Word/Excel/PowerPoint (.docx .xlsx .pptx and OpenDocument) fully,
+                 text files fully, old .doc/.xls/.ppt mostly, and PDFs best-effort (scanned PDFs have no text).
+                 Then: open <#>, show <#>, print, mem add, move, delete."""
+        sc = self.sc
+        if not hasattr(sc, "docs"):
+            print("This scan was made by an older dsize. Type  rescan  to build the document list.")
+            return
+        # split off "contains ..." (everything after it is the keyword search)
+        m = re.search(r"(?:^|\s)(?:contains|has)\s+(.+)$", arg, re.I)
+        terms = []
+        if m:
+            q = m.group(1).strip()
+            arg = arg[:m.start()]
+            terms = [(a or b).lower() for a, b in re.findall(r'"([^"]+)"|(\S+)', q)]
+        kinds, n, min_b, pats, yrs, order, include_app = set(), 50, 0, [], None, "size", False
+        for tok in arg.split():
+            low = tok.lower()
+            if low in DOC_WORDS:
+                kinds.add(DOC_WORDS[low])
+            elif low.isdigit():
+                n = int(low)
+            elif parse_size(low) is not None:
+                min_b = parse_size(low)
+            elif low.endswith("y") and low[:-1].replace(".", "", 1).isdigit():
+                yrs = float(low[:-1])
+            elif low in ("new", "newest", "old", "oldest", "name"):
+                order = low[:3] if low != "name" else "name"
+            elif low in ("all", "--all", "system"):
+                include_app = True
+            elif low.startswith("."):
+                pats.append("*" + low)
+            else:
+                pats.append(low if any(c in low for c in "*?") else "*" + low + "*")
+        base = None if self.cur is self.top_node else os.path.normcase(self.cur.path().rstrip("\\/") + os.sep)
+        cutoff = NOW - yrs * YEAR if yrs else None
+        rows, hidden = [], 0
+        for b in sc.docs:
+            sz, mt, p = b
+            if sz < min_b or (cutoff and mt >= cutoff):
+                continue
+            k = doc_kind(p)
+            if kinds and k not in kinds:
+                continue
+            if base and not os.path.normcase(p).startswith(base):
+                continue
+            if pats and not any(fnmatch.fnmatch(os.path.basename(p).lower(), pt) for pt in pats):
+                continue
+            if not include_app and in_app_folder(p):
+                hidden += 1
+                continue
+            rows.append(b)
+        snippets, unread, stopped = {}, [], False
+        if terms:
+            print("Searching inside %d document(s) for %s ... (Ctrl+C stops and shows what was found so far)"
+                  % (len(rows), " + ".join('"%s"' % t for t in terms)))
+            hits, last = [], 0
+            try:
+                for i, b in enumerate(rows, 1):
+                    if time.time() - last > 0.25:
+                        last = time.time()
+                        sys.stdout.write("\r  %d/%d  %d found  %s" % (i, len(rows), len(hits), os.path.basename(b[2])[:40].ljust(40)))
+                        sys.stdout.flush()
+                    text, why = doc_text(b[2], b[0])
+                    if text is None:
+                        unread.append((b[2], why))
+                        continue
+                    low = text.lower()
+                    if all(t in low for t in terms):
+                        hits.append(b)
+                        j = low.find(terms[0])
+                        snip = text[max(0, j - 50): j + len(terms[0]) + 60]
+                        snippets[b[2]] = re.sub(r"\s+", " ", "".join(c if c.isprintable() else " " for c in snip)).strip()
+            except KeyboardInterrupt:
+                stopped = True
+            sys.stdout.write("\r" + " " * 90 + "\r")
+            rows = hits
+        by = {}
+        for sz, mt, p in rows:
+            r = by.setdefault(doc_kind(p), [0, 0])
+            r[0] += 1
+            r[1] += sz
+        print("%s%s document(s), %s%s   %s" % (C["b"], "{:,}".format(len(rows)), hs(sum(r[0] for r in rows)), C["x"],
+              "   ".join("%s: %s (%s)" % (k, "{:,}".format(by[k][0]), hs(by[k][1])) for k in DOC_ORDER if k in by)))
+        if order == "new":
+            rows.sort(key=lambda r: r[1], reverse=True)
+        elif order == "old":
+            rows.sort(key=lambda r: r[1])
+        elif order == "name":
+            rows.sort(key=lambda r: os.path.basename(r[2]).lower())
+        else:
+            rows.sort(reverse=True)
+        shown = rows[:n]
+        for i, (sz, mt, p) in enumerate(shown, 1):
+            print("%4d  %s%-5s%s %-10s %s  %s" % (i, C["c"], doc_kind(p), C["x"], hs(sz), fd(mt), p))
+            if p in snippets:
+                print("        %s...%s...%s" % (C["d"], snippets[p], C["x"]))
+        if len(rows) > n:
+            print("%s      ... %d more (docs ... %d to show all, or print to save the list)%s" % (C["d"], len(rows) - n, len(rows), C["x"]))
+        if hidden:
+            print("%s      %d in program/Windows/AppData folders hidden (add 'all' to include)%s" % (C["d"], hidden, C["x"]))
+        if stopped:
+            print("%s      Search stopped early - results above are partial.%s" % (C["y"], C["x"]))
+        if unread:
+            kinds_u = {}
+            for p, why in unread:
+                kinds_u[why] = kinds_u.get(why, 0) + 1
+            print("%s      Could not search inside %d file(s): %s%s" % (C["y"], len(unread),
+                  ", ".join("%d %s" % (c, w) for w, c in sorted(kinds_u.items(), key=lambda kv: -kv[1])), C["x"]))
+        if not rows and not hidden:
+            print("  No documents %s here." % ("contain %s" % " + ".join('"%s"' % t for t in terms) if terms else "match"))
+        if shown:
+            self.remember("docs %s in %s" % (arg.strip() or "all", self.cur.path()), [("file", a, b, c) for a, b, c in shown])
+            print("%sNext: open 1  |  show 1  |  print  |  mem add 1  |  move/delete%s" % (C["d"], C["x"]))
+
     def _items(self, arg, verb):
         rows = self._pick(arg, verb)
         if rows is None:
@@ -1815,6 +2049,8 @@ class Browser(cmd.Cmd):
         print("%sMemory  %s  mem | mem add <#s|path> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
               % (C["b"], C["x"]))
         print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [file.csv]" % (C["b"], C["x"]))
+        print("%sDocs    %s  docs [pdf|word|excel|ppt|text] [n] [size] [name] [Ny] [new|old|name] [all] [contains <keywords>]"
+              % (C["b"], C["x"]))
         print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s> | open <#> | show <#>"
               % (C["b"], C["x"]))
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
