@@ -1,4 +1,4 @@
-dsize 1.7 - portable disk auditor for Windows
+dsize 1.8 - portable disk auditor for Windows
 =============================================
 
 No install needed. Python 3.11 is included in the "python" folder.
@@ -38,6 +38,11 @@ Inside dsize type  help . Main commands:
     docs contains budget   search INSIDE the documents (all words must appear)
     docs word contains "annual report"    exact phrase, Word files only
     docs excel 3y new      spreadsheets untouched for 3+ years, newest first
+  meta 3                 show file #3's metadata (camera, date taken, artist, length, author, pages...)
+  media details          media list with a metadata line under each file (also: docs details)
+  media photos with camera=canon year=2019     search by metadata (all conditions must match)
+  media music with artist="pink floyd"         media video with duration>10m width>=1920
+  docs with author=chokepoint pages>10            media with holiday   (word in any field)
   play 1      play/open item 1 from the last list in its default app
   play 1-10   several audio/video files play as a playlist (play all = whole list)
   open 3      open item 3 with its default app     show 3   show it in Explorer

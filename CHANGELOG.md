@@ -6,6 +6,45 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.8] - 2026-11-27
+
+### Added
+- `meta <#s>` shows a file's metadata: size and disk dates, plus whatever the file carries:
+  - **Photos.**
+    - JPEG and TIFF/camera RAW (EXIF): camera, lens, date taken, pixel size, ISO, exposure, aperture, focal length, GPS, author, software.
+    - PNG: size, plus title/author/description text chunks and EXIF.
+    - WebP/GIF/BMP: pixel size. WebP and HEIC: EXIF when found near the start of the file.
+  - **Music.**
+    - MP3 (ID3v2.2-2.4 and ID3v1): title, artist, album, album artist, year, genre, track, comment, plus length, bitrate, sample rate and channels.
+    - FLAC and Ogg/Opus: tags and exact length.
+    - WAV: length and INFO tags.
+    - M4A: iTunes tags and length.
+  - **Video.**
+    - MP4/MOV/M4V/3GP: length, width x height, title/artist tags, and recording date.
+    - iPhone videos also give camera, date and GPS.
+    - MKV/WebM: length, width x height, title, date.
+    - AVI: length, width x height.
+  - **Documents.**
+    - Word/Excel/PowerPoint 2007+: title, subject, author, last saved by, company, keywords, created/modified, pages, words, slides, application.
+    - OpenDocument: title, author, dates, pages, words.
+    - PDF: title, author, subject, keywords, creator/producer, created/modified (Info dictionary or XMP), page count.
+    - EPUB: title, author, publisher, language, date.
+    - RTF: title, author, company, created.
+    - Text: lines and words.
+- Metadata search in `media` and `docs` with `with ...`. All conditions must match.
+  - `field=value` means the field contains the value. Other operators: `!=`, `>`, `<`, `>=`, `<=`.
+  - A bare word or `"phrase"` searches every field.
+  - Aliases: author, artist, camera (make/model), date, year, duration (minutes, length), app, tags.
+  - Durations can be written as `90s`, `10m`, `1h` or `1:30:00`.
+  - Examples: `media photos with camera=canon year=2019`, `media music with artist="pink floyd"`, `media video with duration>10m width>=1920`, `docs with author=chokepoint pages>10`, `docs pdf with title=invoice`.
+- `details` in `media`/`docs` shows a one-line metadata summary under each file. It is shown automatically when `with` is used.
+- Metadata is cached in `%LOCALAPPDATA%\dsize\meta_cache.pkl` (keyed by path, size and modified time), so repeated searches are fast.
+
+### Notes
+- Stdlib only. Formats not listed (WMV/WMA/ASF, MPEG-TS/VOB, old binary .doc/.xls/.ppt properties, HEIC pixel size) show disk size and dates only.
+- Requested by the user.
+- Tested on Linux with generated files of every format listed, every filter operator and alias, and 3,300 fuzzed or truncated files (no crashes or hangs). Not yet run on real camera, music or video files from Windows.
+
 ## [1.7] - 2026-11-27
 
 ### Added
@@ -145,7 +184,8 @@ Each entry lists what changed, why, and how it was tested.
 - Initial version: a read-only, single-file, stdlib-only TreeSize-style disk auditor with an interactive browser: `ls`, `cd`, `up`, `tree`, `top`, `old`, `find`, `ext`, `age`, `hogs`, `info`, `print`, `export` and `open`.
 - Written and tested in a Linux sandbox. It had not been run on Windows.
 
-[Unreleased]: ../../compare/v1.7...HEAD
+[Unreleased]: ../../compare/v1.8...HEAD
+[1.8]: ../../compare/v1.7...v1.8
 [1.7]: ../../compare/v1.6...v1.7
 [1.6]: ../../compare/v1.5...v1.6
 [1.5]: ../../compare/v1.4...v1.5
