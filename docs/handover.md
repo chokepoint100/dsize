@@ -1,9 +1,12 @@
-# dsize – project handover (v1.5, 2026-11-27)
+# dsize – project handover (v1.6, 2026-11-27)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.5.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.6.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.6
+- `cd 1,1,3` multi-level dive (`DIVE_RE`, `Browser._dive`); a child folder with that literal name wins. `up [n]`.
 
 ## New in 1.5
 - File memory (`mem`): `%LOCALAPPDATA%\dsize\memory.json` holds path/size/mtime/quick hash/SHA-256 per file. `mem check` runs all of them through `_find_copies` (shared with `match`) against a scope (default: current folder). The prompt shows `[mem N]`.

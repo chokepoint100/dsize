@@ -6,6 +6,19 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.6] - 2026-11-27
+
+### Added
+- Multi-level `cd`: `cd 1,1,3` goes into folder #1, then #1 inside it, then #3 inside that, and prints the route (`Users > me > Videos`). You can use commas or spaces, and `..` works as a step (`cd ..,2`).
+  - The first number refers to the list on screen (`ls` or `diff`). Each later number uses `ls` numbering (biggest first) at that level.
+  - If a step doesn't exist, dsize stops at the last valid folder and says which step failed and why (for example `Step 3 (#5): ... has only 2 subfolders`).
+  - Folders whose names look like this (`1,2` or `2 1`) are still entered by name first, so existing `cd` uses still work.
+- `up [n]` goes up several levels at once (`up 2`).
+
+### Notes
+- Requested by the user.
+- Tested on Linux sample folders: dives 3 and 4 levels deep, failures at the first and later steps, `..` steps, spaces after commas, and folders named `1,2` and `2 1`.
+
 ## [1.5] - 2026-11-27
 
 ### Added
@@ -106,7 +119,8 @@ Each entry lists what changed, why, and how it was tested.
 - Initial version: a read-only, single-file, stdlib-only TreeSize-style disk auditor with an interactive browser: `ls`, `cd`, `up`, `tree`, `top`, `old`, `find`, `ext`, `age`, `hogs`, `info`, `print`, `export` and `open`.
 - Written and tested in a Linux sandbox. It had not been run on Windows.
 
-[Unreleased]: ../../compare/v1.5...HEAD
+[Unreleased]: ../../compare/v1.6...HEAD
+[1.6]: ../../compare/v1.5...v1.6
 [1.5]: ../../compare/v1.4...v1.5
 [1.4]: ../../compare/v1.3...v1.4
 [1.3]: ../../compare/v1.2...v1.3

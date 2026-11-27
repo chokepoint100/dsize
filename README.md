@@ -27,7 +27,7 @@ Run as Administrator for a complete scan.
 | Area | Commands |
 |---|---|
 | Drives | `drives`, `drive <#\|letter\|path> [--rescan]`, `rescan` |
-| Navigate | `ls [n]`, `cd <#\|name\|path\|..\|home>`, `up`, `home`, `tree [depth] [minGB]`, `open` |
+| Navigate | `ls [n]`, `cd <#\|#,#,#\|name\|path\|..\|home>`, `up [n]`, `home`, `tree [depth] [minGB]`, `open` |
 | Analyse | `top [n]`, `old [years] [n]`, `find <pattern>`, `ext`, `age`, `hogs`, `info`, `diff [n]` |
 | Media | `media [video\|audio\|image] [n] [size] [*name*] [Ny] [new\|old\|name] [all]`, `play <#s\|all>`, `open <#>`, `show <#>` |
 | Compare | `match <#\|file> [in <#\|folder\|here\|all>]`: exact copies of a file by SHA-256 |
