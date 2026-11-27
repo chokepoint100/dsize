@@ -1,9 +1,12 @@
-# dsize – project handover (v1.6, 2026-11-27)
+# dsize – project handover (v1.7, 2026-11-27)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.6.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.7.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.7
+- `docs` command + `sc.docs` index (all non-empty documents). `doc_text()` extracts text: Office OOXML/OpenDocument/EPUB via zipfile + XML strip, old binary Office via 8-bit+UTF-16 decode, PDF best effort (`_pdf_text`: Flate streams, Tj/TJ literal strings), text/RTF. Scanned PDFs and CID-font PDFs are not searchable.
 
 ## New in 1.6
 - `cd 1,1,3` multi-level dive (`DIVE_RE`, `Browser._dive`); a child folder with that literal name wins. `up [n]`.

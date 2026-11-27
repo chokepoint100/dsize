@@ -1,4 +1,4 @@
-dsize 1.6 - portable disk auditor for Windows
+dsize 1.7 - portable disk auditor for Windows
 =============================================
 
 No install needed. Python 3.11 is included in the "python" folder.
@@ -32,6 +32,12 @@ Inside dsize type  help . Main commands:
     media music new 100    newest 100 music files
     media 3y               media not touched for 3+ years
     media all              also include Program Files, Windows and AppData
+  docs                   list documents here (pdf, word, excel, ppt, text), biggest first
+    docs pdf               only PDFs (also: word, excel, ppt, text - several allowed)
+    docs invoice           file NAME contains "invoice"
+    docs contains budget   search INSIDE the documents (all words must appear)
+    docs word contains "annual report"    exact phrase, Word files only
+    docs excel 3y new      spreadsheets untouched for 3+ years, newest first
   play 1      play/open item 1 from the last list in its default app
   play 1-10   several audio/video files play as a playlist (play all = whole list)
   open 3      open item 3 with its default app     show 3   show it in Explorer
