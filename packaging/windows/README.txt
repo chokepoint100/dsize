@@ -1,4 +1,4 @@
-dsize 1.4 - portable disk auditor for Windows
+dsize 1.5 - portable disk auditor for Windows
 =============================================
 
 No install needed. Python 3.11 is included in the "python" folder.
@@ -38,6 +38,10 @@ Inside dsize type  help . Main commands:
   match 2                find exact copies of file #2 from the last list (by content, SHA-256)
   match 2 in here        ... only in the current folder (or: in 3, in D:\Backup)
   match "C:\x\a.mp4"     ... any file by path
+  mem add 1 3 5-7        remember files (from any list, or by path) - kept between sessions
+  mem                    show remembered files       mem remove 2  /  mem clear
+  mem check              look for copies of ALL remembered files in the folder you are in
+  mem check in all       ... in the whole scan (or: in 3, in D:\Backup)
   home                   back to the root of the scan (also: cd home, cd /)
   ls, cd <#>, up, tree, top, old, find *.iso, ext, age, hogs, info
   diff          what grew or shrank since the previous scan of the same drive

@@ -6,6 +6,25 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.5] - 2026-11-27
+
+### Added
+- A file memory, kept in `%LOCALAPPDATA%\dsize\memory.json`. It survives restarts and drive switches.
+  - `mem add <#s|all|path>` remembers files from any list (`mem add 1 3 5-7`) or by path. Each file gets a SHA-256 fingerprint when it is added.
+  - `mem` shows what's in memory: size, date, fingerprint and path. It flags any original that has since been moved or deleted.
+  - `mem check [in <#|folder|here|all>]` searches for copies of all remembered files at once. By default it searches the folder you're in. Results are grouped by remembered file and numbered as one list for `show`, `open`, `print`, `move` and `delete`. The remembered originals are never in that list.
+  - `mem remove <#s>` and `mem clear` forget some or all of the files.
+  - Because the fingerprints are stored, copies are still found after the original is moved, renamed or deleted.
+- The prompt shows `[mem N]` while files are in memory.
+
+### Changed
+- `match` and `mem check` share one comparison engine. Every candidate is compared once, whatever the number of targets (same size, then a sample hash, then a full SHA-256).
+- `match` now tells you to use `mem` when several files are given.
+
+### Notes
+- Requested by the user before testing 1.4 on Windows.
+- Tested on Linux sample folders: several files of mixed sizes, hard-link exclusion, scopes (`here`, a folder name, `all`), duplicates rejected on add, memory kept across restarts, and the original moved away after it was added.
+
 ## [1.4] - 2026-11-27
 
 ### Added
@@ -87,7 +106,8 @@ Each entry lists what changed, why, and how it was tested.
 - Initial version: a read-only, single-file, stdlib-only TreeSize-style disk auditor with an interactive browser: `ls`, `cd`, `up`, `tree`, `top`, `old`, `find`, `ext`, `age`, `hogs`, `info`, `print`, `export` and `open`.
 - Written and tested in a Linux sandbox. It had not been run on Windows.
 
-[Unreleased]: ../../compare/v1.4...HEAD
+[Unreleased]: ../../compare/v1.5...HEAD
+[1.5]: ../../compare/v1.4...v1.5
 [1.4]: ../../compare/v1.3...v1.4
 [1.3]: ../../compare/v1.2...v1.3
 [1.2]: ../../compare/v1.1...v1.2

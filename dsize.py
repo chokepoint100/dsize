@@ -20,14 +20,16 @@ import fnmatch
 import glob
 import hashlib
 import heapq
+import json
 import os
 import pickle
+import re
 import shutil
 import stat
 import sys
 import time
 
-VERSION = "1.4"
+VERSION = "1.5"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -678,7 +680,13 @@ class Browser(cmd.Cmd):
         self._show_new()
 
     def set_prompt(self):
-        self.prompt = "%s%s%s [%s] > " % (C["c"], self.cur.path(), C["x"], hs(self.cur.size))
+        try:
+            with open(os.path.join(data_dir(), "memory.json"), encoding="utf-8") as f:
+                nmem = len(json.load(f))
+        except (OSError, ValueError):
+            nmem = 0
+        mem = " %s[mem %d]%s" % (C["g"], nmem, C["x"]) if nmem else ""
+        self.prompt = "%s%s%s [%s]%s > " % (C["c"], self.cur.path(), C["x"], hs(self.cur.size), mem)
 
     def emptyline(self):
         pass
@@ -1352,137 +1360,65 @@ class Browser(cmd.Cmd):
             print("%sNext: play 1  |  play 1-5  |  open 3  |  show 3 (in Explorer)  |  print  |  move/delete%s"
                   % (C["d"], C["x"]))
 
-    # --- identical-file search ---
-    def do_match(self, arg):
-        r"""match <#|file path> [in <#|folder path|here|all>]
-                 find exact copies of one file, compared by content (SHA-256), not by name.
-                 <#>      a file from the last list (top, find, media, old, diff...)
-                 in here  search only the current folder;  in 3  folder #3 from ls;
-                 in D:\Backup  any folder in the scan;  default: the whole scan
-                 e.g.  media video   then   match 2          match "C:\Users\me\a.mp4" in here
-                 Copies found become the list for print / show / open / move / delete."""
-        text = arg.strip()
-        scope_txt = "all"
-        low = text.lower()
-        if " in " in " %s " % low:
-            i = (" %s " % low).rindex(" in ")
-            text, scope_txt = (" %s " % text)[:i].strip(), (" %s " % text)[i + 4:].strip() or "all"
-        text = text.strip('"')
+    # --- identical-file search (match) and the file memory (mem) ---
+    def _scope(self, txt):
+        """'all'/'here'/#/folder path -> Node, or None (message printed)."""
+        sl = txt.strip().strip('"').lower()
+        if sl in ("all", "scan", "everything", "home", "root", "top"):
+            return self.top_node
+        if sl in ("here", ".", "this", ""):
+            return self.cur
+        if sl.isdigit() and 0 < int(sl) <= len(self.last_list):
+            return self.last_list[int(sl) - 1]
+        p = txt.strip().strip('"')
+        if os.path.isabs(p) or p[1:2] == ":":
+            node = find_node(self.top_node, p)
+        else:       # relative: try the current folder first, then the scan root
+            node = (find_node(self.top_node, os.path.join(self.cur.path(), p))
+                    or find_node(self.top_node, os.path.join(self.top_node.path(), p)))
+        if node is None:
+            print("'%s' is not a folder inside this scan (%s)." % (txt.strip(), self.top_node.path()))
+        return node
+
+    def _file_arg(self, text):
+        """'#' from the last list or a path -> list of file paths (or None)."""
+        text = text.strip().strip('"')
+        desc, rows = self.last_rows
+        if text and all(re.match(r"^(\d+(-\d+)?|all)$", t, re.I) for t in text.replace(",", " ").split()) \
+                and not os.path.exists(text):
+            if not rows:
+                print("No list yet - list files first (top, find, media, old, match...) or give a full path.")
+                return None
+            picked = [rows[i] for i in parse_sel(text, len(rows))]
+            folders = [r for r in picked if r[0] != "file"]
+            if folders:
+                print("Left out %d folder(s) - this works on files." % len(folders))
+            return [r[3] for r in picked if r[0] == "file"]
         if not text:
-            print("Say which file: match <#> (from the last list) or match <full path>.")
-            return
-        # source
-        if text.isdigit():
-            desc, rows = self.last_rows
-            i = int(text)
-            if not rows or not 1 <= i <= len(rows):
-                print("No item %s in the last list - list files first (top, find, media...)." % text)
-                return
-            if rows[i - 1][0] != "file":
-                print("Item %s is a folder - match works on a file." % text)
-                return
-            src = rows[i - 1][3]
-        else:
-            src = norm_root(text if os.path.isabs(text) or text[1:2] == ":" else os.path.join(self.cur.path(), text))
-        if not os.path.isfile(lp(src)):
-            print("Not a file (or no longer there): %s" % src)
-            return
-        # scope
-        sl = scope_txt.strip('"').lower()
-        if sl in ("all", "scan", "everything", "home", "root"):
-            scope = self.top_node
-        elif sl in ("here", ".", "this"):
-            scope = self.cur
-        elif sl.isdigit() and 0 < int(sl) <= len(self.last_list):
-            scope = self.last_list[int(sl) - 1]
-        else:
-            p = scope_txt.strip('"')
-            if os.path.isabs(p) or p[1:2] == ":":
-                scope = find_node(self.top_node, p)
-            else:       # relative: try the current folder first, then the scan root
-                scope = (find_node(self.top_node, os.path.join(self.cur.path(), p))
-                         or find_node(self.top_node, os.path.join(self.top_node.path(), p)))
-            if scope is None:
-                print("'%s' is not a folder inside this scan (%s)." % (scope_txt, self.top_node.path()))
-                return
-        size = os.stat(lp(src)).st_size
-        if size == 0:
-            print("The file is empty - every empty file would match.")
-            return
-        base = os.path.normcase(scope.path().rstrip("\\/") + os.sep)
-        nsrc = os.path.normcase(src)
-        print("%sSource:%s %s  (%s)" % (C["b"], C["x"], src, hs(size)))
-        # candidates with the same size
-        if size >= self.sc.min_bytes:
+            return []
+        p = norm_root(text if os.path.isabs(text) or text[1:2] == ":" else os.path.join(self.cur.path(), text))
+        return [p]
+
+    def _same_size_files(self, scope, sizes, exclude):
+        """{path: size} for files in scope whose size is in sizes (index for big sizes, disk walk otherwise)."""
+        if min(sizes) >= self.sc.min_bytes:
             how = "file index"
+            base = os.path.normcase(scope.path().rstrip("\\/") + os.sep)
             pool = {os.path.normcase(b[2]): b[2] for b in self.sc.big + list(getattr(self.sc, "media", []))
-                    if os.path.normcase(b[2]).startswith(base) or scope is self.top_node}
-            cands = []
+                    if scope is self.top_node or os.path.normcase(b[2]).startswith(base)}
+            out = {}
             for np, p in pool.items():
-                if np == nsrc:
+                if np in exclude:
                     continue
                 try:
-                    if os.stat(lp(p)).st_size == size:
-                        cands.append(p)
+                    sz = os.stat(lp(p)).st_size
                 except OSError:
-                    pass
-        else:
-            how = "disk walk"
-            print("  Small file (under %s) - walking %s on disk to find files of the same size. Ctrl+C stops."
-                  % (hs(self.sc.min_bytes), scope.path()))
-            cands = self._walk_same_size(scope.path(), size, nsrc)
-        print("  %d other file(s) of exactly %s bytes in %s (%s)" % (len(cands), "{:,}".format(size), scope.path(), how))
-        if not cands:
-            print("  No copies - nothing else has the same size.")
-            return
-        # compare: quick sample hash first, then full SHA-256
-        try:
-            src_quick = quick_hash(src, size)
-            src_full = None
-            same = []
-            for n, p in enumerate(cands, 1):
-                sys.stdout.write("\r  comparing %d/%d %s" % (n, len(cands), os.path.basename(p)[:50].ljust(50)))
-                sys.stdout.flush()
-                try:
-                    if quick_hash(p, size) != src_quick:
-                        continue
-                    if src_full is None:
-                        src_full = full_hash(src, size)
-                    if full_hash(p, size) == src_full:
-                        same.append(p)
-                except OSError as ex:
-                    print("\n  could not read %s (%s)" % (p, ex))
-        finally:
-            sys.stdout.write("\r" + " " * 70 + "\r")
-        if src_full:
-            print("  SHA-256 %s" % src_full)
-        rows = []
-        for p in same:
-            try:
-                st = os.stat(lp(p))
-                if hasattr(os.path, "samefile") and os.path.samefile(lp(p), lp(src)):
-                    print("  (%s is the same file via a hard link - left out)" % p)
                     continue
-                rows.append(("file", size, st.st_mtime, p))
-            except OSError:
-                pass
-        rows.sort(key=lambda r: r[3].lower())
-        if not rows:
-            print("  %sNo identical copies%s - same size, different content." % (C["g"], C["x"]))
-        else:
-            print("%s%d identical cop%s (%s could be freed):%s" % (C["b"], len(rows), "y" if len(rows) == 1 else "ies",
-                                                                hs(size * len(rows)), C["x"]))
-            for i, (t, sz, mt, p) in enumerate(rows, 1):
-                print("%4d  %-10s %s  %s" % (i, hs(sz), fd(mt), p))
-            print("%sThe source is not in this list. Next: show 1 | open 1 | print | move 1 | delete 1%s" % (C["d"], C["x"]))
-        if rows:          # keep the previous list when nothing was found, so its numbers stay usable
-            self.remember("match %s" % os.path.basename(src), rows)
-
-    do_same = do_match
-
-    def _walk_same_size(self, root, size, nsrc):
-        out, stack, seen = [], [lp(root)], 0
-        last = 0
+                if sz in sizes:
+                    out[p] = sz
+            return out, how
+        print("  Includes files under %s - walking %s on disk. Ctrl+C stops." % (hs(self.sc.min_bytes), scope.path()))
+        out, stack, seen, last = {}, [lp(scope.path())], 0, 0
         while stack:
             path = stack.pop()
             try:
@@ -1493,15 +1429,17 @@ class Browser(cmd.Cmd):
                 for e in it:
                     try:
                         st = e.stat(follow_symlinks=False)
-                        if Scanner.is_link(e, getattr(st, "st_file_attributes", 0), getattr(st, "st_reparse_tag", None)):
+                        attrs = getattr(st, "st_file_attributes", 0)
+                        if Scanner.is_link(e, attrs, getattr(st, "st_reparse_tag", None)):
                             continue
                         if e.is_dir(follow_symlinks=False):
                             stack.append(e.path)
                             continue
                         seen += 1
-                        if st.st_size == size and not getattr(st, "st_file_attributes", 0) & CLOUD_ATTRS \
-                                and os.path.normcase(disp(e.path)) != nsrc:
-                            out.append(disp(e.path))
+                        if st.st_size in sizes and not attrs & CLOUD_ATTRS:
+                            p = disp(e.path)
+                            if os.path.normcase(p) not in exclude:
+                                out[p] = st.st_size
                     except OSError:
                         pass
             if time.time() - last > 0.25:
@@ -1509,7 +1447,245 @@ class Browser(cmd.Cmd):
                 sys.stdout.write("\r  %s files checked, %d same size" % ("{:,}".format(seen), len(out)))
                 sys.stdout.flush()
         sys.stdout.write("\r" + " " * 70 + "\r")
-        return out
+        return out, "disk walk"
+
+    def _find_copies(self, targets, scope):
+        """targets: [{'path','size','quick','sha256'(may be None)}] -> {target index: [copy paths]}."""
+        exclude = set(os.path.normcase(t["path"]) for t in targets)
+        cands, how = self._same_size_files(scope, set(t["size"] for t in targets), exclude)
+        print("  %d other file(s) with a matching size in %s (%s)" % (len(cands), scope.path(), how))
+        found = {}
+        qcache, fcache = {}, {}
+        try:
+            for n, (p, sz) in enumerate(sorted(cands.items()), 1):
+                sys.stdout.write("\r  comparing %d/%d %s" % (n, len(cands), os.path.basename(p)[:50].ljust(50)))
+                sys.stdout.flush()
+                for ti, t in enumerate(targets):
+                    if t["size"] != sz:
+                        continue
+                    try:
+                        if p not in qcache:
+                            qcache[p] = quick_hash(p, sz)
+                        if qcache[p] != t["quick"]:
+                            continue
+                        if t.get("sha256") is None:
+                            t["sha256"] = full_hash(t["path"])
+                        if p not in fcache:
+                            fcache[p] = full_hash(p)
+                        if fcache[p] != t["sha256"]:
+                            continue
+                        try:
+                            if os.path.exists(lp(t["path"])) and os.path.samefile(lp(p), lp(t["path"])):
+                                print("\r  (%s is the same file via a hard link - left out)" % p)
+                                continue
+                        except OSError:
+                            pass
+                        found.setdefault(ti, []).append(p)
+                    except OSError as ex:
+                        print("\r  could not read %s (%s)" % (p, ex))
+                        break
+        finally:
+            sys.stdout.write("\r" + " " * 70 + "\r")
+        return found
+
+    def _copy_rows(self, paths, size):
+        rows = []
+        for p in sorted(paths, key=str.lower):
+            try:
+                rows.append(("file", size, os.stat(lp(p)).st_mtime, p))
+            except OSError:
+                pass
+        return rows
+
+    def do_match(self, arg):
+        r"""match <#|file path> [in <#|folder path|here|all>]
+                 find exact copies of one file, compared by content (SHA-256), not by name.
+                 <#>      a file from the last list (top, find, media, old, diff...)
+                 in here  search only the current folder;  in 3  folder #3 from ls;
+                 in D:\Backup  any folder in the scan;  default: the whole scan
+                 e.g.  media video   then   match 2          match "C:\Users\me\a.mp4" in here
+                 Copies found become the list for print / show / open / move / delete.
+                 To compare several files at once, put them in memory:  mem add 1 3 5  then  mem check"""
+        text, scope_txt = self._split_in(arg, "all")
+        if not text:
+            print("Say which file: match <#> (from the last list) or match <full path>.")
+            return
+        files = self._file_arg(text)
+        if not files:
+            return
+        if len(files) > 1:
+            print("match takes one file. For several: mem add %s  then  mem check" % text)
+            return
+        src = files[0]
+        if not os.path.isfile(lp(src)):
+            print("Not a file (or no longer there): %s" % src)
+            return
+        scope = self._scope(scope_txt)
+        if scope is None:
+            return
+        size = os.stat(lp(src)).st_size
+        if size == 0:
+            print("The file is empty - every empty file would match.")
+            return
+        print("%sSource:%s %s  (%s)" % (C["b"], C["x"], src, hs(size)))
+        t = {"path": src, "size": size, "quick": quick_hash(src, size), "sha256": None}
+        found = self._find_copies([t], scope)
+        if t["sha256"]:
+            print("  SHA-256 %s" % t["sha256"])
+        rows = self._copy_rows(found.get(0, []), size)
+        if not rows:
+            print("  %sNo identical copies%s in %s." % (C["g"], C["x"], scope.path()))
+            return          # keep the previous list so its numbers stay usable
+        print("%s%d identical cop%s (%s could be freed):%s" % (C["b"], len(rows), "y" if len(rows) == 1 else "ies",
+                                                            hs(size * len(rows)), C["x"]))
+        for i, (tt, sz, mt, p) in enumerate(rows, 1):
+            print("%4d  %-10s %s  %s" % (i, hs(sz), fd(mt), p))
+        print("%sThe source is not in this list. Next: show 1 | open 1 | print | move 1 | delete 1%s" % (C["d"], C["x"]))
+        self.remember("match %s" % os.path.basename(src), rows)
+
+    do_same = do_match
+
+    @staticmethod
+    def _split_in(arg, default):
+        low = " %s " % arg.lower()
+        if " in " in low:
+            i = low.rindex(" in ")
+            full = " %s " % arg
+            return full[:i].strip(), full[i + 4:].strip() or default
+        return arg.strip(), default
+
+    # memory basket
+    def _mem_load(self):
+        try:
+            with open(os.path.join(data_dir(), "memory.json"), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return []
+
+    def _mem_save(self, items):
+        fn = os.path.join(data_dir(), "memory.json")
+        with open(fn + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(items, f, indent=1)
+        os.replace(fn + ".tmp", fn)
+        self.set_prompt()
+
+    def do_mem(self, arg):
+        r"""mem                  show the files in memory (kept between sessions and drives)
+                 mem add <#s|all|path>   remember files from the last list (e.g. mem add 1 3 5-7) or by path
+                 mem check [in <#|folder|here|all>]   look for copies of ALL remembered files at once
+                                     (default: the folder you are in now)
+                 mem remove <#s|all>    forget some;   mem clear   forget all
+                 Each file is fingerprinted (SHA-256) when added, so it can still be found later
+                 even if the original is moved, renamed or deleted."""
+        words = arg.split(None, 1)
+        sub = words[0].lower() if words else "list"
+        rest = words[1] if len(words) > 1 else ""
+        if sub in ("list", "ls", "show"):
+            return self._mem_list()
+        if sub == "add":
+            return self._mem_add(rest)
+        if sub in ("remove", "rm", "del", "forget"):
+            return self._mem_remove(rest)
+        if sub == "clear":
+            return self._mem_remove("all")
+        if sub in ("check", "find", "match", "search"):
+            return self._mem_check(rest)
+        if sub == "in" or sub.startswith(("here", "all")):
+            return self._mem_check(arg)
+        print("Use: mem | mem add <#s|path> | mem check [in <folder>] | mem remove <#s> | mem clear")
+
+    def _mem_list(self):
+        items = self._mem_load()
+        if not items:
+            print("Memory is empty. Add files from any list:  mem add 1 3   or by path:  mem add \"D:\\x\\file.mp4\"")
+            return
+        print("%s%d file(s) in memory, %s%s" % (C["b"], len(items), hs(sum(i["size"] for i in items)), C["x"]))
+        for n, it in enumerate(items, 1):
+            gone = "" if os.path.exists(lp(it["path"])) else "  %s(original no longer there)%s" % (C["d"], C["x"])
+            print("%4d  %-10s %s  %s%s%s  %s%s" % (n, hs(it["size"]), fd(it.get("mtime")), C["d"], it["sha256"][:12],
+                                                C["x"], it["path"], gone))
+        print("%sCheck them all:  mem check  (here)  |  mem check in all  |  mem check in D:\\Backup%s" % (C["d"], C["x"]))
+
+    def _mem_add(self, text):
+        if not text.strip():
+            print("Say which: mem add 1 3 5-7 (from the last list), mem add all, or mem add <path>")
+            return
+        files = self._file_arg(text)
+        if not files:
+            return
+        items = self._mem_load()
+        have = {i["sha256"] for i in items}
+        added = 0
+        for p in files:
+            if not os.path.isfile(lp(p)):
+                print("  skipped (not a file): %s" % p)
+                continue
+            st = os.stat(lp(p))
+            if st.st_size == 0:
+                print("  skipped (empty file): %s" % p)
+                continue
+            sys.stdout.write("  fingerprinting %s (%s)..." % (os.path.basename(p), hs(st.st_size)))
+            sys.stdout.flush()
+            try:
+                digest = full_hash(p)
+            except OSError as ex:
+                print(" could not read it (%s)" % ex)
+                continue
+            if digest in have:
+                print(" already in memory (same content)")
+                continue
+            items.append({"path": p, "size": st.st_size, "mtime": st.st_mtime, "quick": quick_hash(p, st.st_size),
+                          "sha256": digest, "added": time.strftime("%Y-%m-%d %H:%M")})
+            have.add(digest)
+            added += 1
+            print(" done")
+        self._mem_save(items)
+        print("%d added - %d file(s) in memory. Go to any folder and type:  mem check" % (added, len(items)))
+
+    def _mem_remove(self, text):
+        items = self._mem_load()
+        if not items:
+            print("Memory is already empty.")
+            return
+        if not text.strip():
+            print("Say which: mem remove 2  |  mem remove 1-3  |  mem clear")
+            return
+        drop = set(parse_sel(text, len(items)))
+        keep = [it for i, it in enumerate(items) if i not in drop]
+        self._mem_save(keep)
+        print("Removed %d - %d file(s) left in memory." % (len(items) - len(keep), len(keep)))
+
+    def _mem_check(self, text):
+        items = self._mem_load()
+        if not items:
+            print("Memory is empty - add files first:  mem add 1 3")
+            return
+        _, scope_txt = self._split_in(text if " in " in " %s " % text.lower() else "x in " + (text or "here"), "here")
+        scope = self._scope(scope_txt)
+        if scope is None:
+            return
+        print("%sLooking for %d remembered file(s) in %s%s" % (C["b"], len(items), scope.path(), C["x"]))
+        targets = [dict(it) for it in items]
+        found = self._find_copies(targets, scope)
+        rows, total = [], 0
+        for ti, it in enumerate(items):
+            copies = self._copy_rows(found.get(ti, []), it["size"])
+            head = "%s#%d %s%s (%s)" % (C["b"], ti + 1, os.path.basename(it["path"]), C["x"], hs(it["size"]))
+            if not copies:
+                print("%s - %sno copies%s" % (head, C["g"], C["x"]))
+                continue
+            print("%s - %d cop%s:" % (head, len(copies), "y" if len(copies) == 1 else "ies"))
+            for c in copies:
+                rows.append(c)
+                total += c[1]
+                print("%4d  %-10s %s  %s" % (len(rows), hs(c[1]), fd(c[2]), c[3]))
+        if rows:
+            print("%s%d cop%s found, %s. The remembered originals are never in this list.%s"
+                  % (C["b"], len(rows), "y" if len(rows) == 1 else "ies", hs(total), C["x"]))
+            print("%sNext: show 1 | open 1 | print | move 1-3 | delete 2%s" % (C["d"], C["x"]))
+            self.remember("mem check in %s" % scope.path(), rows)
+        else:
+            print("No copies of any remembered file in %s." % scope.path())
 
     def _items(self, arg, verb):
         rows = self._pick(arg, verb)
@@ -1595,6 +1771,8 @@ class Browser(cmd.Cmd):
         print("%sNavigate%s  ls [n] | cd <#|name|path|..> | up | home | tree [depth] [minGB] | open" % (C["b"], C["x"]))
         print("%sAnalyse %s  top [n] | old [years] [n] | find <pattern> | ext | age | hogs | info | diff [n]" % (C["b"], C["x"]))
         print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
+        print("%sMemory  %s  mem | mem add <#s|path> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
+              % (C["b"], C["x"]))
         print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [file.csv]" % (C["b"], C["x"]))
         print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s> | open <#> | show <#>"
               % (C["b"], C["x"]))
