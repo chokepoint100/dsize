@@ -31,6 +31,7 @@ Run as Administrator for a complete scan.
 | Analyse | `top [n]`, `old [years] [n]`, `find <pattern>`, `ext`, `age`, `hogs`, `info`, `diff [n]` |
 | Media | `media [video\|audio\|image] [n] [size] [*name*] [Ny] [new\|old\|name] [all]`, `play <#s\|all>`, `open <#>`, `show <#>` |
 | Compare | `match <#\|file> [in <#\|folder\|here\|all>]`: exact copies of a file by SHA-256 |
+| Memory | `mem`, `mem add <#s\|path>`, `mem check [in <#\|folder\|here\|all>]`, `mem remove <#s>`, `mem clear` |
 | Reports | `print [name]`, `ticked [file]`, `export [file.csv]` |
 | Change | `delete <#s\|all> [--permanent]`, `move <#s\|all> [to <folder>]`, `restore [batch]` |
 
