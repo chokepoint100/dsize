@@ -1,4 +1,4 @@
-dsize 1.3 - portable disk auditor for Windows
+dsize 1.4 - portable disk auditor for Windows
 =============================================
 
 No install needed. Python 3.11 is included in the "python" folder.
@@ -35,6 +35,10 @@ Inside dsize type  help . Main commands:
   play 1      play/open item 1 from the last list in its default app
   play 1-10   several audio/video files play as a playlist (play all = whole list)
   open 3      open item 3 with its default app     show 3   show it in Explorer
+  match 2                find exact copies of file #2 from the last list (by content, SHA-256)
+  match 2 in here        ... only in the current folder (or: in 3, in D:\Backup)
+  match "C:\x\a.mp4"     ... any file by path
+  home                   back to the root of the scan (also: cd home, cd /)
   ls, cd <#>, up, tree, top, old, find *.iso, ext, age, hogs, info
   diff          what grew or shrank since the previous scan of the same drive
   print [name]  save the last list as a .csv + a .txt checklist (Documents\dsize_reports)

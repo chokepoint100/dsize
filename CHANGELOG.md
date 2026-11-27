@@ -6,6 +6,24 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.4] - 2026-11-27
+
+### Added
+- `match <#|file> [in <#|folder|here|all>]` (alias `same`) finds exact copies of one file by content, whatever their names. You pick the source from the last list (`top`, `find`, `media`...) or give a path. You can search the whole scan (the default), the current folder (`in here`), a folder number from `ls`, or any folder path.
+  - Only files of exactly the same size are compared. A quick sample hash (start, middle and end) goes first, then a full SHA-256 confirms each copy.
+  - Files of `--min` size or larger are found through the scan index, which is instant. Smaller files are found by walking the chosen folder on disk.
+  - Hard links to the same file are left out, and the source is never in the results list.
+  - The copies found become the list for `show`, `open`, `print`, `move` and `delete`. If nothing matches, the previous list stays usable.
+- `home` (and `cd home` / `cd top`) jumps back to the root of the current scan. `cd /` and `cd ~` already did this.
+
+### Fixed
+- `open` and `play` did nothing for photos (.png and others) when dsize ran as Administrator. Windows won't start Store apps (Photos, Media Player) from an elevated window. Files are now handed to Explorer, which opens them as the signed-in user. The same fix covers `open` (folder) and the checklist that `print` opens.
+- `match`/`open` errors now suggest `show` when no app is set for a file type.
+
+### Notes
+- Reported by the user after testing 1.3 on Windows.
+- Tested on Linux sample folders: identical big and small files, a same-size file with 1 byte changed, a hard link, renamed copies, and subfolder scopes. The Explorer hand-off has not been tested on Windows yet.
+
 ## [1.3] - 2026-11-27
 
 ### Added
@@ -69,7 +87,8 @@ Each entry lists what changed, why, and how it was tested.
 - Initial version: a read-only, single-file, stdlib-only TreeSize-style disk auditor with an interactive browser: `ls`, `cd`, `up`, `tree`, `top`, `old`, `find`, `ext`, `age`, `hogs`, `info`, `print`, `export` and `open`.
 - Written and tested in a Linux sandbox. It had not been run on Windows.
 
-[Unreleased]: ../../compare/v1.3...HEAD
+[Unreleased]: ../../compare/v1.4...HEAD
+[1.4]: ../../compare/v1.3...v1.4
 [1.3]: ../../compare/v1.2...v1.3
 [1.2]: ../../compare/v1.1...v1.2
 [1.1]: ../../compare/v1.0...v1.1
