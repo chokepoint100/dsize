@@ -1,4 +1,4 @@
-dsize 1.5 - portable disk auditor for Windows
+dsize 1.6 - portable disk auditor for Windows
 =============================================
 
 No install needed. Python 3.11 is included in the "python" folder.
@@ -42,6 +42,8 @@ Inside dsize type  help . Main commands:
   mem                    show remembered files       mem remove 2  /  mem clear
   mem check              look for copies of ALL remembered files in the folder you are in
   mem check in all       ... in the whole scan (or: in 3, in D:\Backup)
+  cd 1,1,3               dive several levels at once (#1, then #1 inside it, then #3)
+  up 2                   go up two levels
   home                   back to the root of the scan (also: cd home, cd /)
   ls, cd <#>, up, tree, top, old, find *.iso, ext, age, hogs, info
   diff          what grew or shrank since the previous scan of the same drive

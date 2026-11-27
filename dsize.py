@@ -29,7 +29,7 @@ import stat
 import sys
 import time
 
-VERSION = "1.5"
+VERSION = "1.6"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -90,6 +90,8 @@ def parse_size(tok):
                 return None
     return None
 
+
+DIVE_RE = re.compile(r"^\s*(\d+|\.\.)(\s*[,\s]\s*(\d+|\.\.))+\s*$")   # cd 1,1,3  /  cd ..,2
 
 # ---------- pretty output ----------
 if IS_WIN:
@@ -721,8 +723,12 @@ class Browser(cmd.Cmd):
             print("%s     ... %d more folders (ls %d to see all)%s" % (C["d"], len(kids) - n, len(kids), C["x"]))
 
     def do_cd(self, arg):
-        """cd <#|name|path|..|home>   enter a folder by list number, name or full path; '..' up; home (or / ~) = scan root"""
+        """cd <#|#,#,#|name|path|..|home>   enter a folder by list number, name or full path
+                 cd 1,1,3   dive several levels: #1 here, then #1 inside it, then #3 (ls numbering)
+                 cd ..,2    up one level, then into #2;   '..' up;  home (or / ~) = scan root"""
         arg = arg.strip().strip('"')
+        if DIVE_RE.match(arg) and child_ci(self.cur, arg) is None and ("," in arg or " " in arg):
+            return self._dive(arg)
         if arg in ("..", "up"):
             if self.cur.parent:
                 self.cur = self.cur.parent
@@ -748,13 +754,48 @@ class Browser(cmd.Cmd):
         self.set_prompt()
         self.do_ls("")
 
+    def _dive(self, arg):
+        """cd 1,1,3 - one ls-number per level. Stops at the last valid level if a step fails."""
+        steps = [t for t in re.split(r"[,\s]+", arg) if t]
+        node, trail = self.cur, []
+        for n, step in enumerate(steps, 1):
+            if step == "..":
+                if node.parent is None:
+                    print("%sStep %d (..): already at the top of the scan.%s" % (C["y"], n, C["x"]))
+                    break
+                node = node.parent
+                trail.append("..")
+                continue
+            if n == 1 and self.last_list and all(k.parent is node for k in self.last_list):
+                kids = self.last_list            # first step: the numbers on screen (ls, diff...)
+            else:
+                kids = sorted(node.children.values(), key=lambda k: k.size, reverse=True)
+            i = int(step)
+            if not 1 <= i <= len(kids):
+                print("%sStep %d (#%d): %s has %s - stopped there.%s" % (
+                    C["y"], n, i, node.path(), "no subfolders" if not kids else "only %d subfolder%s" % (
+                        len(kids), "" if len(kids) == 1 else "s"), C["x"]))
+                break
+            node = kids[i - 1]
+            trail.append("%s" % node.name)
+        if trail:
+            print("%s%s%s" % (C["d"], " > ".join(trail), C["x"]))
+        self.cur = node
+        self.set_prompt()
+        self.do_ls("")
+
     def do_home(self, arg):
         """home         jump back to the root of the current scan (same as cd home, cd /, cd ~)"""
         self.do_cd("home")
 
     def do_up(self, arg):
-        """up           same as cd .."""
-        self.do_cd("..")
+        """up [n]       go up one level (or n levels), e.g. up 2"""
+        n = int(arg) if arg.strip().isdigit() else 1
+        for _ in range(max(n, 1)):
+            if self.cur.parent:
+                self.cur = self.cur.parent
+        self.set_prompt()
+        self.do_ls("")
 
     def do_tree(self, arg):
         """tree [depth] [minGB]   folder tree from here (default depth 3, folders >= 1 GB)"""
@@ -1768,7 +1809,7 @@ class Browser(cmd.Cmd):
             return cmd.Cmd.do_help(self, arg)
         print("dsize %s - TreeSize-style disk auditor" % VERSION)
         print("%sDrives  %s  drives | drive <#|letter|path> [--rescan] | rescan" % (C["b"], C["x"]))
-        print("%sNavigate%s  ls [n] | cd <#|name|path|..> | up | home | tree [depth] [minGB] | open" % (C["b"], C["x"]))
+        print("%sNavigate%s  ls [n] | cd <#|#,#,#|name|path|..> | up [n] | home | tree [depth] [minGB] | open" % (C["b"], C["x"]))
         print("%sAnalyse %s  top [n] | old [years] [n] | find <pattern> | ext | age | hogs | info | diff [n]" % (C["b"], C["x"]))
         print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
         print("%sMemory  %s  mem | mem add <#s|path> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
