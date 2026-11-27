@@ -6,6 +6,22 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.3] - 2026-11-27
+
+### Added
+- `media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all]`: lists multimedia files under the current folder, biggest first, with totals for each type. Filters cover type, minimum size, name pattern, age and sort order. Program Files, Windows, ProgramData and AppData are hidden unless `all` is given.
+- The scan indexes video, audio and image files from 100 KB up (other files are still indexed from `--min`, 10 MB by default).
+- `play <#s|all>`: opens one file in its default app. Several audio or video files are played as a playlist (`%LOCALAPPDATA%\dsize\playlist.m3u8`).
+- `open <#>`: opens a listed item with its default app (at most 5 at once). It refuses programs, scripts and shortcuts. `open` with no number still opens the current folder.
+- `show <#>`: opens Explorer with the file selected.
+
+### Changed
+- `delete` and `move` also remove handled items from the media index.
+
+### Notes
+- Scans saved by 1.2 have no media index. `media` asks you to `rescan`.
+- Tested on Linux sample folders. Playback on Windows has not been tested yet.
+
 ## [1.2] - 2026-11-26
 
 ### Added
