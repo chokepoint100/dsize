@@ -68,3 +68,9 @@ Each entry lists what changed, why, and how it was tested.
 ### Added
 - Initial version: a read-only, single-file, stdlib-only TreeSize-style disk auditor with an interactive browser: `ls`, `cd`, `up`, `tree`, `top`, `old`, `find`, `ext`, `age`, `hogs`, `info`, `print`, `export` and `open`.
 - Written and tested in a Linux sandbox. It had not been run on Windows.
+
+[Unreleased]: ../../compare/v1.3...HEAD
+[1.3]: ../../compare/v1.2...v1.3
+[1.2]: ../../compare/v1.1...v1.2
+[1.1]: ../../compare/v1.0...v1.1
+[1.0]: ../../releases/tag/v1.0
