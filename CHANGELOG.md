@@ -6,6 +6,30 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.9] - 2026-11-29
+
+A safety and testing release with no new search features, from the 2026-11-29 review.
+
+### Fixed
+- Items loaded with `ticked` skipped the "changed since the scan" check, so a file edited after the scan could still be deleted or moved. `print` now saves each item's scan date in the .csv, and `ticked` items are checked like any other list.
+  - Checklists made by 1.8 or older have no dates. `ticked` refuses them and asks you to print the list again.
+- Folders (from `ls`, `diff` or `ticked`) were never checked for changes. Before a delete or move, dsize now measures each selected folder again. A folder is left out if a file inside was added, removed or changed since the scan. The confirmation shows the folder's size now, not the size at the scan.
+- `delete --permanent` stopped at the first read-only file and left a half-deleted folder. Read-only files and folders are now deleted too. If a folder still can't be fully removed, dsize says it was partly deleted.
+
+### Added
+- Cloud-synced folders: deleting inside OneDrive, Dropbox, Google Drive, iCloud Drive or Box also deletes from the cloud and every synced device. dsize now shows a red warning and the phrase ends in `EVERYWHERE` (`DELETE 3 EVERYWHERE`). Moving out of them needs `MOVE 3 OUT OF THE CLOUD`. A folder holding online-only files says how much is stored only in the cloud.
+  - Detected from OneDrive's settings, Dropbox's `info.json`, the Google Drive volume label, folder names (`OneDrive*`, `Dropbox`, `Google Drive`, `iCloudDrive`...) and Windows cloud-file attributes.
+- USB sticks, memory cards and network drives have no Recycle Bin. `delete` now says so for each item there, deletes those items permanently, and needs `PERMANENTLY DELETE n` instead of `DELETE n`.
+- Confirmations start with the list the numbers came from (`From the list: top 30 in C:\Users\...`).
+- `dsize --version`.
+- Automated tests: `tests/test_dsize.py` (stdlib `unittest`, 24 tests). Run with `python -m unittest discover -s tests -v`.
+- GitHub Actions workflow (`.github/workflows/tests.yml`): runs the tests on Windows and Linux with Python 3.9 and 3.11, builds the portable zip on Windows and smoke-tests it.
+- `docs/windows-test-checklist.md`: the manual Windows checks for 1.4 to 1.9.
+
+### Notes
+- Requested by the user after the 2026-11-29 review (safety gaps S1 to S5 and S9).
+- Tested on Linux with Python 3.9, 3.11 and 3.12: all 24 tests pass (2 Windows-only tests skipped). A manual session checked a changed folder being left out and a OneDrive folder needing the `EVERYWHERE` phrase. Not yet run on Windows: Recycle Bin, drive-type detection, OneDrive registry lookup and cloud attributes.
+
 ## [1.8] - 2026-11-27
 
 ### Added

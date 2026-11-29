@@ -18,6 +18,7 @@ python dsize.py D:\              scan one drive or folder
 python dsize.py C:\ E:\          scan several (switch with: drive E)
 python dsize.py C:\ --load       reopen the last saved scan
 python dsize.py C:\ --min 5      index files >= 5 MB (default 10)
+python dsize.py --version        show the version
 ```
 
 Run as Administrator for a complete scan.
@@ -49,7 +50,9 @@ Type `help <command>` inside dsize for details.
   - pagefile and hiberfil
   - user profile folders and the main user folders (items inside them are fine)
   - files marked System
-  - files changed since the scan
+  - files and folders changed since the scan (folders are measured again before each delete or move)
+- In OneDrive, Dropbox, Google Drive, iCloud Drive and Box folders, dsize warns that deleting also deletes the cloud copy, and the phrase ends in `EVERYWHERE`.
+- USB sticks and network drives have no Recycle Bin, so dsize asks for the `PERMANENTLY DELETE` phrase there.
 - Every action is logged to `%LOCALAPPDATA%\dsize\actions.log`.
 
 ## Files
@@ -59,6 +62,9 @@ Type `help <command>` inside dsize for details.
 | `dsize.py` | the tool |
 | `packaging/windows/` | launchers (`dsize.cmd`, `dsize-admin.cmd`) and the README shipped in the portable zip |
 | `tools/build_portable.py` | builds `dist/dsize-portable-<version>.zip` (downloads and checksum-verifies Python 3.11.9 from NuGet) |
+| `tests/test_dsize.py` | automated tests: `python -m unittest discover -s tests -v` |
+| `.github/workflows/tests.yml` | runs the tests on Windows and Linux and builds the portable zip |
+| `docs/windows-test-checklist.md` | manual checks to run on a Windows PC before a release |
 | `docs/handover.md` | design notes and status for whoever continues the work |
 | `CHANGELOG.md` | change history |
 
@@ -67,5 +73,6 @@ Data lives in `%LOCALAPPDATA%\dsize` (scan cache, action log, move manifests), a
 ## Releasing
 
 1. Update `VERSION` in `dsize.py` and add a section to `CHANGELOG.md`.
-2. Run `python tools/build_portable.py`.
-3. Commit, tag (`git tag v1.x`), push, and attach `dist/dsize-portable-1.x.zip` to a GitHub release.
+2. Run `python -m unittest discover -s tests -v`, then `python tools/build_portable.py`.
+3. Go through `docs/windows-test-checklist.md` on a Windows PC.
+4. Commit, tag (`git tag v1.x`), push, and attach `dist/dsize-portable-1.x.zip` to a GitHub release.

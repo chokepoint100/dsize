@@ -30,7 +30,7 @@ import struct as _st
 import sys
 import time
 
-VERSION = "1.8"
+VERSION = "1.9"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -326,8 +326,9 @@ def find_node(top, p):
 
 # ---------- scanner ----------
 class Scanner(object):
-    def __init__(self, root, min_mb=10):
+    def __init__(self, root, min_mb=10, quiet=False):
         self.root = norm_root(root)
+        self.quiet = quiet                          # no progress line (used for safety re-checks)
         self.min_mb = min_mb
         self.min_bytes = min_mb * 1024 * 1024
         self.big = []          # list of (size, mtime, path) for files >= min_bytes
@@ -355,6 +356,8 @@ class Scanner(object):
         self.started = self.last_draw = 0
 
     def progress(self, current, final=False):
+        if getattr(self, "quiet", False):
+            return
         now = time.time()
         if not final and now - self.last_draw < 0.25:
             return
@@ -465,7 +468,8 @@ class Scanner(object):
         self.progress("finalising...", final=True)
         self._rollup(root)
         self.elapsed = time.time() - self.started
-        sys.stdout.write("\n")
+        if not self.quiet:
+            sys.stdout.write("\n")
         return root
 
     @staticmethod
@@ -540,6 +544,155 @@ def protected_reason(path):
     if here == p or here.startswith(p + os.sep):
         return "dsize's own folder"
     return None
+
+
+# ---------- cloud-synced folders and drives without a Recycle Bin ----------
+ATTR_RECALL_ON_OPEN = 0x40000
+ATTR_PINNED = 0x80000
+ATTR_UNPINNED = 0x100000
+CLOUD_PROVIDER_ATTRS = ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_PINNED | ATTR_UNPINNED | ATTR_RECALL_ON_DATA
+CLOUD_FOLDER_NAMES = {"google drive": "Google Drive", "icloud drive": "iCloud Drive", "iclouddrive": "iCloud Drive",
+                      "nextcloud": "Nextcloud", "pcloud drive": "pCloud"}
+_cloud_roots = None
+_cloud_labels = {}
+
+
+def cloud_roots():
+    """[(normcased folder, service)] for sync folders this user has set up (OneDrive, Dropbox, Box)."""
+    global _cloud_roots
+    if _cloud_roots is not None:
+        return _cloud_roots
+    roots = []
+    for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        if os.environ.get(var):
+            roots.append((os.environ[var], "OneDrive"))
+    if IS_WIN:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\OneDrive\Accounts") as k:
+                for i in range(winreg.QueryInfoKey(k)[0]):
+                    try:
+                        with winreg.OpenKey(k, winreg.EnumKey(k, i)) as sub:
+                            roots.append((winreg.QueryValueEx(sub, "UserFolder")[0], "OneDrive"))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    for base in (os.environ.get("APPDATA"), os.environ.get("LOCALAPPDATA")):
+        if not base:
+            continue
+        try:
+            with open(os.path.join(base, "Dropbox", "info.json"), encoding="utf-8") as f:
+                for v in json.load(f).values():
+                    if isinstance(v, dict) and v.get("path"):
+                        roots.append((v["path"], "Dropbox"))
+        except (OSError, ValueError, AttributeError):
+            pass
+    box = os.path.join(os.path.expanduser("~"), "Box")
+    if IS_WIN and os.path.isdir(box):
+        roots.append((box, "Box"))
+    _cloud_roots = [(os.path.normcase(os.path.abspath(r)).rstrip("\\/"), name) for r, name in roots if r]
+    return _cloud_roots
+
+
+def _volume_label(drive):
+    if drive not in _cloud_labels:
+        label = ""
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(261)
+            if ctypes.windll.kernel32.GetVolumeInformationW(drive + "\\", buf, 261, None, None, None, None, 0):
+                label = buf.value
+        except Exception:
+            pass
+        _cloud_labels[drive] = label
+    return _cloud_labels[drive]
+
+
+def cloud_service(path):
+    """Name of the sync service if path is inside a cloud-synced folder (deleting it there also deletes
+    it in the cloud and on every synced device), else None."""
+    p = os.path.normcase(os.path.abspath(disp(path))).rstrip("\\/")
+    for root, name in cloud_roots():
+        if p == root or p.startswith(root + os.sep):
+            return name
+    drive, rest = os.path.splitdrive(p)
+    parts = [x.lower() for x in rest.replace("\\", "/").split("/") if x]
+    for i, x in enumerate(parts):
+        if x.startswith("onedrive"):
+            return "OneDrive"
+        if x == "dropbox" or x.startswith("dropbox ("):
+            return "Dropbox"
+        if x in CLOUD_FOLDER_NAMES:
+            return CLOUD_FOLDER_NAMES[x]
+        if x == "my drive" and i == 0:
+            return "Google Drive"
+    if IS_WIN:
+        if drive and "google drive" in _volume_label(drive).lower():
+            return "Google Drive"
+        try:
+            if os.lstat(lp(p)).st_file_attributes & CLOUD_PROVIDER_ATTRS:
+                return "a cloud sync service"
+        except (OSError, AttributeError):
+            pass
+    return None
+
+
+def no_recycle_bin(path):
+    """Why Windows has no Recycle Bin for this item (USB stick, network drive), or None."""
+    if not IS_WIN:
+        return None
+    p = disp(os.path.abspath(disp(path)))
+    if p.startswith("\\\\"):
+        return "network location"
+    try:
+        import ctypes
+        t = ctypes.windll.kernel32.GetDriveTypeW(os.path.splitdrive(p)[0] + "\\")
+    except Exception:
+        return None
+    return {2: "USB stick / memory card", 4: "network drive", 6: "RAM disk"}.get(t)
+
+
+def _retry_writable(func, path, *_):
+    """rmtree error handler: clear the read-only flag and try once more."""
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def remove_path(p):
+    """Permanently delete a file or folder (read-only items too). Returns None or an error text."""
+    target = lp(p)
+    is_dir = os.path.isdir(target) and not os.path.islink(target)
+    try:
+        if is_dir:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(target, onexc=_retry_writable)
+            else:
+                shutil.rmtree(target, onerror=_retry_writable)
+        else:
+            try:
+                os.remove(target)
+            except PermissionError:
+                os.chmod(target, stat.S_IWRITE)
+                os.remove(target)
+        return None
+    except OSError as ex:
+        if is_dir and os.path.exists(target):
+            return "%s - partly deleted, rescan to see what is left" % ex
+        return str(ex)
+
+
+def _n_items(n, total):
+    """'This item is' / 'All 3 items are' / '2 of these 5 items are'."""
+    if total == 1:
+        return "This item is"
+    return ("All %d items are" % n) if n == total else ("%d of these %d items %s" % (n, total, "is" if n == 1 else "are"))
+
+
+def folder_now(path):
+    """Measure a folder on disk again, the same way the scan does. Returns (Scanner, root Node)."""
+    sc = Scanner(path, min_mb=1 << 30, quiet=True)
+    return sc, sc.scan()
 
 
 def parse_sel(arg, n):
@@ -1962,9 +2115,10 @@ class Browser(cmd.Cmd):
         total = sum(r[1] for r in rows)
         with open(base + ".csv", "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
-            w.writerow(["#", "type", "size", "size_bytes", "last_modified", "folder", "name", "full_path"])
+            w.writerow(["#", "type", "size", "size_bytes", "last_modified", "folder", "name", "full_path", "mtime"])
             for i, (t, sz, mt, p) in enumerate(rows, 1):
-                w.writerow([i, t, hs(sz), sz, fd(mt), os.path.dirname(p.rstrip("\\/")), os.path.basename(p.rstrip("\\/")), p])
+                w.writerow([i, t, hs(sz), sz, fd(mt), os.path.dirname(p.rstrip("\\/")), os.path.basename(p.rstrip("\\/")), p,
+                            "" if mt is None else repr(mt)])
         with open(base + ".txt", "w", encoding="utf-8") as f:
             f.write("dsize report: %s\nCreated: %s\nItems: %d   Total: %s\n" % (desc, time.strftime("%Y-%m-%d %H:%M"), len(rows), hs(total)))
             f.write("Tick [x] what you want gone and save this file. Then in dsize type:  ticked\n"
@@ -1996,8 +2150,15 @@ class Browser(cmd.Cmd):
                         nums.append(int(tok[0]))
         by_num = {}
         with open(fn[:-4] + ".csv", newline="", encoding="utf-8-sig") as f:
-            for r in csv.DictReader(f):
-                by_num[int(r["#"])] = (r["type"], int(r["size_bytes"]), None, r["full_path"])
+            rd = csv.DictReader(f)
+            if "mtime" not in (rd.fieldnames or []):
+                print("%s%s was made by dsize 1.8 or older and has no scan dates, so dsize can't tell whether the"
+                      " files changed since.%s\n  Run the list again (top, find, media...), print it, tick it, then ticked."
+                      % (C["y"], os.path.basename(fn), C["x"]))
+                return
+            for r in rd:
+                mt = float(r["mtime"]) if r["mtime"] else None
+                by_num[int(r["#"])] = (r["type"], int(r["size_bytes"]), mt, r["full_path"])
         rows = [by_num[i] for i in nums if i in by_num]
         print("%s%s: %d ticked items, %s%s" % (C["b"], os.path.basename(fn), len(rows), hs(sum(r[1] for r in rows)), C["x"]))
         if not rows:
@@ -2018,18 +2179,30 @@ class Browser(cmd.Cmd):
         if not arg.strip():
             print("Say which items from the last list (%s): e.g.  %s 1 3 5-7  or  %s all" % (desc, verb, verb))
             return None
+        self.pick_desc = desc
         return [rows[i] for i in parse_sel(arg, len(rows))]
 
     def _check(self, items):
-        """Safety + freshness checks. Returns (ok_items, problems)."""
+        """Safety + freshness checks. Returns (ok_items, problems). Also fills self.cloud ([(path, service)])
+        and self.check_notes (extra lines for the confirmation)."""
         ok, bad, seen = [], [], []
+        self.cloud, self.check_notes = [], []
+        nfolders = sum(1 for r in items if r[0] == "folder")
+        if nfolders:
+            print("%sChecking %d folder%s for changes since the scan ...%s" % (C["d"], nfolders, "" if nfolders == 1 else "s", C["x"]))
         for t, sz, mt, p in sorted(items, key=lambda r: len(r[3])):   # folders before their contents
             why = protected_reason(p)
+            online = 0
             if why is None:
                 try:
                     st = os.lstat(lp(p))
-                    if t == "file" and mt and abs(st.st_mtime - mt) > 2:
-                        why = "changed since the scan (modified %s) - rescan first" % fd(st.st_mtime)
+                    if t == "file":
+                        if mt is None:
+                            why = "no scan date recorded - list it again (top, find...) first"
+                        elif abs(st.st_mtime - mt) > 2:
+                            why = "changed since the scan (modified %s) - rescan first" % fd(st.st_mtime)
+                    elif t == "folder":
+                        why, sz, online = self._folder_changed(p, mt, sz)
                 except OSError:
                     why = "no longer exists"
             if why is None:
@@ -2038,12 +2211,37 @@ class Browser(cmd.Cmd):
                     why = "already included in a selected folder"
             if why:
                 bad.append((p, why))
-            else:
-                ok.append((t, sz, mt, p))
-                seen.append(os.path.normcase(p).rstrip("\\/"))
+                continue
+            ok.append((t, sz, mt, p))
+            seen.append(os.path.normcase(p).rstrip("\\/"))
+            svc = cloud_service(p) or ("a cloud sync service" if online else None)
+            if svc:
+                self.cloud.append((p, svc))
+            if online:
+                self.check_notes.append("%s holds %s in %d online-only files that exist only in the cloud."
+                                        % (p, hs(online[1]), online[0]))
         return ok, bad
 
-    def _confirm(self, title, items, bad, phrase, notes=()):
+    def _folder_changed(self, p, newest, sz):
+        """Re-measure a selected folder. Returns (reason or None, size now, (online files, bytes) or 0)."""
+        node = find_node(self.top_node, p)
+        if newest is None and node is None:
+            return "no scan data for this folder - list it again first", sz, 0
+        fsc, now = folder_now(p)
+        changes = []
+        if newest is not None and now.newest > newest + 2:
+            changes.append("a file inside was changed or added on %s" % fd(now.newest))
+        if node is not None and now.files != node.files:
+            changes.append("%s files now, %s at the scan" % ("{:,}".format(now.files), "{:,}".format(node.files)))
+        if changes:
+            return "changed since the scan (%s) - rescan first" % "; ".join(changes), sz, 0
+        if fsc.errors:
+            self.check_notes.append("%s: %d items inside could not be read, so the size may be higher." % (p, fsc.errors))
+        return None, now.size, ((fsc.cloud_files, fsc.cloud_bytes) if fsc.cloud_files else 0)
+
+    def _confirm(self, title, items, bad, phrase, notes=(), source=None, warnings=()):
+        if source:
+            print("%sFrom the list: %s%s" % (C["d"], source, C["x"]))
         print("%s%s%s" % (C["b"], title, C["x"]))
         for i, (t, sz, mt, p) in enumerate(items, 1):
             print("  %3d  %-10s %-6s %s" % (i, hs(sz), t, p))
@@ -2057,6 +2255,8 @@ class Browser(cmd.Cmd):
         print("%sTotal: %d items, %s%s" % (C["b"], len(items), hs(sum(r[1] for r in items)), C["x"]))
         for n in notes:
             print("  %s" % n)
+        for w in warnings:
+            print("%s  ! %s%s" % (C["r"], w, C["x"]))
         try:
             ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["r"], phrase, C["x"]))
         except (EOFError, KeyboardInterrupt):
@@ -2108,7 +2308,11 @@ class Browser(cmd.Cmd):
         """delete <#s|all> [--permanent]   delete items from the last list (e.g. delete 1 3 5-7)
                  Default: to the Recycle Bin (restore from there). --permanent skips the Bin.
                  You see the full list and must type the confirmation shown. System
-                 folders, Program Files, user profile folders etc. are always refused."""
+                 folders, Program Files, user profile folders etc. are always refused.
+                 Files and folders that changed since the scan are left out (rescan first).
+                 USB sticks and network drives have no Recycle Bin: you must type the
+                 PERMANENTLY DELETE phrase. In OneDrive/Dropbox/Google Drive folders the
+                 phrase ends in EVERYWHERE, because the cloud copy is deleted too."""
         permanent = "--permanent" in arg.split()
         arg = " ".join(a for a in arg.split() if a != "--permanent")
         if not permanent and not IS_WIN:
@@ -2118,26 +2322,32 @@ class Browser(cmd.Cmd):
         if items is None:
             return
         items, bad = self._check(items)
+        warnings = []
+        no_bin = set()
+        if not permanent:
+            for t, sz, mt, p in items:
+                why = no_recycle_bin(p)
+                if why:
+                    no_bin.add(p)
+                    warnings.append("%s is on a %s, which has no Recycle Bin: it will be deleted PERMANENTLY." % (p, why))
         if permanent:
             title, phrase = "PERMANENTLY DELETE (no Recycle Bin, cannot be undone):", "PERMANENTLY DELETE %d" % len(items)
+        elif no_bin:
+            title, phrase = "Send to the Recycle Bin (where the drive has one):", "PERMANENTLY DELETE %d" % len(items)
         else:
             title, phrase = "Send to the Recycle Bin:", "DELETE %d" % len(items)
-        if not self._confirm(title, items, bad, phrase):
+        if self.cloud:
+            svcs = sorted(set(svc for _, svc in self.cloud))
+            warnings.append("%s in a cloud-synced folder (%s). Deleting here also deletes it in the cloud and on every"
+                            " device that syncs it." % (_n_items(len(self.cloud), len(items)), ", ".join(svcs)))
+            phrase += " EVERYWHERE"
+        if not self._confirm(title, items, bad, phrase, self.check_notes, getattr(self, "pick_desc", None), warnings):
             return
         done = 0
         for t, sz, mt, p in items:
-            if permanent:
-                try:
-                    if os.path.isdir(lp(p)) and not os.path.islink(lp(p)):
-                        shutil.rmtree(lp(p))
-                    else:
-                        os.remove(lp(p))
-                    err = None
-                except OSError as ex:
-                    err = str(ex)
-            else:
-                err = recycle(p)
-            action = "delete-permanent" if permanent else "recycle"
+            perm = permanent or p in no_bin
+            err = remove_path(p) if perm else recycle(p)
+            action = "delete-permanent" if perm else "recycle"
             log_action(action, sz, p, err or "ok")
             if err:
                 print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, err))
@@ -2152,7 +2362,8 @@ class Browser(cmd.Cmd):
         """move <#s|all> [to <folder>]   move items from the last list to a holding folder
                  Default holding folder: <drive>\\_dsize_moved\\<date_time>\\ (keeps the
                  original folder structure). Undo with 'restore'. Same confirmation and
-                 safety rules as delete."""
+                 safety rules as delete. Moving out of a cloud-synced folder removes the
+                 items from the cloud too: the phrase then ends in OUT OF THE CLOUD."""
         dest = None
         if " to " in " %s " % arg:
             arg, dest = (" %s " % arg).split(" to ", 1)
@@ -2180,7 +2391,16 @@ class Browser(cmd.Cmd):
         if IS_WIN and drives and drives != {os.path.splitdrive(os.path.normcase(dest))[0]}:
             notes.append("%sOther drive: files are copied then removed - slower, and needs free space there.%s" % (C["y"], C["x"]))
         notes.append("Undo later with:  restore %s" % stamp)
-        if not self._confirm("Move to holding folder:", items, bad, "MOVE %d" % len(items), notes):
+        notes += self.check_notes
+        phrase, warnings = "MOVE %d" % len(items), []
+        leaving = [(p, svc) for p, svc in self.cloud if cloud_service(dest) != svc]
+        if leaving:
+            svcs = sorted(set(svc for _, svc in leaving))
+            warnings.append("%s in a cloud-synced folder (%s). Moving out removes it from the cloud and from every"
+                            " device that syncs it; online-only files are downloaded first."
+                            % (_n_items(len(leaving), len(items)), ", ".join(svcs)))
+            phrase += " OUT OF THE CLOUD"
+        if not self._confirm("Move to holding folder:", items, bad, phrase, notes, getattr(self, "pick_desc", None), warnings):
             return
         manifest = os.path.join(data_dir(), "moves_%s.csv" % stamp)
         done = 0
@@ -3189,6 +3409,7 @@ def main():
     ap.add_argument("path", nargs="*", help="drive(s) or folder(s) to scan; leave out to pick from a list")
     ap.add_argument("--load", action="store_true", help="reuse the last saved scan instead of rescanning")
     ap.add_argument("--min", type=float, default=None, help="index files >= this many MB (default 10)")
+    ap.add_argument("--version", action="version", version="dsize %s" % VERSION)
     a = ap.parse_args()
 
     sys.setrecursionlimit(10000)

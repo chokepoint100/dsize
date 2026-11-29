@@ -1,0 +1,43 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.9", "3.11"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Starts and prints its version
+        run: python dsize.py --version
+
+  portable:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build the portable zip
+        run: python tools/build_portable.py
+      - name: Smoke test the bundled Python
+        shell: pwsh
+        run: |
+          Expand-Archive dist/dsize-portable-*.zip -DestinationPath smoke
+          smoke/dsize/python/python.exe -I smoke/dsize/dsize.py --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsize-portable
+          path: dist/dsize-portable-*.zip
