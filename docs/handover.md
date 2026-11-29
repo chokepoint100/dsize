@@ -1,9 +1,18 @@
-# dsize – project handover (v1.8, 2026-11-27)
+# dsize – project handover (v1.9, 2026-11-29)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.8.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.9.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.9 (safety and testing)
+- `_check` now re-measures folders with `folder_now()` (a quiet `Scanner` on that folder) and compares file count (with the scan's `Node.files`) and newest mtime; changed folders are refused, unchanged ones show their size now. Files with no recorded mtime are refused.
+- `print` writes an `mtime` column; `ticked` reads it and refuses checklists without it (1.8 and older).
+- `cloud_service(path)`: OneDrive (env vars + `HKCU\Software\Microsoft\OneDrive\Accounts\*\UserFolder`), Dropbox (`info.json`), Box, Google Drive volume label, folder-name rules, cloud-file attributes. `_check` fills `self.cloud`; delete adds ` EVERYWHERE`, move adds ` OUT OF THE CLOUD` to the phrase.
+- `no_recycle_bin(path)`: GetDriveTypeW removable/network/RAM disk and UNC paths. Those items are deleted with `remove_path()` and the phrase is `PERMANENTLY DELETE n`.
+- `remove_path()`: permanent delete that clears read-only (rmtree `onerror`/`onexc`) and reports partial deletes.
+- `_confirm(..., source, warnings)`: prints "From the list: ..." and red warnings.
+- `tests/test_dsize.py` (24 unittest tests), `.github/workflows/tests.yml`, `docs/windows-test-checklist.md`, `--version`.
 
 ## New in 1.8
 - `file_meta()` + per-format readers (`_meta_jpeg/_tiff_exif/_meta_png/_meta_mp3/_meta_flac/_meta_ogg/_meta_riff/_meta_mp4/_meta_mkv/_meta_office/_meta_pdf/_meta_text`), normalised keys in `META_LABELS`. `meta <#s>` command; `with` filters (`parse_meta_filters`, `meta_matches`, aliases in `META_ALIASES`); `details`. Cache: `meta_cache.pkl`. All readers are wrapped so a bad file never breaks a listing (fuzz-tested).
@@ -46,8 +55,8 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
   - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Tested on Linux sample folders (scan, cache, diff, print/ticked, move/restore, permanent delete, cancel, stale-file and protection rules).
-- NOT yet run on Windows: Recycle Bin call, compressed-size call, registry lookup, long-path prefix, launchers.
+- Automated tests pass on Linux (Python 3.9, 3.11, 3.12). Last version tested on Windows by the user: 1.3.
+- NOT yet run on Windows: everything from 1.4 to 1.9 - see `docs/windows-test-checklist.md`.
 
 ## Backlog
 - Duplicate-file finder (size → partial hash → full hash)

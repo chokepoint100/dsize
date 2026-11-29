@@ -1,4 +1,4 @@
-dsize 1.8 - portable disk auditor for Windows
+dsize 1.9 - portable disk auditor for Windows
 =============================================
 
 No install needed. Python 3.11 is included in the "python" folder.
@@ -20,6 +20,7 @@ START
     dsize C:\ E:\                scan several
     dsize C:\ --load             reopen the last scan without rescanning
     dsize C:\ --min 5            index files >= 5 MB (default 10)
+    dsize --version              show the version
 
 Inside dsize type  help . Main commands:
   drives        list connected drives again
@@ -72,7 +73,14 @@ SAFETY
   - Always refused: drive roots, Windows, Program Files, ProgramData\Microsoft,
     Windows.old, Recycle Bin, pagefile/hiberfil, user profile and main user
     folders (Desktop, Documents, Downloads... - items inside them are fine),
-    files marked System, and files changed since the scan.
+    files marked System, and files or folders changed since the scan
+    (folders are measured again before each delete or move).
+  - OneDrive, Dropbox, Google Drive, iCloud Drive, Box: deleting there also
+    deletes the cloud copy on every device. dsize warns and the phrase ends
+    in EVERYWHERE (e.g. DELETE 3 EVERYWHERE).
+  - USB sticks and network drives have no Recycle Bin: the phrase is
+    PERMANENTLY DELETE n.
+  - The confirmation shows which list the numbers came from.
   - Every action is logged in %LOCALAPPDATA%\dsize\actions.log
   - Use Disk Cleanup / DISM / Settings > Apps for the system items dsize refuses.
 
