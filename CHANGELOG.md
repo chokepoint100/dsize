@@ -1,10 +1,31 @@
 # Changelog
 
 All notable changes to dsize are recorded here.
-Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`.
+Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
+
+## [1.9.1] - 2026-12-01
+
+Fixes from the first Windows test of 1.9 (run by Chokepoint Labs on 2026-12-01). No new features.
+
+### Fixed
+- **Read-only files were deleted on a plain `DELETE 1` with no notice.** A read-only file, or a folder holding read-only files, now gets a red `READ-ONLY` warning, is tagged `[READ-ONLY]` in the list, and the phrase must include `READ-ONLY` (`DELETE 1 READ-ONLY`, `PERMANENTLY DELETE 1 READ-ONLY`, `... READ-ONLY EVERYWHERE`). Typing the old phrase cancels. `move` asks for `MOVE n READ-ONLY` the same way.
+- Moving a read-only file to another drive copied it but then failed to remove the original. dsize now finishes the move once the copy is complete, and says so if it can't.
+- **PDF search found nothing in most PDFs.** 1.7 to 1.9 only read plain-text strings in simply compressed pages, which misses almost every real PDF (Word, browsers, Acrobat, LibreOffice, scanners all write it differently). A new stdlib-only PDF reader now handles:
+  - fonts with a character map (`ToUnicode`), including the 2-byte fonts used by Word and browsers, and fonts with standard or custom encodings;
+  - all common compression (Flate, ASCII85, ASCIIHex, LZW, RunLength), object streams, incremental saves and form XObjects;
+  - protected PDFs that open without a password (RC4, AES-128 and AES-256), which are common for bank and utility statements.
+  - Words split across text runs ("Tues day") still match.
+- PDFs that can't be searched are now named under the results with the reason, instead of being silently skipped: scanned (only page images, no text layer), password-protected, fonts without a character map, or damaged. Up to 15 are listed by name, more are counted by reason.
+- `dsize --version` was reported as not working. It works from Command Prompt; the likely cause is PowerShell, which only runs `.\dsize --version` from the current folder. The README now says so, and `version` also works inside dsize and at the drive prompt (also if you type `dsize --version` there). It also shows the Python version and which copy of dsize.py is running.
+
+### Notes
+- Tested on Linux with Python 3.11, 3.12 and 3.13: 34 tests pass (3 Windows-only tests skipped). New tests: read-only delete/move phrases, PDF fixtures in `tests/fixtures/pdf` (reportlab, Chromium, pypdf RC4/AES-128/AES-256/password, object stream, scanned, fonts without map), AES known-answer vectors, and a fuzz test with damaged PDFs.
+- Still not searchable (needs OCR or a password, not possible with stdlib only): scanned PDFs and PDFs that need a password to open.
+- `docs/windows-retest-1.9.1.md`: a short Windows retest for these fixes.
+- Multi-threaded scanning (asked for in the same test) is planned for 1.11, not this release.
 
 ## [1.9] - 2026-11-29
 

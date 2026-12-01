@@ -1,5 +1,5 @@
-dsize 1.9 - portable disk auditor for Windows
-=============================================
+dsize 1.9.1 - portable disk auditor for Windows
+===============================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
@@ -15,12 +15,13 @@ START
     Enter     C:
   If a drive was scanned before, you can reuse that scan instead of waiting.
 
-  From a terminal in this folder you can skip the list:
+  From a terminal in this folder you can skip the list
+  (in PowerShell type .\dsize instead of dsize, e.g.  .\dsize --version):
     dsize D:\                    scan one drive or folder
     dsize C:\ E:\                scan several
     dsize C:\ --load             reopen the last scan without rescanning
     dsize C:\ --min 5            index files >= 5 MB (default 10)
-    dsize --version              show the version
+    dsize --version              show the version (or type  version  inside dsize)
 
 Inside dsize type  help . Main commands:
   drives        list connected drives again
@@ -80,6 +81,8 @@ SAFETY
     in EVERYWHERE (e.g. DELETE 3 EVERYWHERE).
   - USB sticks and network drives have no Recycle Bin: the phrase is
     PERMANENTLY DELETE n.
+  - Read-only files (or folders holding them) get a red warning and the
+    phrase includes READ-ONLY (e.g. DELETE 1 READ-ONLY).
   - The confirmation shows which list the numbers came from.
   - Every action is logged in %LOCALAPPDATA%\dsize\actions.log
   - Use Disk Cleanup / DISM / Settings > Apps for the system items dsize refuses.

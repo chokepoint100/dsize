@@ -1,9 +1,14 @@
-# dsize – project handover (v1.9, 2026-11-29)
+# dsize – project handover (v1.9.1, 2026-12-01)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.9.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.9.1.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.9.1 (Windows test fixes)
+- Read-only: `is_read_only(st)`; `Scanner.readonly_files` counts them; `_check` fills `self.readonly` [(path, n)]; `_readonly_warning()` adds the red warning and ` READ-ONLY` to delete/move phrases; `_confirm` tags rows `[READ-ONLY]`. Cross-drive move of read-only files finishes with `remove_path()` once the copy size matches.
+- PDF text: `PdfReader` (object scan + object streams + trailer/XRef dicts, `_pdf_decode` filters, standard security handler with `_rc4`/`_Aes`/`_pdf_r6_hash`, `_PdfFont` with `_pdf_cmap` ToUnicode and encodings, `_run` content interpreter incl. forms) and `pdf_text(raw)` -> (text, reason). `_pdf_text_simple` is the old method, kept as a fallback for damaged files. `docs contains` lists unreadable files with reasons and retries PDFs with spaces removed.
+- `version_text()`, `version` command, `VERSION_WORDS` accepted at the drive prompt and in the browser.
 
 ## New in 1.9 (safety and testing)
 - `_check` now re-measures folders with `folder_now()` (a quiet `Scanner` on that folder) and compares file count (with the scan's `Node.files`) and newest mtime; changed folders are refused, unchanged ones show their size now. Files with no recorded mtime are refused.
@@ -18,7 +23,7 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 - `file_meta()` + per-format readers (`_meta_jpeg/_tiff_exif/_meta_png/_meta_mp3/_meta_flac/_meta_ogg/_meta_riff/_meta_mp4/_meta_mkv/_meta_office/_meta_pdf/_meta_text`), normalised keys in `META_LABELS`. `meta <#s>` command; `with` filters (`parse_meta_filters`, `meta_matches`, aliases in `META_ALIASES`); `details`. Cache: `meta_cache.pkl`. All readers are wrapped so a bad file never breaks a listing (fuzz-tested).
 
 ## New in 1.7
-- `docs` command + `sc.docs` index (all non-empty documents). `doc_text()` extracts text: Office OOXML/OpenDocument/EPUB via zipfile + XML strip, old binary Office via 8-bit+UTF-16 decode, PDF best effort (`_pdf_text`: Flate streams, Tj/TJ literal strings), text/RTF. Scanned PDFs and CID-font PDFs are not searchable.
+- `docs` command + `sc.docs` index (all non-empty documents). `doc_text()` extracts text: Office OOXML/OpenDocument/EPUB via zipfile + XML strip, old binary Office via 8-bit+UTF-16 decode, PDF via `pdf_text()` (rewritten in 1.9.1), text/RTF. Scanned and password-protected PDFs are reported, not searched.
 
 ## New in 1.6
 - `cd 1,1,3` multi-level dive (`DIVE_RE`, `Browser._dive`); a child folder with that literal name wins. `up [n]`.
@@ -55,8 +60,7 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
   - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Automated tests pass on Linux (Python 3.9, 3.11, 3.12). Last version tested on Windows by the user: 1.3.
-- NOT yet run on Windows: everything from 1.4 to 1.9 - see `docs/windows-test-checklist.md`.
+- Automated tests pass on Linux (Python 3.11, 3.12, 3.13). 1.9 was tested on Windows by Chokepoint Labs on 2026-12-01: all passed except --version (PowerShell), PDF search and read-only delete, fixed in 1.9.1. Retest: `docs/windows-retest-1.9.1.md`.
 
 ## Backlog
 - Duplicate-file finder (size → partial hash → full hash)

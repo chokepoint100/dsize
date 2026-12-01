@@ -18,7 +18,7 @@ python dsize.py D:\              scan one drive or folder
 python dsize.py C:\ E:\          scan several (switch with: drive E)
 python dsize.py C:\ --load       reopen the last saved scan
 python dsize.py C:\ --min 5      index files >= 5 MB (default 10)
-python dsize.py --version        show the version
+python dsize.py --version        show the version (inside dsize: version)
 ```
 
 Run as Administrator for a complete scan.
