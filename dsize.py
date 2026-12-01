@@ -13,6 +13,7 @@ Inside the browser type 'help'. Scanning is read-only. Files are only moved or
 deleted by the 'move' and 'delete' commands, after you type a confirmation.
 """
 import argparse
+import base64
 import cmd
 import collections
 import csv
@@ -23,14 +24,17 @@ import heapq
 import json
 import os
 import pickle
+import platform
 import re
 import shutil
 import stat
 import struct as _st
 import sys
 import time
+import unicodedata
+import zlib
 
-VERSION = "1.9"
+VERSION = "1.9.1"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -41,6 +45,7 @@ AGE_BUCKETS = [(1, "< 1 year"), (2, "1-2 years"), (3, "2-3 years"), (5, "3-5 yea
 REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 ATTR_SYSTEM = 0x4
 ATTR_SPARSE = 0x200
+ATTR_READONLY = 0x1
 ATTR_COMPRESSED = 0x800
 ATTR_OFFLINE = 0x1000
 ATTR_RECALL_ON_DATA = 0x400000           # OneDrive "online-only" files
@@ -340,6 +345,7 @@ class Scanner(object):
         self.scanned_files = 0
         self.scanned_dirs = 0
         self.cloud_bytes = self.cloud_files = 0     # online-only files: no local space
+        self.readonly_files = 0                     # files with the read-only flag (delete warns about them)
         self.hardlink_bytes = 0                     # WinSxS files shared with System32
         self.compress_saved = 0                     # logical minus on-disk size
         self.changes = []                           # (action, size, path) done after the scan
@@ -440,6 +446,8 @@ class Scanner(object):
                                 pass
                         node.own += sz
                         node.files += 1
+                        if is_read_only(st):
+                            self.readonly_files += 1
                         if mt > node.newest:
                             node.newest = mt
                         self.scanned_bytes += sz
@@ -653,6 +661,14 @@ def no_recycle_bin(path):
     return {2: "USB stick / memory card", 4: "network drive", 6: "RAM disk"}.get(t)
 
 
+def is_read_only(st):
+    """True if a file's lstat result says it is read-only (Windows attribute, or no write bit elsewhere)."""
+    attrs = getattr(st, "st_file_attributes", None)
+    if attrs is not None:
+        return bool(attrs & ATTR_READONLY)
+    return not st.st_mode & stat.S_IWUSR
+
+
 def _retry_writable(func, path, *_):
     """rmtree error handler: clear the read-only flag and try once more."""
     os.chmod(path, stat.S_IWRITE)
@@ -807,31 +823,898 @@ def _xml_text(data):
     return html.unescape(re.sub(r"<[^>]+>", "", s))
 
 
-def _pdf_text(raw):
-    """Best-effort PDF text: literal strings from (de)compressed content streams."""
-    import zlib
+# ---------- PDF text (stdlib only) ----------
+# A small PDF reader for keyword search: object index (direct objects + object streams), filters
+# (Flate, ASCII85, ASCIIHex, LZW, RunLength), the standard security handler (RC4, AES-128, AES-256 -
+# only PDFs that open without a password), fonts with ToUnicode maps or simple encodings, and the
+# text operators of page content streams and form XObjects. Not a renderer: text order follows the file.
+class PdfLocked(Exception):
+    """The PDF can't be read without a password, or uses an unsupported protection."""
+
+
+class _PdfName(str):
+    pass
+
+
+class _PdfRef(tuple):
+    pass
+
+
+class _PdfKw(bytes):
+    pass
+
+
+_PDF_END_DICT, _PDF_END_ARR = object(), object()
+_PDF_TOK = re.compile(rb"(?P<ws>[\x00\t\n\f\r ]+|%[^\r\n]*)"
+                      rb"|(?P<name>/[^\x00\t\n\f\r ()<>\[\]{}/%]*)"
+                      rb"|(?P<dict><<|>>)"
+                      rb"|(?P<arr>[\[\]])"
+                      rb"|(?P<hex><[0-9A-Fa-f\x00\t\n\f\r ]*>)"
+                      rb"|(?P<lit>\()"
+                      rb"|(?P<num>[+-]?(?:\d+\.?\d*|\.\d+))"
+                      rb"|(?P<kw>[^\x00\t\n\f\r ()<>\[\]{}/%]+)"
+                      rb"|(?P<other>.)", re.S)
+_PDF_REF = re.compile(rb"[\x00\t\n\f\r ]+(\d+)[\x00\t\n\f\r ]+R(?![^\x00\t\n\f\r ()<>\[\]{}/%])")
+_PDF_LIT = re.compile(rb"\((?:[^\\()]|\\.)*\)", re.S)
+_PDF_ESC = re.compile(rb"\\(\r\n|[\r\n]|[0-7]{1,3}|.)", re.S)
+_PDF_ESC_MAP = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f"}
+_PDF_OBJ = re.compile(rb"(?<![0-9])(\d{1,10})[\x00\t\n\f\r ]+(\d{1,5})[\x00\t\n\f\r ]+obj(?![^\x00\t\n\f\r ()<>\[\]{}/%])")
+_PDF_STREAM = re.compile(rb"[\x00\t\n\f\r ]*stream(?:\r\n|\n|\r)")
+_PDF_PAD = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
+PDF_STREAM_MAX = 64 * 1024 * 1024      # never inflate one stream beyond this
+PDF_CONTENT_MAX = 64 * 1024 * 1024     # stop reading page content after this much
+PDF_TIME_MAX = 30                      # seconds per PDF
+
+
+def _pdf_unescape(s):
+    def sub(m):
+        c = m.group(1)
+        if c in (b"\r\n", b"\r", b"\n"):
+            return b""
+        if c[:1].isdigit():
+            return bytes([int(c, 8) & 255])
+        return _PDF_ESC_MAP.get(c, c)
+    return _PDF_ESC.sub(sub, s) if b"\\" in s else s
+
+
+def _pdf_literal(data, pos):
+    """Literal string starting at '(' -> (bytes, end)."""
+    m = _PDF_LIT.match(data, pos)
+    if m:
+        return _pdf_unescape(m.group()[1:-1]), m.end()
+    depth, i, n = 0, pos, len(data)          # nested parentheses
+    while i < n:
+        c = data[i]
+        if c == 0x5C:
+            i += 2
+            continue
+        if c == 0x28:
+            depth += 1
+        elif c == 0x29:
+            depth -= 1
+            if depth == 0:
+                return _pdf_unescape(data[pos + 1:i]), i + 1
+        i += 1
+    return _pdf_unescape(data[pos + 1:]), n
+
+
+def _pdf_name(raw):
+    s = raw[1:]
+    if b"#" in s:
+        s = re.sub(rb"#([0-9A-Fa-f]{2})", lambda m: bytes([int(m.group(1), 16)]), s)
+    return _PdfName(s.decode("latin-1"))
+
+
+def _pdf_obj(data, pos, depth=0):
+    """Parse one PDF value at pos -> (value, end). Strings are bytes, names _PdfName, refs _PdfRef."""
+    if depth > 100:
+        raise ValueError("nested too deep")
+    n = len(data)
+    while pos < n:
+        m = _PDF_TOK.match(data, pos)
+        k, pos = m.lastgroup, m.end()
+        if k == "ws":
+            continue
+        g = m.group()
+        if k == "name":
+            return _pdf_name(g), pos
+        if k == "num":
+            if b"." in g:
+                return float(g), pos
+            r = _PDF_REF.match(data, pos)
+            if r:
+                return _PdfRef((int(g), int(r.group(1)))), r.end()
+            return int(g), pos
+        if k == "lit":
+            return _pdf_literal(data, m.start())
+        if k == "hex":
+            h = re.sub(rb"[^0-9A-Fa-f]", b"", g)
+            return bytes.fromhex((h + b"0" if len(h) % 2 else h).decode()), pos
+        if k == "dict":
+            if g == b">>":
+                return _PDF_END_DICT, pos
+            d = {}
+            while True:
+                key, pos = _pdf_obj(data, pos, depth + 1)
+                if key is _PDF_END_DICT or key is None:
+                    return d, pos
+                val, pos = _pdf_obj(data, pos, depth + 1)
+                if val is _PDF_END_DICT or val is None:
+                    return d, pos
+                if isinstance(key, str):
+                    d[_PdfName(key)] = val
+        if k == "arr":
+            if g == b"]":
+                return _PDF_END_ARR, pos
+            out = []
+            while True:
+                v, pos = _pdf_obj(data, pos, depth + 1)
+                if v is _PDF_END_ARR or v is None:
+                    return out, pos
+                if v is not _PDF_END_DICT:
+                    out.append(v)
+        if k == "kw":
+            return {b"true": True, b"false": False, b"null": None}.get(g, _PdfKw(g)), pos
+        # stray character: skip it
+    return None, pos
+
+
+# --- ciphers (pure Python; only used for PDFs protected without a user password) ---
+def _rc4(key, data):
+    s = list(range(256))
+    j = 0
+    klen = len(key)
+    for i in range(256):
+        j = (j + s[i] + key[i % klen]) & 255
+        s[i], s[j] = s[j], s[i]
+    out = bytearray(len(data))
+    i = j = 0
+    for n, c in enumerate(data):
+        i = (i + 1) & 255
+        j = (j + s[i]) & 255
+        s[i], s[j] = s[j], s[i]
+        out[n] = c ^ s[(s[i] + s[j]) & 255]
+    return bytes(out)
+
+
+_AES = None
+
+
+def _aes_tables():
+    global _AES
+    if _AES:
+        return _AES
+
+    def xt(a):
+        return ((a << 1) ^ (0x1B if a & 0x80 else 0)) & 0xFF
+
+    def mul(a, b):
+        r = 0
+        while b:
+            if b & 1:
+                r ^= a
+            a, b = xt(a), b >> 1
+        return r
+    sbox, inv = [0] * 256, [0] * 256
+    p = q = 1
+    while True:
+        p = p ^ xt(p)
+        q ^= (q << 1) & 0xFF
+        q ^= (q << 2) & 0xFF
+        q ^= (q << 4) & 0xFF
+        if q & 0x80:
+            q ^= 0x09
+        x = q
+        for r in (1, 2, 3, 4):
+            x ^= ((q << r) | (q >> (8 - r))) & 0xFF
+        sbox[p] = x ^ 0x63
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    for i, v in enumerate(sbox):
+        inv[v] = i
+
+    def rot(w):
+        return ((w >> 8) | (w << 24)) & 0xFFFFFFFF
+    te0 = [(mul(s, 2) << 24) | (s << 16) | (s << 8) | mul(s, 3) for s in sbox]
+    td0 = [(mul(s, 14) << 24) | (mul(s, 9) << 16) | (mul(s, 13) << 8) | mul(s, 11) for s in inv]
+    te = [te0]
+    td = [td0]
+    for _ in range(3):
+        te.append([rot(w) for w in te[-1]])
+        td.append([rot(w) for w in td[-1]])
+    _AES = (sbox, inv, te, td)
+    return _AES
+
+
+class _Aes(object):
+    def __init__(self, key):
+        sbox, inv, te, td = _aes_tables()
+        nk = len(key) // 4
+        self.nr = nk + 6
+        w = list(_st.unpack(">%dI" % nk, key))
+        rcon = 1
+        for i in range(nk, 4 * (self.nr + 1)):
+            t = w[i - 1]
+            if i % nk == 0:
+                t = ((t << 8) | (t >> 24)) & 0xFFFFFFFF
+                t = (sbox[t >> 24] << 24 | sbox[(t >> 16) & 255] << 16 | sbox[(t >> 8) & 255] << 8 | sbox[t & 255])
+                t ^= rcon << 24
+                rcon = ((rcon << 1) ^ (0x1B if rcon & 0x80 else 0)) & 0xFF
+            elif nk > 6 and i % nk == 4:
+                t = (sbox[t >> 24] << 24 | sbox[(t >> 16) & 255] << 16 | sbox[(t >> 8) & 255] << 8 | sbox[t & 255])
+            w.append(w[i - nk] ^ t)
+        self.ek = w
+        dk = []
+        for r in range(self.nr, -1, -1):
+            for c in range(4):
+                v = w[4 * r + c]
+                if 0 < r < self.nr:
+                    v = (td[0][sbox[v >> 24]] ^ td[1][sbox[(v >> 16) & 255]] ^ td[2][sbox[(v >> 8) & 255]]
+                         ^ td[3][sbox[v & 255]])
+                dk.append(v)
+        self.dk = dk
+
+    def encrypt(self, block):
+        sbox, _, (t0, t1, t2, t3), _ = _AES
+        k = self.ek
+        s0, s1, s2, s3 = _st.unpack(">4I", block)
+        s0 ^= k[0]
+        s1 ^= k[1]
+        s2 ^= k[2]
+        s3 ^= k[3]
+        for r in range(1, self.nr):
+            i = 4 * r
+            s0, s1, s2, s3 = (t0[s0 >> 24] ^ t1[(s1 >> 16) & 255] ^ t2[(s2 >> 8) & 255] ^ t3[s3 & 255] ^ k[i],
+                              t0[s1 >> 24] ^ t1[(s2 >> 16) & 255] ^ t2[(s3 >> 8) & 255] ^ t3[s0 & 255] ^ k[i + 1],
+                              t0[s2 >> 24] ^ t1[(s3 >> 16) & 255] ^ t2[(s0 >> 8) & 255] ^ t3[s1 & 255] ^ k[i + 2],
+                              t0[s3 >> 24] ^ t1[(s0 >> 16) & 255] ^ t2[(s1 >> 8) & 255] ^ t3[s2 & 255] ^ k[i + 3])
+        i = 4 * self.nr
+        S = sbox
+        return _st.pack(">4I",
+                        (S[s0 >> 24] << 24 | S[(s1 >> 16) & 255] << 16 | S[(s2 >> 8) & 255] << 8 | S[s3 & 255]) ^ k[i],
+                        (S[s1 >> 24] << 24 | S[(s2 >> 16) & 255] << 16 | S[(s3 >> 8) & 255] << 8 | S[s0 & 255]) ^ k[i + 1],
+                        (S[s2 >> 24] << 24 | S[(s3 >> 16) & 255] << 16 | S[(s0 >> 8) & 255] << 8 | S[s1 & 255]) ^ k[i + 2],
+                        (S[s3 >> 24] << 24 | S[(s0 >> 16) & 255] << 16 | S[(s1 >> 8) & 255] << 8 | S[s2 & 255]) ^ k[i + 3])
+
+    def decrypt(self, block):
+        _, S, _, (t0, t1, t2, t3) = _AES
+        k = self.dk
+        s0, s1, s2, s3 = _st.unpack(">4I", block)
+        s0 ^= k[0]
+        s1 ^= k[1]
+        s2 ^= k[2]
+        s3 ^= k[3]
+        for r in range(1, self.nr):
+            i = 4 * r
+            s0, s1, s2, s3 = (t0[s0 >> 24] ^ t1[(s3 >> 16) & 255] ^ t2[(s2 >> 8) & 255] ^ t3[s1 & 255] ^ k[i],
+                              t0[s1 >> 24] ^ t1[(s0 >> 16) & 255] ^ t2[(s3 >> 8) & 255] ^ t3[s2 & 255] ^ k[i + 1],
+                              t0[s2 >> 24] ^ t1[(s1 >> 16) & 255] ^ t2[(s0 >> 8) & 255] ^ t3[s3 & 255] ^ k[i + 2],
+                              t0[s3 >> 24] ^ t1[(s2 >> 16) & 255] ^ t2[(s1 >> 8) & 255] ^ t3[s0 & 255] ^ k[i + 3])
+        i = 4 * self.nr
+        return _st.pack(">4I",
+                        (S[s0 >> 24] << 24 | S[(s3 >> 16) & 255] << 16 | S[(s2 >> 8) & 255] << 8 | S[s1 & 255]) ^ k[i],
+                        (S[s1 >> 24] << 24 | S[(s0 >> 16) & 255] << 16 | S[(s3 >> 8) & 255] << 8 | S[s2 & 255]) ^ k[i + 1],
+                        (S[s2 >> 24] << 24 | S[(s1 >> 16) & 255] << 16 | S[(s0 >> 8) & 255] << 8 | S[s3 & 255]) ^ k[i + 2],
+                        (S[s3 >> 24] << 24 | S[(s2 >> 16) & 255] << 16 | S[(s1 >> 8) & 255] << 8 | S[s0 & 255]) ^ k[i + 3])
+
+    def cbc_decrypt(self, iv, data):
+        out, prev = [], iv
+        for i in range(0, len(data) - 15, 16):
+            blk = data[i:i + 16]
+            out.append(bytes(a ^ b for a, b in zip(self.decrypt(blk), prev)))
+            prev = blk
+        return b"".join(out)
+
+    def cbc_encrypt(self, iv, data):
+        out, prev = [], iv
+        for i in range(0, len(data) - 15, 16):
+            prev = self.encrypt(bytes(a ^ b for a, b in zip(data[i:i + 16], prev)))
+            out.append(prev)
+        return b"".join(out)
+
+
+def _pdf_r6_hash(pw, salt, udata):
+    """PDF 2.0 (revision 6) password hash, ISO 32000-2 algorithm 2.B."""
+    k = hashlib.sha256(pw + salt + udata).digest()
+    i = 0
+    while True:
+        e = _Aes(k[:16]).cbc_encrypt(k[16:32], (pw + k + udata) * 64)
+        k = (hashlib.sha256, hashlib.sha384, hashlib.sha512)[sum(e[:16]) % 3](e).digest()
+        i += 1
+        if i >= 64 and e[-1] <= i - 32:
+            return k[:32]
+
+
+# --- filters ---
+def _pdf_png_unpredict(data, cols, colors=1, bpc=8):
+    bpp = max(1, colors * bpc // 8)
+    row = (cols * colors * bpc + 7) // 8
+    out, prev = bytearray(), bytearray(row)
+    for i in range(0, len(data), row + 1):
+        ft, line = data[i], bytearray(data[i + 1:i + 1 + row].ljust(row, b"\0"))
+        for x in range(row):
+            a = line[x - bpp] if x >= bpp else 0
+            b = prev[x]
+            if ft == 1:
+                line[x] = (line[x] + a) & 255
+            elif ft == 2:
+                line[x] = (line[x] + b) & 255
+            elif ft == 3:
+                line[x] = (line[x] + ((a + b) >> 1)) & 255
+            elif ft == 4:
+                c = prev[x - bpp] if x >= bpp else 0
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        out += line
+        prev = line
+    return bytes(out)
+
+
+def _pdf_lzw(data, early=1):
+    out, table, prev = bytearray(), [bytes([i]) for i in range(256)] + [b"", b""], b""
+    buf, nbits, width = 0, 0, 9
+    for byte in data:
+        buf = (buf << 8) | byte
+        nbits += 8
+        while nbits >= width:
+            nbits -= width
+            code = (buf >> nbits) & ((1 << width) - 1)
+            if code == 256:
+                table, width, prev = table[:258], 9, b""
+                continue
+            if code == 257:
+                return bytes(out)
+            if code < len(table):
+                entry = table[code]
+                if prev:
+                    table.append(prev + entry[:1])
+            elif prev:
+                entry = prev + prev[:1]
+                table.append(entry)
+            else:
+                continue
+            out += entry
+            prev = entry
+            if len(out) > PDF_STREAM_MAX:
+                return bytes(out)
+            if len(table) + early >= (1 << width) and width < 12:
+                width += 1
+    return bytes(out)
+
+
+def _pdf_runlength(data):
+    out, i, n = bytearray(), 0, len(data)
+    while i < n:
+        L = data[i]
+        if L == 128:
+            break
+        if L < 128:
+            out += data[i + 1:i + 2 + L]
+            i += L + 2
+        else:
+            out += data[i + 1:i + 2] * (257 - L)
+            i += 2
+    return bytes(out)
+
+
+def _pdf_inflate(data):
+    for wbits in (15, -15):
+        try:
+            d = zlib.decompressobj(wbits)
+            out = d.decompress(data, PDF_STREAM_MAX)
+            if out:
+                return out
+        except zlib.error:
+            continue
+    return None
+
+
+def _pdf_decode(data, filters, parms):
+    """Apply the stream filters. Returns bytes, or None for images/unsupported filters."""
+    if not isinstance(filters, list):
+        filters = [filters] if filters else []
+    if not isinstance(parms, list):
+        parms = [parms] * len(filters)
+    for i, f in enumerate(filters):
+        p = parms[i] if i < len(parms) and isinstance(parms[i], dict) else {}
+        if f in ("FlateDecode", "Fl"):
+            data = _pdf_inflate(data)
+        elif f in ("ASCII85Decode", "A85"):
+            s = re.sub(rb"\s", b"", data)
+            if s.startswith(b"<~"):
+                s = s[2:]
+            s = s.split(b"~>")[0]
+            try:
+                data = base64.a85decode(s)
+            except ValueError:
+                data = None
+        elif f in ("ASCIIHexDecode", "AHx"):
+            h = re.sub(rb"[^0-9A-Fa-f]", b"", data.split(b">")[0])
+            data = bytes.fromhex((h + b"0" if len(h) % 2 else h).decode())
+        elif f in ("LZWDecode", "LZW"):
+            data = _pdf_lzw(data, p.get("EarlyChange", 1))
+        elif f in ("RunLengthDecode", "RL"):
+            data = _pdf_runlength(data)
+        elif f == "Crypt":
+            continue
+        else:
+            return None                          # DCT/JPX/CCITT/JBIG2 = image data
+        if data is None:
+            return None
+        pred = p.get("Predictor", 1)
+        if isinstance(pred, int) and pred >= 10:
+            data = _pdf_png_unpredict(data, p.get("Columns", 1), p.get("Colors", 1), p.get("BitsPerComponent", 8))
+    return data
+
+
+# --- glyph names -> characters (fonts without a ToUnicode map) ---
+_PDF_GLYPHS = {
+    "space": " ", "exclam": "!", "quotedbl": '"', "numbersign": "#", "dollar": "$", "percent": "%",
+    "ampersand": "&", "quotesingle": "'", "parenleft": "(", "parenright": ")", "asterisk": "*", "plus": "+",
+    "comma": ",", "hyphen": "-", "period": ".", "slash": "/", "colon": ":", "semicolon": ";", "less": "<",
+    "equal": "=", "greater": ">", "question": "?", "at": "@", "bracketleft": "[", "backslash": "\\",
+    "bracketright": "]", "asciicircum": "^", "underscore": "_", "grave": "`", "braceleft": "{", "bar": "|",
+    "braceright": "}", "asciitilde": "~", "quoteleft": "\u2018", "quoteright": "\u2019",
+    "quotedblleft": "\u201c", "quotedblright": "\u201d", "quotesinglbase": "\u201a", "quotedblbase": "\u201e",
+    "endash": "\u2013", "emdash": "\u2014", "bullet": "\u2022", "ellipsis": "\u2026", "fi": "fi", "fl": "fl",
+    "ff": "ff", "ffi": "ffi", "ffl": "ffl", "minus": "-", "nbspace": " ", "sfthyphen": "-", "degree": "\u00b0",
+    "copyright": "\u00a9", "registered": "\u00ae", "trademark": "\u2122", "section": "\u00a7",
+    "paragraph": "\u00b6", "germandbls": "\u00df", "ae": "\u00e6", "AE": "\u00c6", "oe": "\u0153", "OE": "\u0152",
+    "oslash": "\u00f8", "Oslash": "\u00d8", "euro": "\u20ac", "sterling": "\u00a3", "yen": "\u00a5",
+    "cent": "\u00a2", "dotlessi": "\u0131", "multiply": "\u00d7", "divide": "\u00f7",
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7",
+    "eight": "8", "nine": "9"}
+_PDF_ACCENTS = {"acute": "ACUTE", "grave": "GRAVE", "circumflex": "CIRCUMFLEX", "dieresis": "DIAERESIS",
+                "tilde": "TILDE", "ring": "RING ABOVE", "cedilla": "CEDILLA", "caron": "CARON"}
+
+
+def _pdf_glyph(name):
+    if name in _PDF_GLYPHS:
+        return _PDF_GLYPHS[name]
+    if len(name) == 1:
+        return name
+    m = re.match(r"uni([0-9A-Fa-f]{4})+$", name)
+    if m:
+        try:
+            return bytes.fromhex(name[3:]).decode("utf-16-be")
+        except ValueError:
+            return None
+    m = re.match(r"u([0-9A-Fa-f]{4,6})$", name)
+    if m:
+        return chr(int(m.group(1), 16))
+    if name[:1].isalpha() and name[1:] in _PDF_ACCENTS:
+        try:
+            return unicodedata.lookup("LATIN %s LETTER %s WITH %s" % (
+                "SMALL" if name[0].islower() else "CAPITAL", name[0].upper(), _PDF_ACCENTS[name[1:]]))
+        except KeyError:
+            return None
+    return None
+
+
+def _pdf_cmap(data):
+    """ToUnicode CMap -> (code -> text, [(nbytes, lo, hi)] code space)."""
+    m, space = {}, []
+
+    def text(h):
+        h = re.sub(rb"[^0-9A-Fa-f]", b"", h)
+        if len(h) % 4:
+            h = h.rjust(len(h) + 4 - len(h) % 4, b"0")
+        return bytes.fromhex(h.decode()).decode("utf-16-be", "replace").replace("\0", "")
+    for blk in re.findall(rb"begincodespacerange(.*?)endcodespacerange", data, re.S):
+        hx = re.findall(rb"<([0-9A-Fa-f]+)>", blk)
+        for lo, hi in zip(hx[0::2], hx[1::2]):
+            space.append(((len(lo) + 1) // 2, int(lo, 16), int(hi, 16)))
+    for blk in re.findall(rb"beginbfchar(.*?)endbfchar", data, re.S):
+        for src, dst in re.findall(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f\s]*)>", blk):
+            m[int(src, 16)] = text(dst)
+    for blk in re.findall(rb"beginbfrange(.*?)endbfrange", data, re.S):
+        for lo, hi, dst in re.findall(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(<[0-9A-Fa-f\s]*>|\[[^\]]*\])", blk):
+            lo, hi = int(lo, 16), int(hi, 16)
+            if hi < lo or hi - lo > 65535:
+                continue
+            if dst.startswith(b"["):
+                for i, h in enumerate(re.findall(rb"<([0-9A-Fa-f\s]*)>", dst)):
+                    m[lo + i] = text(h)
+            else:
+                h = re.sub(rb"[^0-9A-Fa-f]", b"", dst[1:-1]) or b"0000"
+                base, width = int(h, 16), len(h)
+                for i in range(hi - lo + 1):
+                    m[lo + i] = text(b"%0*x" % (width, base + i))
+    return m, space
+
+
+class _PdfFont(object):
+    def __init__(self, pdf, fd):
+        fd = fd if isinstance(fd, dict) else {}
+        self.type0 = fd.get("Subtype") == "Type0"
+        self.map, self.space = {}, []
+        tu = fd.get("ToUnicode")
+        if isinstance(tu, _PdfRef):
+            data = pdf.stream(tu)
+            if data:
+                self.map, self.space = _pdf_cmap(data)
+        self.table = None
+        if not self.type0:
+            enc = pdf.get(fd.get("Encoding"))
+            base, diffs = enc, None
+            if isinstance(enc, dict):
+                base, diffs = enc.get("BaseEncoding"), enc.get("Differences")
+            codec = {"WinAnsiEncoding": "cp1252", "MacRomanEncoding": "mac_roman"}.get(base, "cp1252")
+            self.table = [bytes([i]).decode(codec, "replace") for i in range(256)]
+            if isinstance(diffs, list):
+                code = 0
+                for d in diffs:
+                    if isinstance(d, int):
+                        code = d
+                    elif isinstance(d, str) and 0 <= code < 256:
+                        self.table[code] = _pdf_glyph(d) or "\ufffd"
+                        code += 1
+            name = str(pdf.get(fd.get("BaseFont")) or "")
+            if ("Symbol" in name or "Dingbat" in name) and not self.map:
+                self.table = None             # pictures, not letters
+
+    def decode(self, s):
+        """bytes -> (text, number of codes, codes that could not be mapped)."""
+        if self.type0 or (self.map and self.space and max(sp[0] for sp in self.space) > 1):
+            codes, i, n = [], 0, len(s)
+            while i < n:
+                w = 2
+                for nb, lo, hi in self.space:
+                    if i + nb <= n and lo <= int.from_bytes(s[i:i + nb], "big") <= hi:
+                        w = nb
+                        break
+                codes.append(int.from_bytes(s[i:i + w], "big"))
+                i += w
+        else:
+            codes = list(s)
+        out, bad = [], 0
+        for c in codes:
+            t = self.map.get(c)
+            if t is None and self.table is not None and c < 256:
+                t = self.table[c]
+            if t is None or t == "\ufffd":
+                bad += 1
+                continue
+            out.append(t)
+        return "".join(out), len(codes), bad
+
+
+class PdfReader(object):
+    """Just enough of a PDF reader to pull out the searchable text."""
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.objs = {}                # num -> (gen, value, (start, end) of stream data or None)
+        self.fonts = {}
+        self.key = None
+        self.deadline = time.time() + PDF_TIME_MAX
+        trailers = []
+        pos = 0
+        while True:
+            m = _PDF_OBJ.search(raw, pos)
+            if not m:
+                break
+            try:
+                val, p = _pdf_obj(raw, m.end())
+            except (ValueError, IndexError, RecursionError):
+                pos = m.end()
+                continue
+            span = None
+            sm = _PDF_STREAM.match(raw, p)
+            if sm and isinstance(val, dict):
+                start = sm.end()
+                L = val.get("Length")
+                end = -1
+                if isinstance(L, int) and 0 <= L <= len(raw) - start and \
+                        raw[start + L:start + L + 40].lstrip(b"\r\n \t\0").startswith(b"endstream"):
+                    end = start + L
+                if end < 0:
+                    end = raw.find(b"endstream", start)
+                    end = len(raw) if end < 0 else end
+                    if raw[end - 2:end] == b"\r\n":
+                        end -= 2
+                    elif raw[end - 1:end] in (b"\n", b"\r"):
+                        end -= 1
+                span = (start, end)
+                p = end
+                if val.get("Type") == "XRef":
+                    trailers.append((m.start(), val))
+            self.objs[int(m.group(1))] = (int(m.group(2)), val, span)
+            pos = max(p, m.end())
+        for m in re.finditer(rb"trailer[\x00\t\n\f\r ]*<<", raw):
+            try:
+                d, _ = _pdf_obj(raw, m.end() - 2)
+                if isinstance(d, dict):
+                    trailers.append((m.start(), d))
+            except (ValueError, IndexError, RecursionError):
+                pass
+        self.trailer = {}
+        for _, d in sorted(trailers, key=lambda t: t[0]):
+            self.trailer.update(d)
+        if self.trailer.get("Encrypt") is not None:
+            self._setup_crypt()
+        for num, (gen, val, span) in list(self.objs.items()):
+            if span and isinstance(val, dict) and val.get("Type") == "ObjStm":
+                self._load_objstm(num)
+
+    # --- objects ---
+    def get(self, v, depth=0):
+        while isinstance(v, _PdfRef) and depth < 32:
+            o = self.objs.get(v[0])
+            v = o[1] if o else None
+            depth += 1
+        return v
+
+    def stream(self, ref):
+        """Decoded data of a stream object (by reference), or None."""
+        if not isinstance(ref, _PdfRef):
+            return None
+        o = self.objs.get(ref[0])
+        if not o or not o[2]:
+            return None
+        gen, d, (start, end) = o
+        data = self.raw[start:end]
+        if self.key is not None and d.get("Type") != "XRef":
+            data = self._decrypt(ref[0], gen, data, d)
+            if data is None:
+                return None
+        return _pdf_decode(data, self.get(d.get("Filter")), self.get(d.get("DecodeParms")))
+
+    def _load_objstm(self, num):
+        o = self.objs[num]
+        try:
+            data = self.stream(_PdfRef((num, o[0])))
+            n, first = int(self.get(o[1].get("N")) or 0), int(self.get(o[1].get("First")) or 0)
+        except (TypeError, ValueError):
+            return
+        if not data:
+            return
+        head = re.findall(rb"\d+", data[:first])
+        for i in range(0, min(len(head), 2 * n) - 1, 2):
+            onum, off = int(head[i]), int(head[i + 1])
+            if onum in self.objs:
+                continue                       # a direct object wins
+            try:
+                val, _ = _pdf_obj(data, first + off)
+            except (ValueError, IndexError, RecursionError):
+                continue
+            self.objs[onum] = (0, val, None)
+
+    # --- encryption (standard security handler, empty user password) ---
+    def _setup_crypt(self):
+        enc = self.get(self.trailer.get("Encrypt"))
+        if not isinstance(enc, dict) or enc.get("Filter") != "Standard":
+            raise PdfLocked("encrypted PDF (protection type not supported)")
+        v, r = int(enc.get("V") or 0), int(enc.get("R") or 0)
+        o, u = enc.get("O") or b"", enc.get("U") or b""
+        ids = self.get(self.trailer.get("ID"))
+        id0 = ids[0] if isinstance(ids, list) and ids and isinstance(ids[0], bytes) else b""
+        self.aes = False
+        if v == 4:
+            cf = self.get(enc.get("CF")) or {}
+            stmf = enc.get("StmF", "Identity")
+            if stmf == "Identity":
+                return                          # streams are not encrypted
+            cfm = (self.get(cf.get(stmf)) or {}).get("CFM")
+            if cfm == "AESV2":
+                self.aes = True
+            elif cfm not in ("V2", None):
+                raise PdfLocked("encrypted PDF (protection type not supported)")
+        if r <= 4:
+            n = 5 if r == 2 else int(enc.get("Length") or 40) // 8
+            h = hashlib.md5(_PDF_PAD + o[:32] + _st.pack("<I", int(enc.get("P") or 0) & 0xFFFFFFFF) + id0)
+            if r >= 4 and enc.get("EncryptMetadata") is False:
+                h.update(b"\xff\xff\xff\xff")
+            key = h.digest()
+            if r >= 3:
+                for _ in range(50):
+                    key = hashlib.md5(key[:n]).digest()
+            key = key[:n]
+            if r == 2:
+                ok = _rc4(key, _PDF_PAD) == u[:32]
+            else:
+                x = _rc4(key, hashlib.md5(_PDF_PAD + id0).digest())
+                for i in range(1, 20):
+                    x = _rc4(bytes(b ^ i for b in key), x)
+                ok = x[:16] == u[:16]
+            self.key, self.v5 = key, False
+        elif r in (5, 6) and len(u) >= 48:
+            hsh = (lambda salt: _pdf_r6_hash(b"", salt, b"")) if r == 6 else \
+                (lambda salt: hashlib.sha256(salt).digest())
+            ok = hsh(u[32:40]) == u[:32]
+            if ok:
+                ue = enc.get("UE") or b""
+                self.key = _Aes(hsh(u[40:48])).cbc_decrypt(b"\0" * 16, ue[:32])
+            self.v5 = self.aes = True
+        else:
+            raise PdfLocked("encrypted PDF (protection type not supported)")
+        if not ok:
+            raise PdfLocked("password-protected PDF (can't be opened without its password)")
+
+    def _decrypt(self, num, gen, data, d):
+        if self.v5:
+            key = self.key
+        else:
+            key = hashlib.md5(self.key + num.to_bytes(4, "little")[:3] + gen.to_bytes(2, "little")
+                              + (b"sAlT" if self.aes else b"")).digest()[:min(len(self.key) + 5, 16)]
+        if not self.aes:
+            return _rc4(key, data)
+        if len(data) < 32:
+            return None
+        data = data[:16 + (len(data) - 16) // 16 * 16]
+        out = _Aes(key).cbc_decrypt(data[:16], data[16:])
+        if out and 1 <= out[-1] <= 16:
+            out = out[:-out[-1]]
+        return out
+
+    # --- text ---
+    def _font(self, fonts, name):
+        ref = fonts.get(name) if isinstance(fonts, dict) else None
+        key = ref if isinstance(ref, _PdfRef) else id(ref)
+        f = self.fonts.get(key)
+        if f is None:
+            f = self.fonts[key] = _PdfFont(self, self.get(ref))
+        return f
+
+    def _run(self, data, res, out, stats, depth=0, seen=None):
+        res = self.get(res) if isinstance(self.get(res), dict) else {}
+        fonts, xobjs = self.get(res.get("Font")), self.get(res.get("XObject"))
+        font, ops, pos, n = None, [], 0, len(data)
+        seen = seen or set()
+        while pos < n:
+            m = _PDF_TOK.match(data, pos)
+            k = m.lastgroup
+            if k == "ws" or k == "other":
+                pos = m.end()
+                continue
+            if k != "kw":
+                try:
+                    v, pos = _pdf_obj(data, m.start())
+                except (ValueError, IndexError, RecursionError):
+                    pos = m.end()
+                    continue
+                ops.append(v)
+                if len(ops) > 64:
+                    del ops[:-8]
+                continue
+            op, pos = m.group(), m.end()
+            if op == b"Tf" and len(ops) >= 2:
+                font = self._font(fonts, ops[-2])
+            elif op in (b"Tj", b"'", b'"', b"TJ") and ops:
+                if op != b"Tj" and op != b"TJ":
+                    out.append("\n")
+                seq = ops[-1] if isinstance(ops[-1], list) else [ops[-1]]
+                for el in seq:
+                    if isinstance(el, bytes):
+                        if font is None:
+                            t, c, b = el.decode("latin-1"), len(el), 0
+                        else:
+                            t, c, b = font.decode(el)
+                        out.append(t)
+                        stats[0] += c
+                        stats[1] += b
+                    elif isinstance(el, (int, float)) and el < -180:
+                        out.append(" ")
+            elif op in (b"Td", b"TD") and ops and ops[-1]:
+                out.append("\n")             # sideways moves often split a word: no space for those
+            elif op in (b"T*", b"Tm", b"ET"):
+                out.append("\n" if op == b"T*" else " ")
+            elif op == b"Do" and ops and isinstance(xobjs, dict):
+                ref = xobjs.get(ops[-1])
+                xo = self.get(ref)
+                if isinstance(xo, dict):
+                    if xo.get("Subtype") == "Image":
+                        stats[2] += 1
+                    elif xo.get("Subtype") == "Form" and depth < 8 and isinstance(ref, _PdfRef) and ref not in seen:
+                        sub = self.stream(ref)
+                        if sub:
+                            self._run(sub, xo.get("Resources") or res, out, stats, depth + 1, seen | {ref})
+            elif op == b"BI":
+                i = data.find(b"ID", pos)
+                e = re.compile(rb"[\x00\t\n\f\r ]EI(?![^\x00\t\n\f\r ()<>\[\]{}/%])").search(data, i + 3) if i >= 0 else None
+                pos = e.end() if e else n
+                stats[2] += 1
+            ops = []
+
+    def _pages(self):
+        """Yield (page dict, resources) in page order; falls back to every /Page object."""
+        found = []
+        root = self.get(self.trailer.get("Root"))
+
+        def walk(node, res, depth, seen):
+            node = self.get(node)
+            if not isinstance(node, dict) or depth > 64:
+                return
+            res = node.get("Resources", res)
+            kids = self.get(node.get("Kids"))
+            if isinstance(kids, list):
+                for k in kids:
+                    if isinstance(k, _PdfRef):
+                        if k in seen:
+                            continue
+                        seen.add(k)
+                    walk(k, res, depth + 1, seen)
+            elif node.get("Type") == "Page" or "Contents" in node:
+                found.append((node, res))
+        if isinstance(root, dict):
+            walk(root.get("Pages"), None, 0, set())
+        if not found:
+            for num in sorted(self.objs):
+                v = self.objs[num][1]
+                if isinstance(v, dict) and v.get("Type") == "Page":
+                    res, p, hops = v.get("Resources"), v, 0
+                    while res is None and isinstance(p, dict) and hops < 32:
+                        p = self.get(p.get("Parent"))
+                        res = p.get("Resources") if isinstance(p, dict) else None
+                        hops += 1
+                    found.append((v, res))
+        return found
+
+    def text(self):
+        """-> (text, [codes shown, codes not mappable, images], pages)."""
+        out, stats, budget = [], [0, 0, 0], PDF_CONTENT_MAX
+        pages = self._pages()
+        for page, res in pages:
+            if time.time() > self.deadline or budget <= 0:
+                break
+            c = page.get("Contents")
+            refs = self.get(c) if not isinstance(self.get(c), dict) else c
+            refs = refs if isinstance(refs, list) else [c]
+            data = b"\n".join(d for d in (self.stream(r) for r in refs) if d)
+            budget -= len(data)
+            self._run(data, res, out, stats)
+            out.append("\n")
+        return "".join(out), stats, len(pages)
+
+
+def _pdf_text_simple(raw):
+    """1.7-1.9 fallback: literal strings from inflated content streams (used for damaged files)."""
     parts = []
     for m in re.finditer(rb"stream\r?\n", raw):
-        start = m.end()
-        end = raw.find(b"endstream", start)
+        end = raw.find(b"endstream", m.end())
         if end < 0:
             break
-        chunk = raw[start:end]
-        try:
-            chunk = zlib.decompress(chunk)
-        except zlib.error:
-            try:
-                chunk = zlib.decompressobj().decompress(chunk)
-            except zlib.error:
-                pass
+        chunk = _pdf_inflate(raw[m.end():end]) or raw[m.end():end]
         if b"Tj" in chunk or b"TJ" in chunk:
             for s in re.findall(rb"\((?:\\.|[^\\)])*\)", chunk):
-                s = s[1:-1]
-                s = re.sub(rb"\\([nrtbf()\\])", lambda x: {b"n": b"\n", b"r": b"\r", b"t": b"\t"}.get(x.group(1), x.group(1)), s)
-                s = re.sub(rb"\\([0-7]{1,3})", lambda x: bytes([int(x.group(1), 8) & 255]), s)
-                parts.append(s.decode("latin-1"))
+                parts.append(_pdf_unescape(s[1:-1]).decode("latin-1"))
             parts.append(" ")
     return "".join(parts)
+
+
+def _readable(text):
+    """Share of letters/digits/spaces - tells real words from decoded binary noise."""
+    if not text:
+        return 0.0
+    good = sum(1 for ch in text if ch.isalnum() or ch.isspace() or ch in ".,;:-'\"()")
+    return good / float(len(text))
+
+
+def pdf_text(raw):
+    """(text, None) or (None, reason) for keyword search inside a PDF."""
+    if not raw.lstrip()[:1024].count(b"%PDF"):
+        return None, "not a PDF (damaged or misnamed)"
+    try:
+        rd = PdfReader(raw)
+        text, (shown, unmapped, images), pages = rd.text()
+    except PdfLocked as ex:
+        return None, str(ex)
+    except Exception:                    # best effort: a broken PDF must never break a listing
+        text, shown, unmapped, images, pages = "", 0, 0, 0, 0
+    text = unicodedata.normalize("NFKC", text)
+    if shown and unmapped > shown * 0.5:
+        return None, "PDF with encoded fonts (its text can't be read - try copy/paste in a PDF viewer)"
+    if text.strip() and _readable(text) > 0.6:
+        return text, None
+    if shown == 0 and images:
+        return None, "scanned PDF (only page images, no text layer - needs OCR)"
+    if pages and shown == 0:
+        return None, "PDF with no text"
+    old = _pdf_text_simple(raw)
+    if old.strip() and _readable(old) > 0.8:
+        return old, None
+    return None, "PDF could not be read (damaged or unusual format)"
 
 
 def doc_text(path, size):
@@ -858,10 +1741,7 @@ def doc_text(path, size):
         with open(lp(path), "rb") as f:
             raw = f.read()
         if ext == ".pdf":
-            text = _pdf_text(raw)
-            if not text.strip():
-                return None, "PDF without readable text (scanned/encoded)"
-            return text, None
+            return pdf_text(raw)
         if ext in (".doc", ".dot", ".xls", ".xlt", ".xlsb", ".ppt", ".pps", ".pot", ".wpd"):
             # old binary Office: text is stored as 8-bit or UTF-16 runs - search both
             return raw.decode("latin-1") + " " + raw.decode("utf-16-le", "ignore"), None
@@ -1786,8 +2666,14 @@ class Browser(cmd.Cmd):
     def emptyline(self):
         pass
 
+    def do_version(self, arg):
+        """version      show the dsize version and which copy of dsize.py is running"""
+        print(version_text())
+
     def onecmd(self, line):
         # one bad command must not end the session
+        if line.strip().lower() in VERSION_WORDS:
+            return self.do_version("")
         try:
             return cmd.Cmd.onecmd(self, line)
         except KeyboardInterrupt:
@@ -2186,7 +3072,7 @@ class Browser(cmd.Cmd):
         """Safety + freshness checks. Returns (ok_items, problems). Also fills self.cloud ([(path, service)])
         and self.check_notes (extra lines for the confirmation)."""
         ok, bad, seen = [], [], []
-        self.cloud, self.check_notes = [], []
+        self.cloud, self.check_notes, self.readonly = [], [], []    # readonly: [(path, read-only files)]
         nfolders = sum(1 for r in items if r[0] == "folder")
         if nfolders:
             print("%sChecking %d folder%s for changes since the scan ...%s" % (C["d"], nfolders, "" if nfolders == 1 else "s", C["x"]))
@@ -2201,6 +3087,8 @@ class Browser(cmd.Cmd):
                             why = "no scan date recorded - list it again (top, find...) first"
                         elif abs(st.st_mtime - mt) > 2:
                             why = "changed since the scan (modified %s) - rescan first" % fd(st.st_mtime)
+                        elif is_read_only(st):
+                            self.readonly.append((p, 1))
                     elif t == "folder":
                         why, sz, online = self._folder_changed(p, mt, sz)
                 except OSError:
@@ -2220,7 +3108,27 @@ class Browser(cmd.Cmd):
             if online:
                 self.check_notes.append("%s holds %s in %d online-only files that exist only in the cloud."
                                         % (p, hs(online[1]), online[0]))
+        kept = set(r[3] for r in ok)
+        self.readonly = [(p, n) for p, n in self.readonly if p in kept]
         return ok, bad
+
+    def _readonly_warning(self, total, verb):
+        """Red warning for read-only files among the selected items (from _check), or None."""
+        if not self.readonly:
+            return None
+        files = sum(n for _, n in self.readonly)
+        nfiles = "%s read-only file%s" % ("{:,}".format(files), "" if files == 1 else "s")
+        if len(self.readonly) == 1 and total == 1:
+            p, n = self.readonly[0]
+            what = ("This file is marked read-only" if os.path.isfile(lp(p))
+                    else "This folder contains %s" % nfiles)
+            them = "it"
+        else:
+            what = "%d of the %d items are read-only or contain read-only files (%s in total)" % (
+                len(self.readonly), total, nfiles)
+            them = "they"
+        return ("READ-ONLY: %s. Read-only usually means someone protected %s on purpose. %s will be %s anyway."
+                % (what, "it" if them == "it" else "them", them.capitalize(), verb))
 
     def _folder_changed(self, p, newest, sz):
         """Re-measure a selected folder. Returns (reason or None, size now, (online files, bytes) or 0)."""
@@ -2235,6 +3143,8 @@ class Browser(cmd.Cmd):
             changes.append("%s files now, %s at the scan" % ("{:,}".format(now.files), "{:,}".format(node.files)))
         if changes:
             return "changed since the scan (%s) - rescan first" % "; ".join(changes), sz, 0
+        if getattr(fsc, "readonly_files", 0):
+            self.readonly.append((p, fsc.readonly_files))
         if fsc.errors:
             self.check_notes.append("%s: %d items inside could not be read, so the size may be higher." % (p, fsc.errors))
         return None, now.size, ((fsc.cloud_files, fsc.cloud_bytes) if fsc.cloud_files else 0)
@@ -2243,8 +3153,13 @@ class Browser(cmd.Cmd):
         if source:
             print("%sFrom the list: %s%s" % (C["d"], source, C["x"]))
         print("%s%s%s" % (C["b"], title, C["x"]))
+        ro = dict(getattr(self, "readonly", None) or [])
         for i, (t, sz, mt, p) in enumerate(items, 1):
-            print("  %3d  %-10s %-6s %s" % (i, hs(sz), t, p))
+            tag = ""
+            if p in ro:
+                tag = "  %s[READ-ONLY%s]%s" % (C["r"], "" if t == "file" else ": %s file%s" % (
+                    "{:,}".format(ro[p]), "" if ro[p] == 1 else "s"), C["x"])
+            print("  %3d  %-10s %-6s %s%s" % (i, hs(sz), t, p, tag))
         if bad:
             print("%sLeft out for safety (%d):%s" % (C["y"], len(bad), C["x"]))
             for p, why in bad:
@@ -2312,7 +3227,9 @@ class Browser(cmd.Cmd):
                  Files and folders that changed since the scan are left out (rescan first).
                  USB sticks and network drives have no Recycle Bin: you must type the
                  PERMANENTLY DELETE phrase. In OneDrive/Dropbox/Google Drive folders the
-                 phrase ends in EVERYWHERE, because the cloud copy is deleted too."""
+                 phrase ends in EVERYWHERE, because the cloud copy is deleted too.
+                 Read-only files (or folders holding them) get a red warning and the
+                 phrase includes READ-ONLY, e.g.  DELETE 1 READ-ONLY."""
         permanent = "--permanent" in arg.split()
         arg = " ".join(a for a in arg.split() if a != "--permanent")
         if not permanent and not IS_WIN:
@@ -2336,6 +3253,10 @@ class Browser(cmd.Cmd):
             title, phrase = "Send to the Recycle Bin (where the drive has one):", "PERMANENTLY DELETE %d" % len(items)
         else:
             title, phrase = "Send to the Recycle Bin:", "DELETE %d" % len(items)
+        ro = self._readonly_warning(len(items), "deleted")
+        if ro:
+            warnings.append(ro)
+            phrase += " READ-ONLY"
         if self.cloud:
             svcs = sorted(set(svc for _, svc in self.cloud))
             warnings.append("%s in a cloud-synced folder (%s). Deleting here also deletes it in the cloud and on every"
@@ -2393,6 +3314,10 @@ class Browser(cmd.Cmd):
         notes.append("Undo later with:  restore %s" % stamp)
         notes += self.check_notes
         phrase, warnings = "MOVE %d" % len(items), []
+        ro = self._readonly_warning(len(items), "moved")
+        if ro:
+            warnings.append(ro)
+            phrase += " READ-ONLY"
         leaving = [(p, svc) for p, svc in self.cloud if cloud_service(dest) != svc]
         if leaving:
             svcs = sorted(set(svc for _, svc in leaving))
@@ -2412,7 +3337,19 @@ class Browser(cmd.Cmd):
                     if os.path.exists(lp(target)):
                         raise OSError("something already exists at %s" % target)
                     os.makedirs(lp(os.path.dirname(target)), exist_ok=True)
-                    shutil.move(lp(p), lp(target))
+                    try:
+                        shutil.move(lp(p), lp(target))
+                    except PermissionError:
+                        # other drive: copied, but a read-only original can't be removed - finish the move
+                        if not (os.path.exists(lp(target)) and os.path.exists(lp(p))):
+                            raise
+                        copied = (os.path.getsize(lp(target)) if t == "file" else folder_now(target)[1].size)
+                        if copied != sz:
+                            raise OSError("the copy at %s looks incomplete (%s of %s) - check both places before deleting anything"
+                                          % (target, hs(copied), hs(sz)))
+                        left = remove_path(p)
+                        if left:
+                            raise OSError("copied to %s, but the original could not be removed: %s" % (target, left))
                     err = None
                 except (OSError, shutil.Error) as ex:
                     err = str(ex)
@@ -3019,7 +3956,9 @@ class Browser(cmd.Cmd):
                  contains <keywords>   search INSIDE the documents (case-insensitive, all words must
                              appear; use quotes for an exact phrase): docs word contains "annual report"
                  Inside-search reads Word/Excel/PowerPoint (.docx .xlsx .pptx and OpenDocument) fully,
-                 text files fully, old .doc/.xls/.ppt mostly, and PDFs best-effort (scanned PDFs have no text).
+                 text files fully, old .doc/.xls/.ppt mostly, and PDFs with a text layer (also protected PDFs
+                 that open without a password). Scanned PDFs are only pictures of text: dsize names them
+                 under the results, together with any other file it could not search inside.
                  Then: open <#>, show <#>, print, mem add, move, delete."""
         sc = self.sc
         if not hasattr(sc, "docs"):
@@ -3087,11 +4026,18 @@ class Browser(cmd.Cmd):
                     if text is None:
                         unread.append((b[2], why))
                         continue
-                    low = text.lower()
-                    if all(t in low for t in terms):
+                    low, first = text.lower(), terms[0]
+                    found = all(t in low for t in terms)
+                    if not found and b[2].lower().endswith(".pdf"):
+                        # PDFs often split words into pieces ("Tues day"): also try with all spaces removed
+                        squashed = re.sub(r"\s+", "", low)
+                        if all(re.sub(r"\s+", "", t) in squashed for t in terms):
+                            found, text, low = True, re.sub(r"\s+", "", text), squashed
+                            first = re.sub(r"\s+", "", first)
+                    if found:
                         hits.append(b)
-                        j = low.find(terms[0])
-                        snip = text[max(0, j - 50): j + len(terms[0]) + 60]
+                        j = max(low.find(first), 0)
+                        snip = text[max(0, j - 50): j + len(first) + 60]
                         snippets[b[2]] = re.sub(r"\s+", " ", "".join(c if c.isprintable() else " " for c in snip)).strip()
             except KeyboardInterrupt:
                 stopped = True
@@ -3126,11 +4072,18 @@ class Browser(cmd.Cmd):
         if stopped:
             print("%s      Search stopped early - results above are partial.%s" % (C["y"], C["x"]))
         if unread:
-            kinds_u = {}
-            for p, why in unread:
-                kinds_u[why] = kinds_u.get(why, 0) + 1
-            print("%s      Could not search inside %d file(s): %s%s" % (C["y"], len(unread),
-                  ", ".join("%d %s" % (c, w) for w, c in sorted(kinds_u.items(), key=lambda kv: -kv[1])), C["x"]))
+            print("%s      Could not search inside %d file(s), so a match there would be missed:%s"
+                  % (C["y"], len(unread), C["x"]))
+            if len(unread) <= 15:
+                for p, why in unread:
+                    print("%s        %s  %s- %s%s" % (C["y"], p, C["d"], why, C["x"]))
+            else:
+                kinds_u = {}
+                for p, why in unread:
+                    kinds_u[why] = kinds_u.get(why, 0) + 1
+                for w, c in sorted(kinds_u.items(), key=lambda kv: -kv[1]):
+                    print("%s        %d x %s%s" % (C["y"], c, w, C["x"]))
+                print("%s        (docs pdf contains ... with fewer files lists them by name)%s" % (C["d"], C["x"]))
         if not rows and not hidden:
             print("  No documents %s here." % ("contain %s" % " + ".join('"%s"' % t for t in terms) if terms else "match"))
         if shown:
@@ -3231,8 +4184,19 @@ class Browser(cmd.Cmd):
         print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s> | open <#> | show <#>"
               % (C["b"], C["x"]))
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
-        print("          quit       (help <command> for details)")
+        print("          version | quit       (help <command> for details)")
         print("%sScanning is read-only. delete/move always show the list and need a typed confirmation.%s" % (C["d"], C["x"]))
+
+
+VERSION_WORDS = ("version", "--version", "-v", "dsize --version", "dsize -v", "dsize version",
+                 ".\\dsize --version", "dsize.cmd --version")
+
+
+def version_text():
+    """'dsize 1.9.1' plus which Python and which copy of dsize.py is running."""
+    return "dsize %s\n  Python %s (%d-bit), %s\n  running %s" % (
+        VERSION, platform.python_version(), 64 if sys.maxsize > 2 ** 32 else 32, platform.system() or "unknown OS",
+        os.path.abspath(__file__))
 
 
 def cache_path(root):
@@ -3362,6 +4326,9 @@ def pick_start(load=False):
             return []
         if ans.strip().lower() in ("q", "quit", "exit"):
             return []
+        if ans.strip().lower() in VERSION_WORDS:
+            print(version_text())
+            continue
         try:
             if ans.strip():
                 chosen = parse_drive_choice(ans, drives)
@@ -3409,8 +4376,11 @@ def main():
     ap.add_argument("path", nargs="*", help="drive(s) or folder(s) to scan; leave out to pick from a list")
     ap.add_argument("--load", action="store_true", help="reuse the last saved scan instead of rescanning")
     ap.add_argument("--min", type=float, default=None, help="index files >= this many MB (default 10)")
-    ap.add_argument("--version", action="version", version="dsize %s" % VERSION)
+    ap.add_argument("--version", "-v", "-V", action="store_true", help="show the version and exit")
     a = ap.parse_args()
+    if a.version:
+        print(version_text())
+        return
 
     sys.setrecursionlimit(10000)
     print("%sdsize %s%s - disk space auditor" % (C["b"], VERSION, C["x"]))

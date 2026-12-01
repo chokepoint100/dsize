@@ -161,6 +161,67 @@ class TestHelpers(Base):
         self.assertEqual(meta.get("lines"), 2)
 
 
+class TestPdfText(unittest.TestCase):
+    """1.9.1: PDF keyword search. Fixtures: tests/fixtures/pdf (made with reportlab, Chromium and pypdf)."""
+    DIR = os.path.join(HERE, "fixtures", "pdf")
+
+    def text(self, name):
+        with open(os.path.join(self.DIR, name), "rb") as f:
+            return dsize.pdf_text(f.read())
+
+    def test_readable_pdfs(self):
+        cases = {"rl_basic.pdf": "zebrafish report",        # ASCII85 + Flate, standard font
+                 "chrome.pdf": "Tuesday.",                   # Identity-H fonts with ToUnicode, hex strings
+                 "rl_ttf.pdf": "Ελληνικά",                   # embedded TrueType subset
+                 "objstm.pdf": "Object stream heron",        # fonts/pages inside an object stream
+                 "enc_rc4.pdf": "pineapple",                 # protected, opens without password (RC4)
+                 "enc_aes128.pdf": "kangaroo",               # AES-128
+                 "enc_aes256.pdf": "Quokkatest"}            # AES-256 (PDF 2.0, revision 6)
+        for name, want in cases.items():
+            text, why = self.text(name)
+            self.assertIsNone(why, name)
+            self.assertIn(want, text, name)
+
+    def test_unreadable_pdfs_say_why(self):
+        self.assertIn("scanned PDF", self.text("scanned.pdf")[1])
+        self.assertIn("password-protected", self.text("locked.pdf")[1])
+        self.assertIn("encoded fonts", self.text("no_tounicode.pdf")[1])
+        self.assertIn("not a PDF", dsize.pdf_text(b"hello")[1])
+
+    def test_damaged_pdfs_never_crash(self):
+        import random
+        rnd = random.Random(1)
+        with open(os.path.join(self.DIR, "chrome.pdf"), "rb") as f:
+            raw = f.read()
+        for i in range(40):
+            b = bytearray(raw[:rnd.randrange(len(raw))] if i % 2 else raw)
+            for _ in range(rnd.randint(0, 20)):
+                b[rnd.randrange(len(b))] = rnd.randrange(256)
+            text, why = dsize.pdf_text(bytes(b))
+            self.assertTrue(text is not None or why)
+
+    def test_aes_known_answer(self):
+        # FIPS-197 appendix C
+        pt = bytes.fromhex("00112233445566778899aabbccddeeff")
+        for key, ct in (("000102030405060708090a0b0c0d0e0f", "69c4e0d86a7b0430d8cdb78070b4c55a"),
+                        ("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                         "8ea2b7ca516745bfeafc49904b496089")):
+            a = dsize._Aes(bytes.fromhex(key))
+            self.assertEqual(a.encrypt(pt).hex(), ct)
+            self.assertEqual(a.decrypt(bytes.fromhex(ct)), pt)
+
+
+class TestDocsSearch(Base):
+    def test_docs_contains_finds_pdf_and_names_unreadable(self):
+        for name in ("chrome.pdf", "scanned.pdf"):
+            shutil.copy(os.path.join(TestPdfText.DIR, name), os.path.join(self.root, "a", name))
+        b = self.browser()
+        out = self.run_cmd(b, "docs contains pineapple")
+        self.assertIn("chrome.pdf", out)
+        self.assertIn("scanned.pdf", out)
+        self.assertIn("no text layer", out)
+
+
 class TestScan(Base):
     def test_sizes_and_index(self):
         b = self.browser()
@@ -295,6 +356,56 @@ class TestDelete(Base):
         self.run_cmd(b, "delete %d --permanent" % n, "PERMANENTLY DELETE 1 EVERYWHERE")
         self.assertFalse(os.path.exists(f))
 
+    def test_read_only_file_needs_read_only_phrase(self):
+        """1.9.1: a read-only file gets a red warning and the phrase must include READ-ONLY."""
+        os.chmod(self.big1, stat.S_IREAD)
+        b = self.browser()
+        self.run_cmd(b, "top")
+        n = self.top_index(b, self.big1)
+        out = self.run_cmd(b, "delete %d --permanent" % n, "PERMANENTLY DELETE 1")
+        self.assertIn("READ-ONLY: This file is marked read-only", out)
+        self.assertIn("[READ-ONLY]", out)
+        self.assertIn("PERMANENTLY DELETE 1 READ-ONLY", out)
+        self.assertIn("Cancelled", out)
+        self.assertTrue(os.path.exists(self.big1))
+        self.run_cmd(b, "top")
+        out = self.run_cmd(b, "delete %d --permanent" % n, "PERMANENTLY DELETE 1 READ-ONLY")
+        self.assertFalse(os.path.exists(self.big1))
+
+    def test_folder_with_read_only_file_needs_read_only_phrase(self):
+        os.chmod(os.path.join(self.folder_b, "deep", "y.bin"), stat.S_IREAD)
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        n = self.ls_index(b, "b")
+        out = self.run_cmd(b, "delete %d --permanent" % n, "PERMANENTLY DELETE 1")
+        self.assertIn("This folder contains 1 read-only file", out)
+        self.assertIn("Cancelled", out)
+        self.assertTrue(os.path.exists(self.folder_b))
+        self.run_cmd(b, "ls")
+        self.run_cmd(b, "delete %d --permanent" % n, "PERMANENTLY DELETE 1 READ-ONLY")
+        self.assertFalse(os.path.exists(self.folder_b))
+
+    def test_normal_file_has_no_read_only_warning(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        out = self.run_cmd(b, "delete %d --permanent" % self.top_index(b, self.big1), "PERMANENTLY DELETE 1")
+        self.assertNotIn("READ-ONLY", out)
+        self.assertFalse(os.path.exists(self.big1))
+
+    @unittest.skipUnless(dsize.IS_WIN, "Windows only")
+    def test_read_only_recycle_bin_needs_read_only_phrase(self):
+        """The 1.9 Windows test: plain DELETE 1 must NOT remove a read-only file."""
+        os.chmod(self.big1, stat.S_IREAD)
+        b = self.browser()
+        self.run_cmd(b, "top")
+        n = self.top_index(b, self.big1)
+        out = self.run_cmd(b, "delete %d" % n, "DELETE 1")
+        self.assertIn("Cancelled", out)
+        self.assertTrue(os.path.exists(self.big1))
+        self.run_cmd(b, "top")
+        self.run_cmd(b, "delete %d" % n, "DELETE 1 READ-ONLY")
+        self.assertFalse(os.path.exists(self.big1))
+
     def test_protected_dsize_folder_refused(self):
         b = self.browser()
         self.run_cmd(b, "top")
@@ -334,6 +445,20 @@ class TestMove(Base):
         self.assertIn("1 of 1 moved", out)
         out = self.run_cmd(b, "restore last", "RESTORE 1")
         self.assertTrue(os.path.exists(self.big2))
+
+    def test_move_read_only_needs_phrase(self):
+        os.chmod(self.big2, stat.S_IREAD)
+        b = self.browser()
+        self.run_cmd(b, "top")
+        n = self.top_index(b, self.big2)
+        dest = os.path.join(self.tmp, "holding")
+        out = self.run_cmd(b, "move %d to %s" % (n, dest), "MOVE 1")
+        self.assertIn("MOVE 1 READ-ONLY", out)
+        self.assertTrue(os.path.exists(self.big2))
+        self.run_cmd(b, "top")
+        out = self.run_cmd(b, "move %d to %s" % (n, dest), "MOVE 1 READ-ONLY")
+        self.assertIn("1 of 1 moved", out)
+        self.assertFalse(os.path.exists(self.big2))
 
     def test_move_out_of_cloud_needs_phrase(self):
         cloud = os.path.join(self.root, "Dropbox")
