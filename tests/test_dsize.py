@@ -476,5 +476,170 @@ class TestMove(Base):
         self.assertFalse(os.path.exists(f))
 
 
+class TestTheme(Base):
+    """1.10 look and feel: detection, Dee, the splash and the live status line."""
+    def tearDown(self):
+        dsize.T.setup(stream=io.StringIO())       # back to plain (not a console)
+        Base.tearDown(self)
+
+    def colour_on(self, unicode=True):
+        t = dsize.T
+        t.setup(stream=io.StringIO())
+        t.color, t.unicode, t.faces, t.tty = "true", unicode, True, True
+        t._fill_c()
+        return t
+
+    def test_piped_output_is_plain(self):
+        t = dsize.T.setup(stream=io.StringIO())
+        self.assertEqual((t.color, t.unicode, t.animate, t.faces, t.splash), ("none", False, False, False, False))
+        self.assertTrue(all(v == "" for v in dsize.C.values()))
+        self.assertEqual(t.mark("done"), "Done:")
+        self.assertEqual(t.mark("error"), "Error:")
+        self.assertEqual(dsize.bar(0.5, 10), "#####-----")
+
+    def test_no_color_and_plain_flags(self):
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            t = dsize.T.setup(stream=Tty())
+            self.assertEqual(t.color, "none")
+            self.assertFalse(t.animate)
+        t = dsize.T.setup(plain=True, stream=Tty())
+        self.assertEqual((t.color, t.unicode, t.animate, t.faces), ("none", False, False, False))
+
+    def test_screen_reader_turns_motion_off(self):
+        class Tty(io.StringIO):
+            encoding = "utf-8"
+
+            def isatty(self):
+                return True
+        with mock.patch.object(dsize.Theme, "screen_reader", staticmethod(lambda: True)), \
+                mock.patch.object(dsize.Theme, "_enable_vt", staticmethod(lambda: True)):
+            t = dsize.T.setup(stream=Tty())
+            self.assertFalse(t.animate)
+            self.assertFalse(t.faces)
+            self.assertFalse(t.tab)
+            self.assertNotEqual(t.color, "none")          # colour stays
+            t = dsize.T.setup(stream=Tty(), fancy=True, tab=True)
+            self.assertTrue(t.animate)
+            self.assertTrue(t.faces)
+            self.assertTrue(t.tab)
+
+    def test_faces_and_bar_widths(self):
+        for uni in (True, False):
+            t = self.colour_on(uni)
+            for st in ("idle", "thinking", "working"):
+                self.assertEqual(dsize.vis_len(t.face(st, 0.5)), 5, (uni, st))
+            for f in (0, 0.33, 0.5, 1):
+                self.assertEqual(dsize.vis_len(t.dee_bar(f, 24)), 29, (uni, f))
+        t = self.colour_on(True)
+        self.assertEqual(dsize._ANSI_RE.sub("", t.face("done")), "(◕‿◕)✓")
+        self.assertEqual(dsize._ANSI_RE.sub("", t.face("warn")), "(◔_◔)!")
+        self.assertEqual(dsize._ANSI_RE.sub("", t.face("error")), "(x_x)⚡")
+        self.assertEqual([t.eye(f) for f in (0, 0.2, 0.4, 0.6, 0.8, 1.0)], list("○◔◑◕●●"))
+        t = self.colour_on(False)
+        self.assertEqual(dsize._ANSI_RE.sub("", t.face("done")), "(^_^) ok")
+
+    def test_confirmations_stay_plain_bold_red(self):
+        for level in ("true", "256", "16"):
+            t = self.colour_on()
+            t.color = level
+            t._fill_c()
+            self.assertEqual(dsize.C["danger"], "\033[1;31m")
+        b = self.browser()
+        self.run_cmd(b, "top")
+        out = self.run_cmd(b, "delete 1 --permanent", "no")
+        self.assertIn("\033[1;31mType  PERMANENTLY DELETE 1", out)
+        self.assertIn("Cancelled", out)
+        self.assertNotIn("◕", out)
+
+    def test_splash_frames_fit(self):
+        t = self.colour_on()
+        w = len(t.LETTERS[0])
+        for x in range(0, w + 1):
+            rows = t.splash_frame(x)
+            self.assertEqual(len(rows), 6)
+            for r in rows:
+                self.assertLessEqual(dsize.vis_len(r), 80)
+        final = [dsize._ANSI_RE.sub("", r) for r in t.splash_frame(w)]
+        self.assertEqual(final[0].strip(), t.LETTERS[0].strip())
+        self.assertTrue(final[2].endswith("(◕‿◕)✓"))
+        self.assertIn("v%s" % dsize.VERSION, dsize._ANSI_RE.sub("", t.tagline()))
+        self.assertIn("Chokepoint Labs", t.one_liner())
+
+    def test_fit_keeps_width(self):
+        t = self.colour_on()
+        s = t.c("eyes", "x" * 50) + t.c("meta", "y" * 50)
+        self.assertEqual(dsize.vis_len(dsize.fit(s, 30)), 30)
+        self.assertEqual(dsize.fit("short", 30), "short")
+
+    def test_live_job_is_silent_when_piped(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with dsize.Job("comparing", total=3) as j:
+                j.set(1, "a.bin")
+                j.say("a line")
+                j.set(3, "c.bin")
+        self.assertEqual(out.getvalue(), "a line\n")
+
+    def test_scan_still_pickles_and_says_done(self):
+        import pickle
+        sc = dsize.Scanner(self.root)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sc.scan()
+        self.assertNotIn("_live", sc.__dict__)
+        with mock.patch.dict(sys.modules, {"dsize": dsize}):
+            pickle.loads(pickle.dumps(sc))
+        self.assertIn("Done: spotless", sc.done_line())
+
+    def test_listing_error_mid_folder_does_not_stop_scan(self):
+        real = os.scandir
+
+        class Broken(object):
+            def __init__(self, it):
+                self.it = it
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.it.close()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                raise PermissionError(13, "denied mid-listing")
+
+        def fake(p):
+            it = real(p)
+            return Broken(it) if os.path.basename(dsize.disp(p)) == "b" else it
+        sc = dsize.Scanner(self.root, quiet=True)
+        with mock.patch.object(dsize.os, "scandir", fake):
+            sc.scan()
+        self.assertEqual(sc.errors, 1)
+        self.assertEqual(sc.scanned_files, 3)          # a/ still counted
+
+    def test_tab_completes_folder_names_with_spaces(self):
+        write(os.path.join(self.root, "Program Files", "p.bin"), 10)
+        write(os.path.join(self.root, "Programs", "q.bin"), 10)
+        b = self.browser()
+        self.assertEqual(b.complete_cd("Prog", "cd Prog", 3, 7), ["Program Files", "Programs"])
+        self.assertEqual(b.complete_cd("F", "cd Program F", 11, 12), ["Files"])
+        line = "cd " + os.path.join(self.root, "Progr")
+        got = b.complete_cd(line.split(" ")[-1], line, 3, len(line))
+        self.assertIn(os.path.join(self.root, "Program Files") + os.sep, got)
+
+    def test_theme_test_screen_runs_plain(self):
+        dsize.T.setup(stream=io.StringIO())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dsize.T.test_screen()
+        self.assertIn("colour     none", out.getvalue())
+        self.assertIn("Done: spotless", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,7 @@ python dsize.py C:\ E:\          scan several (switch with: drive E)
 python dsize.py C:\ --load       reopen the last saved scan
 python dsize.py C:\ --min 5      index files >= 5 MB (default 10)
 python dsize.py --version        show the version (inside dsize: version)
+python dsize.py --theme-test     check colours, glyphs and Dee in this console
 ```
 
 Run as Administrator for a complete scan.
@@ -39,6 +40,21 @@ Run as Administrator for a complete scan.
 | Change | `delete <#s\|all> [--permanent]`, `move <#s\|all> [to <folder>]`, `restore [batch]` |
 
 Type `help <command>` inside dsize for details.
+
+## Look and feel
+
+dsize draws through one theme: a teal-to-blue palette, and Dee, a small robot vacuum that cleans the progress bar while a scan runs and gives a verdict at the end (`(◕‿◕)✓ spotless`, `(◔_◔)! done with problems`, `(x_x)⚡ couldn't read`). It adapts to the console:
+
+| Situation | What you get |
+|---|---|
+| Windows Terminal | 24-bit colour, Unicode Dee, start-up animation |
+| Classic console (conhost) | colour, ASCII Dee `(o_o)` (use `--glyphs unicode` if your font has ◔◑◕) |
+| Screen reader running | colour only: no animation, no faces (lines start with "Done:"), no Tab; `--fancy` / `--tab` turn them on |
+| Piped, `NO_COLOR`, or `--plain` | plain text, no colour, no motion |
+
+Options: `--plain`, `--no-splash`, `--glyphs unicode\|ascii`, `--fancy`, `--tab` / `--no-tab`, `--theme-test`. Set `DSIZE_OPTIONS` (for example `setx DSIZE_OPTIONS "--no-splash"`) to keep options for double-click starts. Delete/move confirmations never animate: they stay plain bold red.
+
+Tab completes commands, folder names, paths and drive letters. On Windows it needs `pyreadline3`, which the portable zip includes; dsize.py itself stays standard-library only.
 
 ## Safety
 
@@ -61,7 +77,7 @@ Type `help <command>` inside dsize for details.
 |---|---|
 | `dsize.py` | the tool |
 | `packaging/windows/` | launchers (`dsize.cmd`, `dsize-admin.cmd`) and the README shipped in the portable zip |
-| `tools/build_portable.py` | builds `dist/dsize-portable-<version>.zip` (downloads and checksum-verifies Python 3.11.9 from NuGet) |
+| `tools/build_portable.py` | builds `dist/dsize-portable-<version>.zip` (downloads and checksum-verifies Python 3.11.9 from NuGet and pyreadline3 from PyPI) |
 | `tests/test_dsize.py` | automated tests: `python -m unittest discover -s tests -v` |
 | `.github/workflows/tests.yml` | runs the tests on Windows and Linux and builds the portable zip |
 | `docs/windows-test-checklist.md` | manual checks to run on a Windows PC before a release |

@@ -1,9 +1,20 @@
-# dsize – project handover (v1.9.1, 2026-12-01)
+# dsize – project handover (v1.10, 2026-12-02)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.9.1.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.10.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.10 (look and feel)
+- Theme section near the top of dsize.py: `Theme` (single instance `T`), `vis_len`/`fit` (ANSI-aware width), `Live` (live status area: daemon thread redraws ≤10/s when `T.animate`; throttled single `\r` line when not animated; silent when not a tty; `say()` prints above it), `Job(Live)` (count/total line with Dee's eyes), `_key_pressed`/`_drain_keys` (splash skip).
+- `T.setup(plain, glyphs, splash, fancy, tab, stream)` runs at import (plain defaults) and again in `main()` with the flags. It fills the global `C` dict in place: `b c y g r d x` keep their meaning (c=dee teal, y=warn, g=ok, r=error, d=meta grey) plus `v` (value) and `danger` (always `\033[1;31m`, used only by `_confirm`). Colour off -> every value is "".
+- Detection: tty + VT (`SetConsoleMode` ENABLE_VIRTUAL_TERMINAL_PROCESSING) -> 24-bit if `WT_SESSION`/`COLORTERM`/`TERM_PROGRAM`, else 256 on Windows. Unicode glyphs only in Windows Terminal/VS Code by default. Screen reader: `SystemParametersInfoW(SPI_GETSCREENREADER)` -> no animation, no faces (`T.mark()` returns words), no Tab, unless `--fancy`/`--tab`. `T.why` records the reason for each choice (shown by `--theme-test`).
+- Scanner: `progress()` only stores `_at` and pokes the Live; `_render(tick)` builds the 2-line bar (drive: `target` known) or the 1-line spinner (folder). `scan()` wraps `_scan()` with the Live and removes `_live`/`_at` before the scan is pickled. `done_line()` = Dee's verdict; `scan_header()` + `drive_kind()` in `open_scan`. `_entries()` turns a mid-listing OSError into one unreadable item.
+- `match`/`mem check` (`_same_size_files` -> `_walk_sizes`, `_find_copies`), `_meta_filter` and `docs contains` use `Job`.
+- Splash: `T.LETTERS` (ANSI Shadow "DSIZE", 35 cols), `splash_frame(x)`, `show_splash()` (12 frames/0.9 s, `\033[6F` redraw, cursor hidden), `one_liner()`.
+- Tab: `Browser(completekey="tab" if T.tab)`, `preloop()` imports readline and sets delimiters to whitespace only; `_complete_tail()` returns the part of a candidate after the last typed word (names with spaces). `complete_cd`, `complete_drive`, `complete_help`. Under pyreadline3 the prompt uses basic 16-colour codes (it misreads 256/24-bit codes as background colours).
+- Flags: `--plain --no-splash --glyphs --fancy --tab/--no-tab --theme-test`; env `DSIZE_OPTIONS` is prepended to argv. Browser command `theme`.
+- Build: `tools/build_portable.py` also downloads pyreadline3 (pinned URL + SHA-256) into `python/Lib/site-packages`.
 
 ## New in 1.9.1 (Windows test fixes)
 - Read-only: `is_read_only(st)`; `Scanner.readonly_files` counts them; `_check` fills `self.readonly` [(path, n)]; `_readonly_warning()` adds the red warning and ` READ-ONLY` to delete/move phrases; `_confirm` tags rows `[READ-ONLY]`. Cross-drive move of read-only files finishes with `remove_path()` once the copy size matches.
@@ -60,7 +71,9 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
   - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Automated tests pass on Linux (Python 3.11, 3.12, 3.13). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). Still untested on Windows: the unsearchable-PDF list, and the automated tests.
+- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 46 tests). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 not yet run on Windows: `docs/windows-test-1.10.md`.
+- Keep output screen-reader friendly (live redraws and glyph faces are off when a screen reader runs).
+- Next per the 2.0 plan: 1.11 speed (threaded scan, SSD/HDD/network detection shown in the scan header, hash, bench/diskinfo).
 
 ## Backlog
 - Duplicate-file finder (size → partial hash → full hash)
