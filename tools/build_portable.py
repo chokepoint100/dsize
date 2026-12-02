@@ -21,6 +21,13 @@ PY_VERSION = "3.11.9"
 NUPKG_URL = "https://api.nuget.org/v3-flatcontainer/python/%s/python.%s.nupkg" % (PY_VERSION, PY_VERSION)
 NUPKG_SHA256 = "9283876d58c017e0e846f95b490da3bca0fc0a6ee1134b2870677cfb7eec3c67"
 
+# Tab completion on Windows (1.10): pyreadline3 gives Python's cmd module the 'readline' it lacks on Windows.
+# Only the portable zip carries it; dsize.py itself stays stdlib-only and works without it. BSD licence.
+PYRL_VERSION = "3.5.6"
+PYRL_URL = ("https://files.pythonhosted.org/packages/f7/5e/35c856e186b74678c24927847ad9895a51f1bc02a0c6126477a6c6040064/"
+            "pyreadline3-%s-py3-none-any.whl" % PYRL_VERSION)
+PYRL_SHA256 = "8449b734232e42a5dcd74048e39b60db2839a4c38cf3ae2bf7707d58b5389c0d"
+
 # Parts of Python that dsize never uses (keeps the zip around 10 MB)
 SKIP = ("Lib/site-packages/", "Lib/test/", "Lib/idlelib/", "Lib/tkinter/", "Lib/turtledemo/", "Lib/ensurepip/",
         "Lib/lib2to3/", "Lib/venv/", "Lib/unittest/test/", "tcl/", "include/", "libs/", "Scripts/",
@@ -33,6 +40,7 @@ ROOT = os.path.dirname(HERE)
 def main():
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
     ap.add_argument("--nupkg", help="path to python.%s.nupkg (otherwise downloaded)" % PY_VERSION)
+    ap.add_argument("--wheel", help="path to pyreadline3-%s-py3-none-any.whl (otherwise downloaded)" % PYRL_VERSION)
     ap.add_argument("--out", default=os.path.join(ROOT, "dist"), help="output folder (default dist/)")
     a = ap.parse_args()
 
@@ -48,6 +56,15 @@ def main():
     if digest != NUPKG_SHA256:
         sys.exit("Python package checksum mismatch (%s) - refusing to build." % digest)
 
+    if a.wheel:
+        wheel = open(a.wheel, "rb").read()
+    else:
+        print("Downloading %s" % PYRL_URL)
+        wheel = urllib.request.urlopen(PYRL_URL).read()
+    digest = hashlib.sha256(wheel).hexdigest()
+    if digest != PYRL_SHA256:
+        sys.exit("pyreadline3 checksum mismatch (%s) - refusing to build." % digest)
+
     os.makedirs(a.out, exist_ok=True)
     out = os.path.join(a.out, "dsize-portable-%s.zip" % version)
     tmp = out + ".part"
@@ -60,6 +77,12 @@ def main():
             if rel.startswith(SKIP):
                 continue
             z.writestr("dsize/python/" + rel, nz.read(name))
+        with zipfile.ZipFile(io.BytesIO(wheel)) as wz:
+            for name in wz.namelist():
+                if name.endswith("/"):
+                    continue
+                if name.startswith("pyreadline3/") or name.startswith("readline.py") or ".dist-info/" in name:
+                    z.writestr("dsize/python/Lib/site-packages/" + name, wz.read(name))
         z.write(os.path.join(ROOT, "dsize.py"), "dsize/dsize.py")
         win = os.path.join(ROOT, "packaging", "windows")
         for f in sorted(os.listdir(win)):

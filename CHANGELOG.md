@@ -6,6 +6,49 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.10] - 2026-12-02
+
+The look-and-feel release (step 1.10 of the 2.0 plan). No change to scanning results or to the safety rules.
+
+### Added
+- **One central theme.** A `Theme` section in dsize.py owns every colour, glyph, the progress bar and the done/warn/error marks. At start-up it checks once:
+  - colour: 24-bit (Windows Terminal, VS Code), 256 colours (other consoles that accept colour codes), or none (piped, `NO_COLOR`, `--plain`, or a console that refuses colour codes);
+  - glyphs: Unicode in Windows Terminal, ASCII in the classic console (its fonts show boxes for ◔◑◕). `--glyphs unicode|ascii` overrides;
+  - animation: on in an interactive console, off when piped, with `NO_COLOR`, `--plain`, or while a Windows screen reader is running.
+- **Dee**, dsize's robot vacuum (an original character). Dee cleans the scan bar from dark `█` to light `░` (brand teal-to-blue gradient), and its pie-chart eyes `○◔◑◕●` fill as the scan progresses. Finished scans end with Dee's verdict:
+  - `(◕‿◕)✓ spotless · 238.4 GB in 1,284,551 files · 41 s`
+  - `(◔_◔)! done · ... · 1,204 unreadable` (and, when not elevated, a hint to use dsize-admin.cmd)
+  - `(x_x)⚡ can't read E:\ · no access, or the drive isn't ready`
+  - Ctrl+C: `(◔_◔)! scan stopped - nothing was saved`
+  - ASCII look: `(o_o)` with eyes `. o O @`, done `(^_^) ok`, warn `(o_o)!`, error `(x_x)!!`.
+- Folder scans (no known total) show Dee "thinking" with spinning eyes. `match`, `mem check`, `docs contains` and metadata filters (`with ...`) show the same live line with a count.
+- Scan header: `▸ C:\  local disk · 238.4 GB used  (read-only, Ctrl+C to stop)`.
+- **Start-up splash**: the block-letter DSIZE poster in the brand gradient. Dee drives through the middle row and reveals the letters (about 0.9 s), parks with `(◕‿◕)✓`, then `disk audit · v1.10 · Chokepoint Labs`. Any key skips it. Narrow windows, ASCII mode and screen readers get a one-line version; piped output gets plain text.
+- **Tab completion** (portable zip): command names, folder names in `cd` (names with spaces work), full paths, and drive letters in `drive`. It needs `pyreadline3`, which the portable zip now carries (BSD licence, in `python\Lib\site-packages`). dsize.py stays stdlib-only; without pyreadline3 there is simply no Tab.
+- Options: `--plain`, `--no-splash`, `--glyphs unicode|ascii`, `--fancy` (animate even with a screen reader), `--tab` / `--no-tab`, `--theme-test` (shows the detected colour, glyphs, animation, every Dee face and a short demo). Inside dsize: `theme`.
+- `DSIZE_OPTIONS` environment variable keeps options for double-click starts, for example `setx DSIZE_OPTIONS "--plain"`.
+
+### Changed
+- The live line is drawn by a background thread at most 10 times a second, so drawing never slows the scan. Without animation it is still one line rewritten at most 4 times a second, as in 1.9. Piped output no longer contains progress lines at all.
+- Warnings are amber, done lines green, errors light red, and paths/hints grey (was dim text, which the classic console doesn't show).
+- `ls` and drive-list bars use `#` and `-` in ASCII mode.
+
+### Unchanged on purpose
+- Delete/move/restore confirmations: no Dee, no motion, no gradient. Their warnings and the "Type ... to go ahead" line are now always plain bold red at every colour level.
+
+### Screen readers
+- When Windows reports a screen reader (Narrator, NVDA, JAWS), dsize keeps colour but turns off animation, the splash, Dee's faces (result lines start with "Done:", "Warning:", "Error:") and Tab completion, because live redraws and pyreadline3's own line editing are noisy or unreadable with a screen reader. `--fancy` and `--tab` turn them back on.
+
+### Fixed
+- A folder that failed half-way through listing (seen on Linux in `/proc`; possible on a network drive that drops) ended the whole scan with a traceback. It now counts as one unreadable item.
+
+### Notes
+- Tested on Linux with Python 3.9, 3.11, 3.12 and 3.13: 46 tests pass (3 Windows-only tests skipped). 12 new tests: plain/piped/NO_COLOR/screen-reader detection, face and bar widths, confirmations stay bold red at every colour level, splash frames fit 80 columns, the live line is silent when piped, scans still pickle, a listing error mid-folder, and Tab completion of names with spaces and paths.
+- Checked by hand in a pseudo-terminal (24-bit colour): splash frames, drive scan with Dee on the bar, folder scan spinner, Ctrl+C during a scan (cursor comes back), `--theme-test`, and Tab completion with GNU readline.
+- Not yet run on Windows: VT/colour detection in Windows Terminal and the classic console, screen-reader detection, the any-key skip, and pyreadline3 Tab completion. `docs/windows-test-1.10.md` covers these.
+- pyreadline3 draws the prompt itself and only knows the 8 basic colours, so with Tab on, the prompt uses basic cyan/green.
+- Not in this release (planned later): threaded scan and drive-type detection (1.11), `refresh` (1.12), `bench` (1.11).
+
 ## [1.9.1] - 2026-12-01
 
 Fixes from the first Windows test of 1.9 (run by Chokepoint Labs on 2026-12-01). No new features.

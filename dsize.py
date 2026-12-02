@@ -30,11 +30,12 @@ import shutil
 import stat
 import struct as _st
 import sys
+import threading
 import time
 import unicodedata
 import zlib
 
-VERSION = "1.9.1"
+VERSION = "1.10"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -106,7 +107,533 @@ try:
     sys.stdout.reconfigure(errors="replace")   # never crash on characters the console/pipe can't show
 except Exception:
     pass
-C = {"b": "\033[1m", "c": "\033[36m", "y": "\033[33m", "g": "\033[32m", "r": "\033[31m", "d": "\033[2m", "x": "\033[0m"}
+C = {}     # colour codes by short name; filled by the theme (T.setup) and blank when colour is off
+
+
+# ---------- theme: colours, glyphs, Dee, live status lines, splash (1.10) ----------
+# Everything that colours or animates output goes through the one Theme object T. Detection runs once at start-up:
+#   colour level  true / 256 / 16 / none   (none when piped, NO_COLOR, --plain, or the console refuses VT codes)
+#   glyphs        unicode / ascii           (ascii by default in the classic Windows console, whose fonts lack ◔◑◕)
+#   animate       Dee moves on a side thread (off when piped, NO_COLOR, --plain, or a screen reader is running)
+# Delete/move confirmations never use the theme's motion or palette: they stay static bold red (C["danger"]).
+_ANSI_RE = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
+
+
+def vis_len(s):
+    """Length of s on screen (colour codes take no space)."""
+    return len(_ANSI_RE.sub("", s))
+
+
+def fit(s, width):
+    """Cut s to `width` visible characters, keeping colour codes intact, and reset colour at the end."""
+    if vis_len(s) <= width:
+        return s
+    out, n, i = [], 0, 0
+    for m in _ANSI_RE.finditer(s):
+        chunk = s[i:m.start()]
+        if n + len(chunk) >= width:
+            out.append(chunk[:max(width - n - 1, 0)] + "…" if T.unicode else chunk[:max(width - n - 3, 0)] + "...")
+            return "".join(out) + "\033[0m"
+        out.append(chunk)
+        n += len(chunk)
+        out.append(m.group(0))
+        i = m.end()
+    chunk = s[i:]
+    out.append(chunk[:max(width - n - 1, 0)] + "…" if T.unicode else chunk[:max(width - n - 3, 0)] + "...")
+    return "".join(out) + ("\033[0m" if T.color != "none" else "")
+
+
+def term_cols():
+    return shutil.get_terminal_size((100, 20)).columns
+
+
+class Theme(object):
+    # token: (truecolor rgb, 256-colour index, 16-colour SGR, bold)
+    BRAND = [((0x2D, 0xD4, 0xBF), 43, "36"), ((0x26, 0xC6, 0xCF), 44, "36"), ((0x22, 0xB5, 0xDD), 38, "36"),
+             ((0x2A, 0x9D, 0xE8), 39, "94"), ((0x34, 0x83, 0xEE), 33, "94"), ((0x3B, 0x6E, 0xF0), 27, "94")]
+    TOKENS = {
+        "dee": ((0x2D, 0xD4, 0xBF), 43, "36", False),
+        "eyes": ((0xF1, 0xF5, 0xF9), 255, "97", True),
+        "value": ((0x99, 0xF6, 0xE4), 122, "36", False),
+        "dust": ((0x3A, 0x42, 0x50), 238, "90", False),
+        "meta": ((0x8B, 0x95, 0xA5), 245, "90", False),
+        "ok": ((0x4A, 0xDE, 0x80), 78, "32", False),
+        "warn": ((0xFB, 0xBF, 0x24), 214, "33", False),
+        "error": ((0xF8, 0x71, 0x71), 203, "31", False),
+    }
+    EYES_U, EYES_A = "○◔◑◕●", ".oO@"
+    GLYPHS = {   # name: (unicode, ascii)
+        "clean": ("░", "-"), "dirty": ("█", "#"), "ok": ("✓", " ok"), "warn": ("!", "!"), "error": ("⚡", "!!"),
+        "bullet": ("▸", ">"), "dot": ("·", "-"), "full": ("█", "#"), "empty": ("░", "-"), "refresh": ("↻", "<~"),
+    }
+
+    def __init__(self):
+        self.color, self.unicode, self.animate, self.faces = "none", False, False, False
+        self.splash, self.tab, self.reader, self.vt, self.tty = False, False, False, False, False
+        self.why = {}
+
+    # --- detection ---
+    @staticmethod
+    def _enable_vt():
+        """Turn on ANSI/VT processing in the Windows console. True when the console accepts it."""
+        if not IS_WIN:
+            return True
+        try:
+            import ctypes
+            k = ctypes.windll.kernel32
+            k.GetStdHandle.restype = ctypes.c_void_p
+            h = ctypes.c_void_p(k.GetStdHandle(-11))
+            mode = ctypes.c_uint32()
+            if not k.GetConsoleMode(h, ctypes.byref(mode)):
+                return False
+            if mode.value & 0x4:
+                return True
+            return bool(k.SetConsoleMode(h, mode.value | 0x4))     # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        except Exception:
+            return False
+
+    @staticmethod
+    def screen_reader():
+        """True when Windows says a screen reader (Narrator, NVDA, JAWS...) is running."""
+        if not IS_WIN:
+            return False
+        try:
+            import ctypes
+            on = ctypes.c_int(0)
+            if ctypes.windll.user32.SystemParametersInfoW(0x0046, 0, ctypes.byref(on), 0):   # SPI_GETSCREENREADER
+                return bool(on.value)
+        except Exception:
+            pass
+        return False
+
+    def setup(self, plain=False, glyphs=None, splash=True, fancy=False, tab=None, stream=None):
+        stream = stream or sys.stdout
+        env = os.environ
+        try:
+            self.tty = bool(stream.isatty())
+        except Exception:
+            self.tty = False
+        self.reader = self.screen_reader()
+        no_color = bool(env.get("NO_COLOR"))
+        self.vt = self.tty and self._enable_vt()
+        why = {}
+        if plain or not self.tty or no_color or not self.vt:
+            self.color = "none"
+            why["color"] = ("--plain" if plain else "output is not a console" if not self.tty
+                            else "NO_COLOR is set" if no_color else "this console does not accept colour codes")
+        elif env.get("WT_SESSION") or env.get("COLORTERM", "").lower() in ("truecolor", "24bit") \
+                or env.get("TERM_PROGRAM") in ("vscode", "iTerm.app", "WezTerm"):
+            self.color, why["color"] = "true", "terminal supports 24-bit colour"
+        elif IS_WIN or "256" in env.get("TERM", ""):
+            self.color, why["color"] = "256", "VT console"
+        else:
+            self.color, why["color"] = "16", "basic terminal"
+        enc = (getattr(stream, "encoding", None) or "ascii")
+        try:
+            "○◔◑◕●░█‿✓⚡▸·↻╗".encode(enc)
+            can_encode = True
+        except (LookupError, UnicodeError):
+            can_encode = False
+        if glyphs in ("unicode", "ascii"):
+            self.unicode, why["glyphs"] = glyphs == "unicode" and can_encode, "--glyphs %s" % glyphs
+        elif plain or not self.tty:
+            self.unicode, why["glyphs"] = False, "--plain" if plain else "output is not a console"
+        elif not can_encode:
+            self.unicode, why["glyphs"] = False, "output encoding %s has no room for them" % enc
+        elif IS_WIN and not (env.get("WT_SESSION") or env.get("TERM_PROGRAM")):
+            self.unicode, why["glyphs"] = False, "classic Windows console (its fonts show boxes) - try --glyphs unicode"
+        else:
+            self.unicode, why["glyphs"] = True, "Windows Terminal" if env.get("WT_SESSION") else "terminal"
+        motion_ok = self.tty and self.vt and not plain and not no_color
+        if not motion_ok:
+            self.animate = False
+            why["animate"] = why["color"]
+        elif self.reader and not fancy:
+            self.animate, why["animate"] = False, "a screen reader is running (add --fancy to animate anyway)"
+        else:
+            self.animate, why["animate"] = True, "--fancy" if fancy and self.reader else "interactive console"
+        self.faces = self.tty and not plain and (not self.reader or fancy)
+        why["faces"] = ("on" if self.faces else "--plain" if plain else "output is not a console" if not self.tty
+                        else "screen reader running; add --fancy to show them")
+        self.splash = splash and self.animate and self.unicode
+        try:
+            interactive_in = sys.stdin.isatty()
+        except Exception:
+            interactive_in = False
+        if tab is not None:
+            self.tab, why["tab"] = bool(tab), "--tab" if tab else "--no-tab"
+        elif self.reader:
+            self.tab, why["tab"] = False, "a screen reader is running (add --tab to turn it on)"
+        else:
+            self.tab = interactive_in and self.tty
+            why["tab"] = "interactive" if self.tab else "input or output is not a console"
+        self.why = why
+        self._fill_c()
+        return self
+
+    def _fill_c(self):
+        C.clear()
+        keys = {"c": "dee", "y": "warn", "g": "ok", "r": "error", "d": "meta", "v": "value"}
+        for k, tok in keys.items():
+            C[k] = self.code(tok)
+        on = self.color != "none"
+        C["b"] = "\033[1m" if on else ""
+        C["x"] = "\033[0m" if on else ""
+        C["danger"] = "\033[1;31m" if on else ""      # confirmations: plain bold red at every colour level
+
+    # --- colour ---
+    def _sgr(self, rgb, n256, s16, bold=False):
+        if self.color == "none":
+            return ""
+        b = "1;" if bold else ""
+        if self.color == "true":
+            return "\033[%s38;2;%d;%d;%dm" % ((b,) + tuple(rgb))
+        if self.color == "256":
+            return "\033[%s38;5;%dm" % (b, n256)
+        return "\033[%s%sm" % (b, s16)
+
+    def code(self, token):
+        if token.startswith("brand."):
+            rgb, n, s = self.BRAND[max(1, min(6, int(token[6:]))) - 1]
+            return self._sgr(rgb, n, s)
+        rgb, n, s, bold = self.TOKENS[token]
+        return self._sgr(rgb, n, s, bold)
+
+    def c(self, token, text):
+        code = self.code(token)
+        return "%s%s\033[0m" % (code, text) if code else text
+
+    def brand(self, i, n, text):
+        """text coloured with the brand gradient step for position i of n (left = teal, right = blue)."""
+        return self.c("brand.%d" % (1 + min(5, int(i * 6 / max(n, 1)))), text)
+
+    def g(self, name):
+        u, a = self.GLYPHS[name]
+        return u if self.unicode else a
+
+    # --- Dee ---
+    def eye(self, frac=None, tick=0):
+        eyes = self.EYES_U if self.unicode else self.EYES_A
+        if frac is None:
+            return eyes[tick % len(eyes)]
+        frac = max(0.0, min(1.0, frac))
+        return eyes[min(len(eyes) - 1, int(frac * len(eyes)))]
+
+    def face(self, state, frac=None, tick=0):
+        """Dee's face: idle, thinking, working, done, warn, error. Empty when faces are off."""
+        if not self.faces:
+            return ""
+        u = self.unicode
+        if state == "error":
+            return self.c("error", "(x_x)" + self.g("error"))
+        if state == "done":
+            return self.c("dee", "(") + self.c("eyes", "◕" if u else "^") + self.c("dee", "‿" if u else "_") + \
+                self.c("eyes", "◕" if u else "^") + self.c("dee", ")") + self.c("ok", self.g("ok"))
+        if state == "warn":
+            e = "◔" if u else "o"
+            return self.c("warn", "(%s_%s)!" % (e, e))
+        if state == "idle":
+            e, m = ("◕", "‿") if u else ("o", "_")
+        elif state == "thinking":
+            e, m = self.eye(None, tick), "~"
+        else:     # working
+            e, m = self.eye(frac, tick), "‿" if u else "_"
+        return self.c("dee", "(") + self.c("eyes", e) + self.c("dee", m) + self.c("eyes", e) + self.c("dee", ")")
+
+    def mark(self, state):
+        """Start of a result line: Dee's face, or a word when faces are off (plain mode, screen readers)."""
+        f = self.face(state)
+        if f:
+            return f
+        return {"done": "Done:", "warn": "Warning:", "error": "Error:", "idle": ""}.get(state, "")
+
+    def dee_bar(self, frac, width=24, tick=0):
+        """Dee cleaning a bar: cleaned cells (brand gradient) - Dee - dirty cells (dust)."""
+        frac = max(0.0, min(1.0, frac))
+        pos = int(round(frac * width))
+        clean = "".join(self.brand(i, width, self.g("clean")) for i in range(pos)) if self.color != "none" \
+            else self.g("clean") * pos
+        dirty = self.c("dust", self.g("dirty") * (width - pos))
+        face = self.face("working", frac, tick)
+        if not face:
+            return bar(frac, width)
+        return clean + face + dirty
+
+    # --- splash ---
+    LETTERS = [
+        "██████╗ ███████╗██╗███████╗███████╗",
+        "██╔══██╗██╔════╝██║╚══███╔╝██╔════╝",
+        "██║  ██║███████╗██║  ███╔╝ █████╗  ",
+        "██║  ██║╚════██║██║ ███╔╝  ██╔══╝  ",
+        "██████╔╝███████║██║███████╗███████╗",
+        "╚═════╝ ╚══════╝╚═╝╚══════╝╚══════╝",
+    ]
+
+    def tagline(self):
+        d = " %s " % self.g("dot")
+        return self.c("eyes", "disk audit") + self.c("meta", "%sv%s%sChokepoint Labs" % (d, VERSION, d))
+
+    def splash_frame(self, x):
+        """Rows of the splash with letters revealed up to column x and Dee riding the middle row."""
+        w = len(self.LETTERS[0])
+        rows = []
+        for r, row in enumerate(self.LETTERS):
+            cells = []
+            for col in range(w):
+                if col < x:
+                    cells.append(self.brand(col, w, row[col]) if row[col] != " " else " ")
+                elif r == 2 and x <= col < x + 5:
+                    continue
+                else:
+                    cells.append(self.c("dust", "·"))
+            line = "".join(cells)
+            if r == 2:
+                if x >= w:
+                    line += "    " + self.face("done")
+                else:
+                    f = self.face("working", x / float(w))
+                    k = len([c for c in range(w) if c < x])
+                    line = "".join(cells[:k]) + f + "".join(cells[k:])
+            rows.append("  " + line)
+        return rows
+
+    def one_liner(self):
+        f = self.face("done")
+        return "  %sDSIZE  %s" % (f + " " if f else "", self.tagline())
+
+    def show_splash(self, frames=12, seconds=0.9):
+        """B-center reveal, about 0.9 s; any key skips to the end. Falls back to one line."""
+        out = sys.stdout
+        if not self.splash or term_cols() < 50:
+            print(self.one_liner() if self.faces else "dsize %s - disk audit %s Chokepoint Labs" % (VERSION, self.g("dot")))
+            return
+        w = len(self.LETTERS[0])
+        out.write("\033[?25l")
+        try:
+            for i in range(frames):
+                last = i == frames - 1 or _key_pressed()
+                x = w if last else int(round(i * w / float(frames - 1)))
+                if i:
+                    out.write("\033[%dF" % len(self.LETTERS))
+                out.write("\n".join(r + "\033[K" for r in self.splash_frame(x)) + "\n")
+                out.flush()
+                if last:
+                    break
+                time.sleep(seconds / frames)
+            out.write("\n  %s\n" % self.tagline())
+        finally:
+            out.write("\033[?25h")
+            out.flush()
+            _drain_keys()
+
+    def test_screen(self):
+        """dsize --theme-test / theme: everything the theme can draw, on one screen."""
+        print(self.c("eyes", "dsize %s theme test" % VERSION))
+        print("  colour     %-8s %s" % (self.color, self.c("meta", self.why.get("color", ""))))
+        print("  glyphs     %-8s %s" % ("unicode" if self.unicode else "ascii", self.c("meta", self.why.get("glyphs", ""))))
+        print("  animation  %-8s %s" % ("on" if self.animate else "off", self.c("meta", self.why.get("animate", ""))))
+        print("  Tab        %-8s %s" % ("on" if self.tab else "off", self.c("meta", self.why.get("tab", ""))))
+        print("  screen reader %s" % ("detected" if self.reader else "not detected"))
+        print("  window     %d columns" % term_cols())
+        print()
+        print("Brand gradient: " + "".join(self.brand(i, 6, "██") for i in range(6)) if self.color != "none"
+              else "Brand gradient: (no colour)")
+        print("Tokens:  " + "  ".join(self.c(t, t) for t in ("dee", "eyes", "value", "dust", "meta", "ok", "warn", "error"))
+              + "  " + C["danger"] + "danger" + C["x"])
+        print("Glyphs:  eyes %s   bar %s %s   marks %s %s %s   bullet %s" % (
+            " ".join(self.EYES_U if self.unicode else self.EYES_A), self.g("clean"), self.g("dirty"),
+            self.g("ok"), self.g("warn"), self.g("error"), self.g("bullet")))
+        print()
+        if self.faces:
+            for st in ("idle", "thinking", "working", "done", "warn", "error"):
+                print("  %-9s %s" % (st, self.face(st, 0.5)))
+        else:
+            print("  Dee's faces are off (%s) - results start with words: Done: / Warning: / Error:"
+                  % self.why.get("faces", ""))
+        print()
+        for f in (0.0, 0.25, 0.5, 0.75, 1.0):
+            print("  %s %3.0f%%" % (self.dee_bar(f), f * 100))
+        print()
+        print("  list bar: %s 40%%" % bar(0.4))
+        print()
+        print("  %s spotless %s 238.4 GB in 1,284,551 files %s 41 s" % (self.mark("done"), self.g("dot"), self.g("dot")))
+        print("  %s done with 12 unreadable folders %s run as Administrator to see them" % (self.mark("warn"), self.g("dot")))
+        print("  %s can't read E:\\ %s the drive isn't ready" % (self.mark("error"), self.g("dot")))
+        if self.animate:
+            print()
+            with Job("demo", total=40) as j:
+                for i in range(41):
+                    j.set(i, "sample file %d.txt" % i)
+                    time.sleep(0.04)
+            print("  %s demo finished" % self.mark("done"))
+            print()
+            self.show_splash()
+
+
+def _key_pressed():
+    try:
+        if IS_WIN:
+            import msvcrt
+            return msvcrt.kbhit()
+        import select
+        return bool(select.select([sys.stdin], [], [], 0)[0])
+    except Exception:
+        return False
+
+
+def _drain_keys():
+    """Throw away keys pressed during the splash, so they don't land in the first prompt."""
+    try:
+        if IS_WIN:
+            import msvcrt
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+    except Exception:
+        pass
+
+
+class Live(object):
+    """A live status area for a long job.
+    Animated consoles: a daemon thread redraws it up to 10 times a second, so the work itself never waits on the
+    console. Consoles without animation: one line, rewritten at most 4 times a second (as in 1.9).
+    Not a console (piped): nothing is drawn. Use say() to print a line while it runs."""
+    def __init__(self, render):
+        self.render = render              # render(tick) -> list of lines
+        self.mode = "anim" if T.animate else "line" if T.tty else "off"
+        self.lock = threading.Lock()
+        self.tick = self.shown = 0
+        self.last = 0.0
+        self._stop = threading.Event()
+        self.th = None
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def start(self):
+        if self.mode == "anim":
+            sys.stdout.write("\033[?25l")
+            with self.lock:
+                self._draw()
+            self.th = threading.Thread(target=self._run, name="dsize-dee")
+            self.th.daemon = True
+            self.th.start()
+        return self
+
+    def _run(self):
+        while not self._stop.wait(0.1):
+            with self.lock:
+                if not self._stop.is_set():
+                    self._draw()
+
+    def _lines(self):
+        try:
+            lines = self.render(self.tick)
+        except Exception:
+            return None
+        self.tick += 1
+        return lines
+
+    def _draw(self):
+        lines = self._lines()
+        if lines is None:
+            return
+        cols = term_cols() - 1
+        buf = []
+        if self.shown > 1:
+            buf.append("\033[%dF" % (self.shown - 1))
+        buf.append("\r")
+        buf.append("\n".join(fit(l, cols) + "\033[K" for l in lines))
+        try:
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+        except Exception:
+            pass
+        self.shown = len(lines)
+
+    def poke(self, force=False):
+        """Called by the job after it updates its counters. Only the no-animation mode draws here."""
+        if self.mode != "line":
+            return
+        now = time.time()
+        if not force and now - self.last < 0.25:
+            return
+        self.last = now
+        lines = self._lines()
+        if lines is None:
+            return
+        cols = term_cols() - 1
+        line = (" %s " % T.g("dot")).join(l.strip() for l in lines)
+        line = "  " + line if lines and lines[0].startswith("  ") else line
+        line = fit(line, cols)
+        sys.stdout.write("\r" + line + " " * max(cols - vis_len(line), 0))
+        sys.stdout.flush()
+        self.shown = 1
+
+    def _clear(self):
+        if not self.shown:
+            return
+        if self.mode == "anim":
+            sys.stdout.write(("\033[%dF" % (self.shown - 1) if self.shown > 1 else "") + "\r\033[J")
+        else:
+            sys.stdout.write("\r" + " " * (term_cols() - 1) + "\r")
+        sys.stdout.flush()
+        self.shown = 0
+
+    def say(self, text):
+        """Print a line above the live area without garbling it."""
+        with self.lock:
+            self._clear()
+            print(text)
+            if self.mode == "anim":
+                self._draw()
+
+    def close(self):
+        self._stop.set()
+        if self.th is not None:
+            self.th.join(1.0)
+            self.th = None
+        with self.lock:
+            self._clear()
+            if self.mode == "anim":
+                sys.stdout.write("\033[?25h")
+                sys.stdout.flush()
+
+
+class Job(Live):
+    """Live line for a job with a count: Dee's eyes fill with progress (known total) or spin (unknown)."""
+    def __init__(self, label, total=None):
+        self.label, self.total, self.n, self.text, self.extra = label, total, 0, "", ""
+        Live.__init__(self, self._render)
+
+    def set(self, n=None, text=None, extra=None):
+        if n is not None:
+            self.n = n
+        if text is not None:
+            self.text = text
+        if extra is not None:
+            self.extra = extra
+        self.poke()
+
+    def _render(self, tick):
+        dot = " %s " % T.g("dot")
+        if self.total:
+            frac = self.n / float(self.total)
+            face = T.face("working", frac, tick)
+            count = "%s/%s" % ("{:,}".format(self.n), "{:,}".format(self.total))
+        else:
+            face = T.face("thinking", None, tick // 2)
+            count = "{:,}".format(self.n) if self.n else ""
+        head = " ".join(x for x in (face, self.label, count) if x)
+        parts = [head] + [x for x in (self.extra, T.c("meta", self.text) if self.text else "") if x]
+        return ["  " + dot.join(parts)]
+
+
+T = Theme()
+T.setup()
 
 
 def hs(n):
@@ -142,7 +669,7 @@ def hms(sec):
 def bar(frac, width=20):
     frac = max(0.0, min(1.0, frac))
     full = int(frac * width)
-    return "█" * full + "░" * (width - full)
+    return T.g("full") * full + T.g("empty") * (width - full)
 
 
 def age_label(mtime):
@@ -362,27 +889,33 @@ class Scanner(object):
         self.started = self.last_draw = 0
 
     def progress(self, current, final=False):
+        """Cheap: only notes where the scan is. Drawing is done by the Live area (Dee on a side thread,
+        or a plain line at most 4 times a second when animation is off)."""
         if getattr(self, "quiet", False):
             return
+        self._at = current
+        lv = getattr(self, "_live", None)
+        if lv is not None:
+            lv.poke(final)
+
+    def _render(self, tick):
+        """Live lines for the scan: Dee cleaning the bar (drive scan: total known) or a spinner (folder scan)."""
         now = time.time()
-        if not final and now - self.last_draw < 0.25:
-            return
-        self.last_draw = now
         el = max(now - self.started, 0.001)
         rate = self.scanned_files / el
-        cols = shutil.get_terminal_size((100, 20)).columns
+        dot = " %s " % T.g("dot")
+        at = getattr(self, "_at", "") or ""
         if self.target:
-            frac = self.scanned_bytes / float(self.target)
+            frac = min(self.scanned_bytes / float(self.target), 1.0)
             eta = (el / frac - el) if 0.02 < frac < 1 else 0
-            head = "%s %5.1f%%  %s / %s  ETA %s" % (bar(frac), min(frac, 1) * 100, hs(self.scanned_bytes),
-                                                    hs(self.target), hms(eta) if eta else "--:--")
-        else:
-            head = "%s  %s" % ("scanning", hs(self.scanned_bytes))
-        line = "%s | %s files %.0f/s | %s" % (head, "{:,}".format(self.scanned_files), rate, current)
-        if len(line) > cols - 1:
-            line = line[: cols - 4] + "..."
-        sys.stdout.write("\r" + line.ljust(cols - 1))
-        sys.stdout.flush()
+            line1 = "  %s  %s  %s  %s" % (T.dee_bar(frac, 24, tick), T.c("eyes", "%3.0f%%" % (frac * 100)),
+                                          T.c("value", "%s / %s" % (hs(self.scanned_bytes), hs(self.target))),
+                                          T.c("meta", "ETA %s" % (hms(eta) if eta else "--:--")))
+            return [line1, "  " + T.c("meta", "%s files%s%s/s%s%s" % ("{:,}".format(self.scanned_files), dot,
+                                                                      "{:,.0f}".format(rate), dot, at))]
+        face = T.face("thinking", None, tick // 2)
+        return ["  " + (face + " " if face else "") + "scanning" + dot + T.c("value", hs(self.scanned_bytes)) + dot
+                + "%s files" % "{:,}".format(self.scanned_files) + dot + T.c("meta", at)]
 
     @staticmethod
     def is_link(e, attrs, tag):
@@ -398,6 +931,38 @@ class Scanner(object):
 
     def scan(self):
         self.started = time.time()
+        self._live = None if self.quiet else Live(self._render).start()
+        try:
+            return self._scan()
+        except KeyboardInterrupt:
+            self._close_live()
+            print("  %s scan stopped - nothing was saved" % T.mark("warn"))
+            raise
+        finally:
+            self._close_live()
+
+    def _close_live(self):
+        lv = getattr(self, "_live", None)
+        self._live = None
+        if lv is not None:
+            lv.close()
+        self.__dict__.pop("_at", None)
+        self.__dict__.pop("_live", None)      # never pickled with the scan
+
+    def _entries(self, it):
+        """Folder entries; a folder that fails half-way through listing counts as one unreadable item
+        instead of ending the scan (seen on Linux /proc; can happen on a dropped network drive)."""
+        while True:
+            try:
+                e = next(it)
+            except StopIteration:
+                return
+            except OSError:
+                self.errors += 1
+                return
+            yield e
+
+    def _scan(self):
         name = self.root.rstrip("\\/") or self.root
         root = Node(name)
         winsxs = os.path.normcase(os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "WinSxS")) if IS_WIN else None
@@ -412,7 +977,7 @@ class Scanner(object):
                 self.errors += 1
                 continue
             with it:
-                for e in it:
+                for e in self._entries(it):
                     try:
                         st = e.stat(follow_symlinks=False)
                         attrs = getattr(st, "st_file_attributes", 0)
@@ -476,9 +1041,22 @@ class Scanner(object):
         self.progress("finalising...", final=True)
         self._rollup(root)
         self.elapsed = time.time() - self.started
-        if not self.quiet:
-            sys.stdout.write("\n")
         return root
+
+    def done_line(self):
+        """Dee's last word on a scan: spotless, done with problems, or couldn't read it."""
+        dot = " %s " % T.g("dot")
+        took = "%.0f s" % self.elapsed if getattr(self, "elapsed", 0) < 120 else hms(self.elapsed)
+        if self.errors and not self.scanned_files and self.scanned_dirs <= 1:
+            return "  %s can't read %s%sno access, or the drive isn't ready" % (T.mark("error"), self.root, dot)
+        summary = "%s in %s files%s%s" % (T.c("value", hs(self.scanned_bytes)), "{:,}".format(self.scanned_files),
+                                           dot, took)
+        if self.errors:
+            hint = "" if is_elevated() or not IS_WIN else "\n         " + T.c(
+                "meta", "run as Administrator (dsize-admin.cmd) to read them")
+            return "  %s done%s%s%s%s unreadable%s" % (T.mark("warn"), dot, summary, dot,
+                                                     T.c("warn", "{:,}".format(self.errors)), hint)
+        return "  %s spotless%s%s" % (T.mark("done"), dot, summary)
 
     @staticmethod
     def _rollup(root):
@@ -2590,7 +3168,7 @@ class Browser(cmd.Cmd):
     intro = None
 
     def __init__(self, root, sc, cache_file=None, min_mb=None):
-        cmd.Cmd.__init__(self)
+        cmd.Cmd.__init__(self, completekey="tab" if T.tab else None)
         self.min_mb = min_mb
         self.scans = {}               # this session's scans: normcase(root) -> (root, sc, cache_file)
         self.drive_list = None
@@ -2660,8 +3238,82 @@ class Browser(cmd.Cmd):
                 nmem = len(json.load(f))
         except (OSError, ValueError):
             nmem = 0
-        mem = " %s[mem %d]%s" % (C["g"], nmem, C["x"]) if nmem else ""
-        self.prompt = "%s%s%s [%s]%s > " % (C["c"], self.cur.path(), C["x"], hs(self.cur.size), mem)
+        pc, gc, xc = C["c"], C["g"], C["x"]
+        if IS_WIN and self.completekey and "readline" in sys.modules and xc:
+            # pyreadline3 draws the prompt itself and only understands the 8 basic colours (it would read the
+            # numbers in 256/24-bit codes as background colours)
+            pc, gc = "\033[36m", "\033[32m"
+        mem = " %s[mem %d]%s" % (gc, nmem, xc) if nmem else ""
+        self.prompt = "%s%s%s [%s]%s > " % (pc, self.cur.path(), xc, hs(self.cur.size), mem)
+        if not IS_WIN and self.completekey and "readline" in sys.modules:
+            self.prompt = _ANSI_RE.sub(lambda m: "\001" + m.group(0) + "\002", self.prompt)   # GNU readline widths
+
+    # --- Tab completion (pyreadline3 in the portable zip on Windows; GNU readline elsewhere) ---
+    def preloop(self):
+        if not self.completekey:
+            return
+        try:
+            import readline
+            readline.set_completer_delims(" \t\n")      # backslashes, colons and dots stay part of a path
+            self.set_prompt()
+        except Exception:
+            self.completekey = None                    # no readline (plain Windows Python): no Tab, no message
+
+    @staticmethod
+    def _complete_tail(cands, line, text, endidx):
+        """cands are whole arguments ('Program Files'). readline only replaces the last word, so return the part
+        of each candidate from where that word starts (works for names with spaces)."""
+        arg = line[line.find(" ") + 1:endidx].lstrip() if " " in line[:endidx] else ""
+        off = len(arg) - len(text)
+        low = arg.lower()
+        out = sorted(set(c[off:] for c in cands if c.lower().startswith(low)), key=str.lower)
+        return out[:200]
+
+    def _path_cands(self, arg, dirs_only=True):
+        base, _ = os.path.split(arg)
+        try:
+            names = os.listdir(lp(base or "."))
+        except OSError:
+            return []
+        out = []
+        for n in names:
+            full = os.path.join(base, n) if base else n
+            try:
+                if os.path.isdir(lp(full)):
+                    out.append(full + os.sep)
+                elif not dirs_only:
+                    out.append(full)
+            except OSError:
+                pass
+        return out
+
+    def complete_cd(self, text, line, begidx, endidx):
+        try:
+            arg = line[line.find(" ") + 1:endidx].lstrip()
+            if any(ch in arg for ch in ("\\", "/", ":")):
+                cands = self._path_cands(arg)
+            else:
+                cands = [k for k in self.cur.children] + ["..", "home"]
+            return self._complete_tail(cands, line, text, endidx)
+        except Exception:
+            return []
+
+    def complete_drive(self, text, line, begidx, endidx):
+        try:
+            arg = line[line.find(" ") + 1:endidx].lstrip()
+            if any(ch in arg for ch in ("\\", "/")) or len(arg) > 2:
+                return self._complete_tail(self._path_cands(arg), line, text, endidx)
+            cands = [d[0] for d in (self.drive_list or list_drives())] + ["--rescan"]
+            return self._complete_tail(cands, line, text, endidx)
+        except Exception:
+            return []
+
+    def complete_help(self, text, *args):
+        return [n for n in self.completenames(text) if n not in ("EOF",)]
+
+    def do_theme(self, arg):
+        """theme        show the colours, glyphs and Dee faces this console gets (same as dsize --theme-test)"""
+        T.test_screen()
 
     def emptyline(self):
         pass
@@ -3157,7 +3809,7 @@ class Browser(cmd.Cmd):
         for i, (t, sz, mt, p) in enumerate(items, 1):
             tag = ""
             if p in ro:
-                tag = "  %s[READ-ONLY%s]%s" % (C["r"], "" if t == "file" else ": %s file%s" % (
+                tag = "  %s[READ-ONLY%s]%s" % (C["danger"], "" if t == "file" else ": %s file%s" % (
                     "{:,}".format(ro[p]), "" if ro[p] == 1 else "s"), C["x"])
             print("  %3d  %-10s %-6s %s%s" % (i, hs(sz), t, p, tag))
         if bad:
@@ -3171,9 +3823,9 @@ class Browser(cmd.Cmd):
         for n in notes:
             print("  %s" % n)
         for w in warnings:
-            print("%s  ! %s%s" % (C["r"], w, C["x"]))
+            print("%s  ! %s%s" % (C["danger"], w, C["x"]))
         try:
-            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["r"], phrase, C["x"]))
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
         except (EOFError, KeyboardInterrupt):
             ans = ""
         if ans.strip() != phrase:
@@ -3569,7 +4221,17 @@ class Browser(cmd.Cmd):
                     out[p] = sz
             return out, how
         print("  Includes files under %s - walking %s on disk. Ctrl+C stops." % (hs(self.sc.min_bytes), scope.path()))
-        out, stack, seen, last = {}, [lp(scope.path())], 0, 0
+        out, stack = {}, [lp(scope.path())]
+        job = Job("checking files").start()
+        try:
+            self._walk_sizes(stack, sizes, exclude, out, job)
+        finally:
+            job.close()
+        return out, "disk walk"
+
+    @staticmethod
+    def _walk_sizes(stack, sizes, exclude, out, job):
+        seen = 0
         while stack:
             path = stack.pop()
             try:
@@ -3593,12 +4255,7 @@ class Browser(cmd.Cmd):
                                 out[p] = st.st_size
                     except OSError:
                         pass
-            if time.time() - last > 0.25:
-                last = time.time()
-                sys.stdout.write("\r  %s files checked, %d same size" % ("{:,}".format(seen), len(out)))
-                sys.stdout.flush()
-        sys.stdout.write("\r" + " " * 70 + "\r")
-        return out, "disk walk"
+            job.set(seen, disp(path), "%d same size" % len(out))
 
     def _find_copies(self, targets, scope):
         """targets: [{'path','size','quick','sha256'(may be None)}] -> {target index: [copy paths]}."""
@@ -3607,10 +4264,10 @@ class Browser(cmd.Cmd):
         print("  %d other file(s) with a matching size in %s (%s)" % (len(cands), scope.path(), how))
         found = {}
         qcache, fcache = {}, {}
+        job = Job("comparing", total=len(cands)).start()
         try:
             for n, (p, sz) in enumerate(sorted(cands.items()), 1):
-                sys.stdout.write("\r  comparing %d/%d %s" % (n, len(cands), os.path.basename(p)[:50].ljust(50)))
-                sys.stdout.flush()
+                job.set(n, os.path.basename(p))
                 for ti, t in enumerate(targets):
                     if t["size"] != sz:
                         continue
@@ -3627,16 +4284,16 @@ class Browser(cmd.Cmd):
                             continue
                         try:
                             if os.path.exists(lp(t["path"])) and os.path.samefile(lp(p), lp(t["path"])):
-                                print("\r  (%s is the same file via a hard link - left out)" % p)
+                                job.say("  (%s is the same file via a hard link - left out)" % p)
                                 continue
                         except OSError:
                             pass
                         found.setdefault(ti, []).append(p)
                     except OSError as ex:
-                        print("\r  could not read %s (%s)" % (p, ex))
+                        job.say("  could not read %s (%s)" % (p, ex))
                         break
         finally:
-            sys.stdout.write("\r" + " " * 70 + "\r")
+            job.close()
         return found
 
     def _copy_rows(self, paths, size):
@@ -3882,18 +4539,18 @@ class Browser(cmd.Cmd):
     def _meta_filter(self, rows, filters):
         desc = "  ".join(("%s%s%s" % (name, op, val)) if keys else '"%s"' % val for keys, op, val, name in filters)
         print("Reading metadata of %d file(s) for: %s   (Ctrl+C stops and keeps what was found)" % (len(rows), desc))
-        kept, last = [], 0
+        kept = []
+        job = Job("reading", total=len(rows)).start()
         try:
             for i, b in enumerate(rows, 1):
-                if time.time() - last > 0.25:
-                    last = time.time()
-                    sys.stdout.write("\r  %d/%d  %d match  %s" % (i, len(rows), len(kept), os.path.basename(b[2])[:40].ljust(40)))
-                    sys.stdout.flush()
+                job.set(i, os.path.basename(b[2]), "%d match" % len(kept))
                 if meta_matches(self._meta_for(b[2]), filters):
                     kept.append(b)
         except KeyboardInterrupt:
-            print("\n  %sStopped early - results are partial.%s" % (C["y"], C["x"]))
-        sys.stdout.write("\r" + " " * 90 + "\r")
+            job.close()
+            print("  %s %sStopped early - results are partial.%s" % (T.mark("warn"), C["y"], C["x"]))
+        finally:
+            job.close()
         self._meta_save()
         return kept
 
@@ -4015,13 +4672,11 @@ class Browser(cmd.Cmd):
         if terms:
             print("Searching inside %d document(s) for %s ... (Ctrl+C stops and shows what was found so far)"
                   % (len(rows), " + ".join('"%s"' % t for t in terms)))
-            hits, last = [], 0
+            hits = []
+            job = Job("searching", total=len(rows)).start()
             try:
                 for i, b in enumerate(rows, 1):
-                    if time.time() - last > 0.25:
-                        last = time.time()
-                        sys.stdout.write("\r  %d/%d  %d found  %s" % (i, len(rows), len(hits), os.path.basename(b[2])[:40].ljust(40)))
-                        sys.stdout.flush()
+                    job.set(i, os.path.basename(b[2]), "%d found" % len(hits))
                     text, why = doc_text(b[2], b[0])
                     if text is None:
                         unread.append((b[2], why))
@@ -4041,7 +4696,8 @@ class Browser(cmd.Cmd):
                         snippets[b[2]] = re.sub(r"\s+", " ", "".join(c if c.isprintable() else " " for c in snip)).strip()
             except KeyboardInterrupt:
                 stopped = True
-            sys.stdout.write("\r" + " " * 90 + "\r")
+            finally:
+                job.close()
             rows = hits
         by = {}
         for sz, mt, p in rows:
@@ -4184,7 +4840,8 @@ class Browser(cmd.Cmd):
         print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s> | open <#> | show <#>"
               % (C["b"], C["x"]))
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
-        print("          version | quit       (help <command> for details)")
+        print("          theme | version | quit       (help <command> for details%s)"
+              % (", Tab completes commands, folders and drives" if T.tab else ""))
         print("%sScanning is read-only. delete/move always show the list and need a typed confirmation.%s" % (C["d"], C["x"]))
 
 
@@ -4364,11 +5021,34 @@ def open_scan(path, load, min_mb):
         return root, sc, cp
     if load:
         print("No saved scan of %s yet - scanning now." % norm_root(path))
-    print("Scanning %s  (read-only, Ctrl+C to stop)" % norm_root(path))
     sc = Scanner(path, 10 if min_mb is None else min_mb)
+    print(scan_header(sc))
     root = sc.scan()
+    print(sc.done_line())
     save_cache(cp, root, sc)
     return root, sc, cp
+
+
+def drive_kind(path):
+    """'local disk', 'USB/removable', 'network'... for the drive holding path ('' when unknown)."""
+    if not IS_WIN:
+        return ""
+    try:
+        import ctypes
+        d = os.path.splitdrive(os.path.abspath(path))[0]
+        if d.startswith("\\\\"):
+            return "network"
+        return DRIVE_KINDS.get(ctypes.windll.kernel32.GetDriveTypeW(d + "\\"), "")
+    except Exception:
+        return ""
+
+
+def scan_header(sc):
+    """Header line: ▸ C:  local disk · 238.4 GB used  (read-only, Ctrl+C to stop)"""
+    dot = " %s " % T.g("dot")
+    bits = [x for x in (drive_kind(sc.root), "%s used" % hs(sc.target) if sc.target else "") if x]
+    return "%s %s  %s%s" % (T.c("brand.1", T.g("bullet")), T.c("eyes", sc.root), T.c("meta", dot.join(bits) + "  ")
+                            if bits else "", T.c("meta", "(read-only, Ctrl+C to stop)"))
 
 
 def main():
@@ -4377,13 +5057,28 @@ def main():
     ap.add_argument("--load", action="store_true", help="reuse the last saved scan instead of rescanning")
     ap.add_argument("--min", type=float, default=None, help="index files >= this many MB (default 10)")
     ap.add_argument("--version", "-v", "-V", action="store_true", help="show the version and exit")
-    a = ap.parse_args()
+    look = ap.add_argument_group("look and feel")
+    look.add_argument("--plain", action="store_true", help="no colour, no animation, no splash, plain ASCII text")
+    look.add_argument("--no-splash", action="store_true", help="skip the start-up animation")
+    look.add_argument("--glyphs", choices=("unicode", "ascii"), help="force Dee's Unicode or ASCII look")
+    look.add_argument("--fancy", action="store_true",
+                      help="animate even when a screen reader is running (it is off by default then)")
+    look.add_argument("--tab", dest="tab", action="store_true", default=None, help="turn Tab completion on")
+    look.add_argument("--no-tab", dest="tab", action="store_false", help="turn Tab completion off")
+    look.add_argument("--theme-test", action="store_true", help="show colours, glyphs and every Dee state, then exit")
+    # DSIZE_OPTIONS keeps look-and-feel flags for double-click starts, e.g.  setx DSIZE_OPTIONS "--plain"
+    extra = os.environ.get("DSIZE_OPTIONS", "").split()
+    a = ap.parse_args(extra + sys.argv[1:])
+    T.setup(plain=a.plain, glyphs=a.glyphs, splash=not a.no_splash, fancy=a.fancy, tab=a.tab)
     if a.version:
         print(version_text())
         return
+    if a.theme_test:
+        T.test_screen()
+        return
 
     sys.setrecursionlimit(10000)
-    print("%sdsize %s%s - disk space auditor" % (C["b"], VERSION, C["x"]))
+    T.show_splash()
     if IS_WIN:
         try:
             import ctypes
@@ -4397,7 +5092,6 @@ def main():
         try:
             opened.append(open_scan(p, load, a.min))
         except KeyboardInterrupt:
-            print("\nStopped.")
             break
     if not opened:
         return

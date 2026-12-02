@@ -1,5 +1,5 @@
-dsize 1.9.1 - portable disk auditor for Windows
-===============================================
+dsize 1.10 - portable disk auditor for Windows
+==============================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
@@ -24,6 +24,25 @@ START
     dsize C:\ --load             reopen the last scan without rescanning
     dsize C:\ --min 5            index files >= 5 MB (default 10)
     dsize --version              show the version (or type  version  inside dsize)
+    dsize --theme-test           check colours, glyphs and Dee in this window
+
+LOOK AND FEEL (new in 1.10)
+  dsize starts with a short DSIZE animation (any key skips it), and Dee the
+  robot vacuum cleans the progress bar while a scan runs. It adapts itself:
+    Windows Terminal       full colour, Unicode Dee (◕‿◕), animation
+    classic console        colour, ASCII Dee (o_o)  (--glyphs unicode to try Unicode)
+    screen reader running  colour only, no animation, results start with
+                           "Done:" / "Warning:" / "Error:", no Tab completion
+  Options (add after dsize, or keep them in DSIZE_OPTIONS, see below):
+    --plain        no colour, no animation, plain text
+    --no-splash    skip the start-up animation
+    --glyphs ascii / --glyphs unicode
+    --fancy        animate even with a screen reader
+    --tab / --no-tab   Tab completion on/off
+  To keep an option for double-click starts, run once in Command Prompt:
+    setx DSIZE_OPTIONS "--no-splash"       (setx DSIZE_OPTIONS "" to clear)
+  Tab completes commands, folder names (cd Prog<Tab>), paths and drive letters.
+  Inside dsize, type  theme  to see what this window supports.
 
 Inside dsize type  help . Main commands:
   drives        list connected drives again
