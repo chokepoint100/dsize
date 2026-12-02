@@ -25,6 +25,7 @@ Fixes from the first Windows test of 1.9 (run by Chokepoint Labs on 2026-12-01).
 - Tested on Linux with Python 3.11, 3.12 and 3.13: 34 tests pass (3 Windows-only tests skipped). New tests: read-only delete/move phrases, PDF fixtures in `tests/fixtures/pdf` (reportlab, Chromium, pypdf RC4/AES-128/AES-256/password, object stream, scanned, fonts without map), AES known-answer vectors, and a fuzz test with damaged PDFs.
 - Still not searchable (needs OCR or a password, not possible with stdlib only): scanned PDFs and PDFs that need a password to open.
 - `docs/windows-retest-1.9.1.md`: a short Windows retest for these fixes.
+- **Confirmed on Windows by Chokepoint Labs on 2026-12-02**: version (Command Prompt and inside dsize), folder path at the drive prompt, PDF word search on his PDFs, and every read-only delete/move check passed. The PowerShell check was typed as `\dsize`/`/dsize` instead of `.\dsize` (PowerShell's rule, not a dsize bug); the README now spells out the dot. Not tested (no sample file): the list of unsearchable PDFs. Results: `docs/windows-test-1.9.1-results.md`.
 - Multi-threaded scanning (asked for in the same test) is planned for 1.11, not this release.
 
 ## [1.9] - 2026-11-29

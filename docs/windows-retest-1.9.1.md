@@ -9,7 +9,7 @@ Mark each line `[OK]` or `[X]`, and paste the error text or a screenshot for any
 ## 1. Version
 
 - [ ] Open **Command Prompt** (not PowerShell) in the dsize folder: click the folder's address bar in Explorer, type `cmd`, press Enter. Type `dsize --version`. It prints `dsize 1.9.1`, the Python version and the path of dsize.py.
-- [ ] In **PowerShell** in the same folder, `.\dsize --version` prints the same. (Plain `dsize --version` doesn't work in PowerShell. That's a PowerShell rule, not a dsize bug.)
+- [ ] In **PowerShell** in the same folder, type `.\dsize --version` (dot, backslash, dsize: the dot matters, `\dsize` or `/dsize` won't work). It prints the same. (Plain `dsize --version` doesn't work in PowerShell. That's a PowerShell rule, not a dsize bug.)
 - [ ] Double-click `dsize-admin.cmd`. At the drive prompt type `version`. It prints the version and asks again. Inside dsize after a scan, `version` works too.
 
 ## 2. Folder path at the drive prompt

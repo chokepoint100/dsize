@@ -60,7 +60,7 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
   - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Automated tests pass on Linux (Python 3.11, 3.12, 3.13). 1.9 was tested on Windows by Chokepoint Labs on 2026-12-01: all passed except --version (PowerShell), PDF search and read-only delete, fixed in 1.9.1. Retest: `docs/windows-retest-1.9.1.md`.
+- Automated tests pass on Linux (Python 3.11, 3.12, 3.13). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). Still untested on Windows: the unsearchable-PDF list, and the automated tests.
 
 ## Backlog
 - Duplicate-file finder (size → partial hash → full hash)
