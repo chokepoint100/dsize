@@ -16,7 +16,9 @@ START
   If a drive was scanned before, you can reuse that scan instead of waiting.
 
   From a terminal in this folder you can skip the list
-  (in PowerShell type .\dsize instead of dsize, e.g.  .\dsize --version):
+  In PowerShell, start with a dot and a backslash:  .\dsize --version
+  (dot, backslash, dsize). Without the dot PowerShell says "not recognized".
+  Command Prompt (cmd) needs no dot:  dsize --version
     dsize D:\                    scan one drive or folder
     dsize C:\ E:\                scan several
     dsize C:\ --load             reopen the last scan without rescanning
