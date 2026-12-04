@@ -575,6 +575,20 @@ class TestTheme(Base):
             self.assertFalse(dsize.T.unicode)              # the remembered ascii comes back
             self.assertFalse(dsize.T.animate)              # and the remembered anim off
 
+    def test_admin_relaunch(self):
+        prog, params, folder = dsize.admin_command([r"C:\My Stuff"])
+        self.assertIn('"C:\\My Stuff"', params)                 # paths with spaces stay one argument
+        self.assertTrue(prog.endswith("dsize.cmd") or "dsize.py" in params)
+        b = self.browser()
+        with mock.patch.object(dsize, "is_elevated", lambda: False), \
+                mock.patch.object(dsize, "run_as_admin", lambda paths: (True, "opening " + paths[0])) as _:
+            out = self.run_cmd(b, "admin")
+        self.assertIn("opening " + b.sc.root, out)
+        with mock.patch.object(dsize, "is_elevated", lambda: True):
+            self.assertIn("already runs as Administrator", self.run_cmd(b, "admin"))
+        if not dsize.IS_WIN:
+            self.assertFalse(dsize.run_as_admin(["/"])[0])
+
     def test_faces_and_bar_widths(self):
         for uni in (True, False):
             t = self.colour_on(uni)
