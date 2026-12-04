@@ -508,23 +508,48 @@ class TestTheme(Base):
         t = dsize.T.setup(plain=True, stream=Tty())
         self.assertEqual((t.color, t.unicode, t.animate, t.faces), ("none", False, False, False))
 
-    def test_screen_reader_turns_motion_off(self):
+    def test_screen_reader_keeps_motion_on(self):
+        """1.10.1: a screen reader no longer turns animation, faces or Tab off (the user's choice)."""
         class Tty(io.StringIO):
             encoding = "utf-8"
 
             def isatty(self):
                 return True
         with mock.patch.object(dsize.Theme, "screen_reader", staticmethod(lambda: True)), \
-                mock.patch.object(dsize.Theme, "_enable_vt", staticmethod(lambda: True)):
+                mock.patch.object(dsize.Theme, "_enable_vt", staticmethod(lambda: True)), \
+                mock.patch.object(dsize.sys.stdin, "isatty", lambda: True):
             t = dsize.T.setup(stream=Tty())
-            self.assertFalse(t.animate)
-            self.assertFalse(t.faces)
-            self.assertFalse(t.tab)
-            self.assertNotEqual(t.color, "none")          # colour stays
-            t = dsize.T.setup(stream=Tty(), fancy=True, tab=True)
+            self.assertTrue(t.reader)
             self.assertTrue(t.animate)
             self.assertTrue(t.faces)
+            self.assertTrue(t.splash)
             self.assertTrue(t.tab)
+            t = dsize.T.setup(stream=Tty(), anim=False)
+            self.assertFalse(t.animate)
+            self.assertFalse(t.splash)
+            self.assertTrue(t.faces)
+
+    def test_anim_command_switches_motion(self):
+        class Tty(io.StringIO):
+            encoding = "utf-8"
+
+            def isatty(self):
+                return True
+        b = self.browser()
+        with mock.patch.object(dsize.Theme, "_enable_vt", staticmethod(lambda: True)):
+            dsize.T.setup(stream=Tty())
+        self.assertTrue(dsize.T.animate)
+        self.run_cmd(b, "anim off")
+        self.assertFalse(dsize.T.animate)
+        self.assertEqual(dsize.Job("x").mode, "line")
+        self.run_cmd(b, "anim")
+        self.assertTrue(dsize.T.animate)
+        self.run_cmd(b, "glyphs ascii")
+        self.assertFalse(dsize.T.unicode)
+        dsize.T.setup(stream=io.StringIO())          # piped: animation can't be turned on
+        out = self.run_cmd(b, "anim on")
+        self.assertIn("can't run here", out)
+        self.assertFalse(dsize.T.animate)
 
     def test_faces_and_bar_widths(self):
         for uni in (True, False):

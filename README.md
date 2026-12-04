@@ -47,12 +47,13 @@ dsize draws through one theme: a teal-to-blue palette, and Dee, a small robot va
 
 | Situation | What you get |
 |---|---|
-| Windows Terminal | 24-bit colour, Unicode Dee, start-up animation |
+| Windows Terminal (also cmd/PowerShell opened in it by Windows 11) | 24-bit colour, Unicode Dee, start-up animation |
 | Classic console (conhost) | colour, ASCII Dee `(o_o)` (use `--glyphs unicode` if your font has ◔◑◕) |
-| Screen reader running | colour only: no animation, no faces (lines start with "Done:"), no Tab; `--fancy` / `--tab` turn them on |
 | Piped, `NO_COLOR`, or `--plain` | plain text, no colour, no motion |
 
-Options: `--plain`, `--no-splash`, `--glyphs unicode\|ascii`, `--fancy`, `--tab` / `--no-tab`, `--theme-test`. Set `DSIZE_OPTIONS` (for example `setx DSIZE_OPTIONS "--no-splash"`) to keep options for double-click starts. Delete/move confirmations never animate: they stay plain bold red.
+Inside dsize, `anim on` / `anim off` and `glyphs unicode` / `glyphs ascii` change this for the session.
+
+Options: `--plain`, `--no-splash`, `--anim` / `--no-anim`, `--glyphs unicode\|ascii`, `--tab` / `--no-tab`, `--theme-test`. Set `DSIZE_OPTIONS` (for example `setx DSIZE_OPTIONS "--no-splash"`) to keep options for double-click starts. Delete/move confirmations never animate: they stay plain bold red.
 
 Tab completes commands, folder names, paths and drive letters. On Windows it needs `pyreadline3`, which the portable zip includes; dsize.py itself stays standard-library only.
 
