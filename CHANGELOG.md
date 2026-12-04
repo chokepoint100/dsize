@@ -12,17 +12,20 @@ Fixes from the first Windows test of 1.10 (Chokepoint Labs, 2026-12-04): no anim
 
 ### Changed
 - **Animation is on by default, also when a screen reader is running.** 1.10 turned animation, the splash, Dee's faces and Tab completion off whenever Windows reported a screen reader, so on Chokepoint Labs' PC nothing moved. They now stay on, as he asked; `--plain` or `--no-anim` still turn them off.
-- New in-app switches, for the current session:
+- **Unicode is the default look in every console**, including the classic one (Chokepoint Labs' console shows ◔◑◕ fine). So the full look from `--fancy --glyphs unicode` is now what you get with no options.
+- New in-app switches, **remembered between sessions** in `%LOCALAPPDATA%\dsize\settings.json`:
   - `anim on`, `anim off`, or just `anim` to flip it. With animation off, progress is one plain line and results still end with Dee's verdict.
   - `glyphs unicode` / `glyphs ascii` to switch Dee's look without restarting.
+  - `plain on` / `plain off` (or `plain` to flip): no colour, no animation, ASCII, results start with "Done:". `plain off` brings back your remembered look.
+  - Options typed on the command line win over the remembered ones for that run.
 - New start options `--anim` / `--no-anim`. `--fancy` from 1.10 still works and means `--anim`.
-- The splash now also plays with the ASCII look (the block letters show in the classic console's fonts; only Dee's round eyes don't).
+- The splash also plays with the ASCII look.
 
 ### Fixed
 - **Windows Terminal was taken for the classic console** when Windows 11 opens cmd or PowerShell in Windows Terminal as the default terminal (the tab title shows `C:\Windows\System32\cmd.exe`). That window has no `WT_SESSION` variable, so 1.10 chose 256 colours and ASCII Dee. dsize now also checks the console window itself (Windows Terminal's hidden `PseudoConsoleWindow`) and uses 24-bit colour and the round eyes there.
 
 ### Notes
-- Tested on Linux with Python 3.9 and 3.13: 47 tests pass (3 Windows-only skipped). Changed test: a screen reader keeps motion on. New test: `anim off/on`, `glyphs ascii`, and `anim on` refused when output is piped. Checked in a pseudo-terminal: the ASCII splash, and `anim off` / `rescan` / `anim` / `glyphs unicode` in one session.
+- Tested on Linux with Python 3.9 and 3.13: 48 tests pass (3 Windows-only skipped). Changed test: a screen reader keeps motion on. New tests: `anim off/on`, `glyphs ascii`, `anim on` refused when output is piped; Unicode by default in a classic console; settings remembered; `plain on/off` restores the remembered look. Checked in a pseudo-terminal: the ASCII splash, `anim off` / `rescan` / `anim` / `glyphs` / `plain on` / `plain off` in one session, and the saved look on the next start.
 - Not yet run on Windows: the Windows Terminal detection. `docs/windows-retest-1.10.1.md` covers it.
 
 ## [1.10] - 2026-12-02

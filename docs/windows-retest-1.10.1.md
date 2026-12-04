@@ -8,8 +8,8 @@ Mark each line `[OK]` or `[X]`, and paste what you saw for anything that fails.
 
 ## 1. Detection
 
-- [ ] In the same kind of window as your screenshot (cmd in Windows Terminal), run `dsize --theme-test` with no extra options. The top lines now say colour `true`, glyphs `unicode` ("Windows Terminal"), animation `on`, Tab `on`. Screen reader still says `detected`, but nothing is switched off. Paste the 6 lines.
-- [ ] Dee's faces show round eyes `(◕‿◕)✓`, not boxes. The short demo runs and the big DSIZE splash plays at the end.
+- [ ] In the same kind of window as your screenshots, run `dsize --theme-test` with no extra options. It looks like your `--fancy --glyphs unicode` screenshot: glyphs `unicode`, animation `on`, Tab `on`, and colour `true` (or `256`). Screen reader still says `detected`, but nothing is switched off. Paste the 6 lines.
+- [ ] Dee's faces show round eyes `(◕‿◕)✓`. The short demo runs and the big DSIZE splash plays at the end.
 
 ## 2. Splash and scan (from the 1.10 test, parts 2 and 3)
 
@@ -17,12 +17,13 @@ Mark each line `[OK]` or `[X]`, and paste what you saw for anything that fails.
 - [ ] Scan C:. Dee moves along the bar with eyes filling, and the line underneath shows files per second and the current folder. The scan ends with `(◕‿◕)✓ spotless` or `(◔_◔)! done ... unreadable`.
 - [ ] `rescan`, then Ctrl+C half-way: `scan stopped - nothing was saved`, the cursor is visible, dsize keeps running.
 
-## 3. Switching inside dsize (new)
+## 3. Switching inside dsize (new, remembered)
 
 - [ ] `anim off`, then `rescan`. Progress is one plain line with no moving Dee, and the scan still ends with Dee's verdict.
-- [ ] `anim on` (or just `anim`), then `rescan`. Dee moves again.
+- [ ] `quit` and start dsize again: no splash, still no animation (it remembered). Then `anim on` (or just `anim`) and `rescan`: Dee moves again.
 - [ ] `glyphs ascii` changes Dee to `(o_o)`, and `glyphs unicode` changes it back.
-- [ ] `dsize --no-anim`: no splash and no moving Dee from the start.
+- [ ] `plain on`: the prompt and lists lose their colour, bars become `#`. `quit`, start again: still plain. `plain off`: colours and animation are back.
+- [ ] `dsize --no-anim`: no animation for that run only, even though `anim` is on.
 
 ## 4. Tab completion (from the 1.10 test, part 5)
 

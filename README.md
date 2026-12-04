@@ -48,10 +48,10 @@ dsize draws through one theme: a teal-to-blue palette, and Dee, a small robot va
 | Situation | What you get |
 |---|---|
 | Windows Terminal (also cmd/PowerShell opened in it by Windows 11) | 24-bit colour, Unicode Dee, start-up animation |
-| Classic console (conhost) | colour, ASCII Dee `(o_o)` (use `--glyphs unicode` if your font has ◔◑◕) |
+| Classic console (conhost) | 256 colours, Unicode Dee, start-up animation |
 | Piped, `NO_COLOR`, or `--plain` | plain text, no colour, no motion |
 
-Inside dsize, `anim on` / `anim off` and `glyphs unicode` / `glyphs ascii` change this for the session.
+Inside dsize, `anim on|off`, `glyphs unicode|ascii` and `plain on|off` change the look, and dsize remembers your choice next time (`%LOCALAPPDATA%\dsize\settings.json`).
 
 Options: `--plain`, `--no-splash`, `--anim` / `--no-anim`, `--glyphs unicode\|ascii`, `--tab` / `--no-tab`, `--theme-test`. Set `DSIZE_OPTIONS` (for example `setx DSIZE_OPTIONS "--no-splash"`) to keep options for double-click starts. Delete/move confirmations never animate: they stay plain bold red.
 

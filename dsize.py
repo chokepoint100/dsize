@@ -168,7 +168,7 @@ class Theme(object):
     }
 
     def __init__(self):
-        self.color, self.unicode, self.animate, self.faces = "none", False, False, False
+        self.color, self.unicode, self.animate, self.faces, self.plain = "none", False, False, False, False
         self.splash, self.tab, self.reader, self.vt, self.tty = False, False, False, False, False
         self.why = {}
 
@@ -226,6 +226,7 @@ class Theme(object):
 
     def setup(self, plain=False, glyphs=None, splash=True, fancy=False, tab=None, stream=None, anim=None):
         stream = stream or sys.stdout
+        self.stream = stream
         env = os.environ
         try:
             self.tty = bool(stream.isatty())
@@ -238,7 +239,7 @@ class Theme(object):
         why = {}
         if plain or not self.tty or no_color or not self.vt:
             self.color = "none"
-            why["color"] = ("--plain" if plain else "output is not a console" if not self.tty
+            why["color"] = ("plain mode" if plain else "output is not a console" if not self.tty
                             else "NO_COLOR is set" if no_color else "this console does not accept colour codes")
         elif wt or env.get("COLORTERM", "").lower() in ("truecolor", "24bit") \
                 or env.get("TERM_PROGRAM") in ("vscode", "iTerm.app", "WezTerm"):
@@ -253,17 +254,19 @@ class Theme(object):
             can_encode = True
         except (LookupError, UnicodeError):
             can_encode = False
-        if glyphs in ("unicode", "ascii"):
-            self.unicode, why["glyphs"] = glyphs == "unicode" and can_encode, "--glyphs %s" % glyphs
-        elif plain or not self.tty:
-            self.unicode, why["glyphs"] = False, "--plain" if plain else "output is not a console"
+        if plain:
+            self.unicode, why["glyphs"] = False, "plain mode"
+        elif glyphs in ("unicode", "ascii"):
+            self.unicode, why["glyphs"] = glyphs == "unicode" and can_encode, "glyphs %s" % glyphs
+        elif not self.tty:
+            self.unicode, why["glyphs"] = False, "output is not a console"
         elif not can_encode:
             self.unicode, why["glyphs"] = False, "output encoding %s has no room for them" % enc
-        elif IS_WIN and not (wt or env.get("TERM_PROGRAM")):
-            self.unicode, why["glyphs"] = False, "classic Windows console (its fonts show boxes) - try --glyphs unicode"
         else:
-            self.unicode, why["glyphs"] = True, "Windows Terminal" if wt else "terminal"
+            # 1.10.1: Unicode is the default everywhere (Chokepoint Labs' choice); 'glyphs ascii' if a font shows boxes
+            self.unicode, why["glyphs"] = True, "default (type  glyphs ascii  in dsize if you see boxes)"
         # 1.10.1: animation, faces and Tab are on by default, also when a screen reader runs (Chokepoint Labs' choice).
+        self.plain = bool(plain)
         self.motion_ok = self.tty and self.vt and not plain and not no_color
         if fancy and anim is None:
             anim = True
@@ -758,6 +761,32 @@ def data_dir():
     d = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "dsize")
     os.makedirs(d, exist_ok=True)
     return d
+
+
+SETTINGS_KEYS = ("anim", "glyphs", "plain")      # the look chosen with anim / glyphs / plain inside dsize
+
+
+def load_settings():
+    """{'anim': bool, 'glyphs': 'unicode'|'ascii', 'plain': bool} saved by earlier sessions ({} if none)."""
+    try:
+        with open(os.path.join(data_dir(), "settings.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        return {k: d[k] for k in SETTINGS_KEYS if k in d} if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_setting(key, value):
+    d = load_settings()
+    d[key] = value
+    try:
+        p = os.path.join(data_dir(), "settings.json")
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=1)
+        os.replace(p + ".tmp", p)
+        return True
+    except OSError:
+        return False
 
 
 _elevated = None
@@ -3338,8 +3367,7 @@ class Browser(cmd.Cmd):
         return [n for n in self.completenames(text) if n not in ("EOF",)]
 
     def do_anim(self, arg):
-        """anim [on|off]    turn Dee's animation on or off for this session (no argument: switch it)
-                 Keep a choice for every start:  setx DSIZE_OPTIONS "--no-anim"   (or "" to clear)"""
+        """anim [on|off]    turn Dee's animation on or off (no argument: switch it). Remembered for next time."""
         a = arg.strip().lower()
         if a in ("on", "yes", "1"):
             want = True
@@ -3350,7 +3378,11 @@ class Browser(cmd.Cmd):
         else:
             print("Use:  anim on   or   anim off")
             return
+        if T.plain and want:
+            print("Plain mode is on. Type  plain off  first.")
+            return
         got = T.set_animate(want, "anim %s" % ("on" if want else "off"))
+        save_setting("anim", want)
         if want and not got:
             print("Animation can't run here (%s)." % T.why.get("animate", ""))
             return
@@ -3360,15 +3392,39 @@ class Browser(cmd.Cmd):
             print("  Animation off: progress is one plain line, results still show Dee's verdict.")
 
     def do_glyphs(self, arg):
-        """glyphs [unicode|ascii]   switch Dee's look: round eyes (◕‿◕) or ASCII (o_o) for this session"""
+        """glyphs [unicode|ascii]   Dee's look: round eyes (◕‿◕) or ASCII (o_o). Remembered for next time."""
         a = arg.strip().lower()
         if a not in ("unicode", "ascii"):
             print("Now: %s.  Use:  glyphs unicode   or   glyphs ascii" % ("unicode" if T.unicode else "ascii"))
             return
+        if T.plain:
+            print("Plain mode is on. Type  plain off  first.")
+            return
         T.unicode = a == "unicode"
         T.why["glyphs"] = "glyphs %s" % a
-        print("  %s %s glyphs. If you see boxes instead of %s, type  glyphs ascii" % (
-            T.face("done"), a.capitalize(), "◔ ◑ ◕" if T.unicode else "round eyes"))
+        save_setting("glyphs", a)
+        if T.unicode:
+            print("  %s Unicode look. If you see boxes instead of ◔ ◑ ◕, type  glyphs ascii" % T.face("done"))
+        else:
+            print("  %s ASCII look.  glyphs unicode  brings the round eyes back." % T.face("done"))
+
+    def do_plain(self, arg):
+        """plain [on|off]   plain text: no colour, no animation, ASCII, results start with Done:/Warning:
+                 (no argument: switch it). Remembered for next time; plain off brings back your look."""
+        a = arg.strip().lower()
+        want = True if a in ("on", "yes", "1") else False if a in ("off", "no", "0") else (not T.plain) if not a else None
+        if want is None:
+            print("Use:  plain on   or   plain off")
+            return
+        st = load_settings()
+        save_setting("plain", want)
+        T.setup(plain=want, glyphs=st.get("glyphs"), anim=st.get("anim"), tab=T.tab, splash=False,
+                stream=getattr(T, "stream", None))
+        self.set_prompt()
+        if want:
+            print("Plain mode on: no colour, no animation, plain ASCII text.  plain off  brings the look back.")
+        else:
+            print("  %s Plain mode off: colours%s are back." % (T.face("done"), " and animation" if T.animate else ""))
 
     def do_theme(self, arg):
         """theme        show the colours, glyphs and Dee faces this console gets (same as dsize --theme-test)"""
@@ -4899,7 +4955,9 @@ class Browser(cmd.Cmd):
         print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s> | open <#> | show <#>"
               % (C["b"], C["x"]))
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
-        print("          anim [on|off] | glyphs [unicode|ascii] | theme | version | quit       (help <command> for details%s)"
+        print("%sLook    %s  anim [on|off] | glyphs [unicode|ascii] | plain [on|off] | theme   (remembered between sessions)"
+              % (C["b"], C["x"]))
+        print("          version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
         print("%sScanning is read-only. delete/move always show the list and need a typed confirmation.%s" % (C["d"], C["x"]))
 
@@ -5131,7 +5189,10 @@ def main():
     # DSIZE_OPTIONS keeps look-and-feel flags for double-click starts, e.g.  setx DSIZE_OPTIONS "--plain"
     extra = os.environ.get("DSIZE_OPTIONS", "").split()
     a = ap.parse_args(extra + sys.argv[1:])
-    T.setup(plain=a.plain, glyphs=a.glyphs, splash=not a.no_splash, fancy=a.fancy, tab=a.tab, anim=a.anim)
+    saved = load_settings()        # anim / glyphs / plain chosen inside dsize earlier; flags on the command line win
+    anim = a.anim if a.anim is not None else True if a.fancy else saved.get("anim")
+    T.setup(plain=a.plain or bool(saved.get("plain")), glyphs=a.glyphs or saved.get("glyphs"),
+            splash=not a.no_splash, tab=a.tab, anim=anim)
     if a.version:
         print(version_text())
         return

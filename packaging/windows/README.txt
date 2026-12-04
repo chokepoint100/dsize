@@ -29,9 +29,11 @@ START
 LOOK AND FEEL (new in 1.10)
   dsize starts with a short DSIZE animation (any key skips it), and Dee the
   robot vacuum cleans the progress bar while a scan runs. It adapts itself:
-    Windows Terminal       full colour, Unicode Dee (◕‿◕), animation
-    classic console        colour, ASCII Dee (o_o)  (--glyphs unicode to try Unicode)
-  Inside dsize:  anim off / anim on / anim (switch)   glyphs unicode / glyphs ascii
+    Default: full colour, Unicode Dee (◕‿◕), animation.
+  Inside dsize (remembered for next time):
+    anim off / anim on / anim        animation off, on, or switch
+    glyphs ascii / glyphs unicode    Dee as (o_o) or (◕‿◕)
+    plain on / plain off / plain     plain text: no colour, no animation
   Options (add after dsize, or keep them in DSIZE_OPTIONS, see below):
     --plain        no colour, no animation, plain text
     --no-splash    skip the start-up animation

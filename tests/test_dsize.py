@@ -551,6 +551,30 @@ class TestTheme(Base):
         self.assertIn("can't run here", out)
         self.assertFalse(dsize.T.animate)
 
+    def test_look_is_remembered_and_plain_toggles(self):
+        class Tty(io.StringIO):
+            encoding = "utf-8"
+
+            def isatty(self):
+                return True
+        b = self.browser()
+        with mock.patch.object(dsize.Theme, "_enable_vt", staticmethod(lambda: True)), \
+                mock.patch.object(dsize.Theme, "_conpty", staticmethod(lambda: False)):
+            t = dsize.T.setup(stream=Tty())
+            self.assertTrue(t.unicode)                     # Unicode by default, also in a classic console
+            self.assertEqual(dsize.load_settings(), {})
+            self.run_cmd(b, "anim off")
+            self.run_cmd(b, "glyphs ascii")
+            self.assertEqual(dsize.load_settings(), {"anim": False, "glyphs": "ascii"})
+            self.run_cmd(b, "plain on")
+            self.assertEqual((dsize.T.color, dsize.T.unicode, dsize.T.animate), ("none", False, False))
+            self.assertTrue(dsize.load_settings()["plain"])
+            self.assertIn("Plain mode is on", self.run_cmd(b, "anim on"))
+            self.run_cmd(b, "plain off")
+            self.assertNotEqual(dsize.T.color, "none")
+            self.assertFalse(dsize.T.unicode)              # the remembered ascii comes back
+            self.assertFalse(dsize.T.animate)              # and the remembered anim off
+
     def test_faces_and_bar_widths(self):
         for uni in (True, False):
             t = self.colour_on(uni)

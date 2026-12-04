@@ -10,6 +10,8 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 - `T.set_animate(on, reason)` (respects `T.motion_ok`: tty + VT + not plain/NO_COLOR); Browser `anim [on|off]` and `glyphs unicode|ascii`. `Live` reads `T.animate` when created, so a switch applies from the next job.
 - `Theme._conpty()`: `GetConsoleWindow` class `PseudoConsoleWindow` = Windows Terminal (defterm hand-off sets no `WT_SESSION`) -> 24-bit colour + Unicode.
 - Flags `--anim/--no-anim` (`--fancy` hidden alias). Splash plays in ASCII mode too (`T.can_splash` = encoding can show box drawing).
+- Unicode glyphs are the default whenever the console can encode them (no more classic-console ASCII default).
+- `load_settings()` / `save_setting()`: `%LOCALAPPDATA%\dsize\settings.json` with `anim`, `glyphs`, `plain`, written by the `anim`, `glyphs` and `plain` commands and applied in `main()` under the command-line flags. `do_plain` re-runs `T.setup` on `T.stream` and refreshes the prompt.
 
 ## New in 1.10 (look and feel)
 - Theme section near the top of dsize.py: `Theme` (single instance `T`), `vis_len`/`fit` (ANSI-aware width), `Live` (live status area: daemon thread redraws ≤10/s when `T.animate`; throttled single `\r` line when not animated; silent when not a tty; `say()` prints above it), `Job(Live)` (count/total line with Dee's eyes), `_key_pressed`/`_drain_keys` (splash skip).
