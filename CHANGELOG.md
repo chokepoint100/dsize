@@ -6,6 +6,25 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.10.1] - 2026-12-04
+
+Fixes from the first Windows test of 1.10 (Chokepoint Labs, 2026-12-04): no animation showed at all.
+
+### Changed
+- **Animation is on by default, also when a screen reader is running.** 1.10 turned animation, the splash, Dee's faces and Tab completion off whenever Windows reported a screen reader, so on Chokepoint Labs' PC nothing moved. They now stay on, as he asked; `--plain` or `--no-anim` still turn them off.
+- New in-app switches, for the current session:
+  - `anim on`, `anim off`, or just `anim` to flip it. With animation off, progress is one plain line and results still end with Dee's verdict.
+  - `glyphs unicode` / `glyphs ascii` to switch Dee's look without restarting.
+- New start options `--anim` / `--no-anim`. `--fancy` from 1.10 still works and means `--anim`.
+- The splash now also plays with the ASCII look (the block letters show in the classic console's fonts; only Dee's round eyes don't).
+
+### Fixed
+- **Windows Terminal was taken for the classic console** when Windows 11 opens cmd or PowerShell in Windows Terminal as the default terminal (the tab title shows `C:\Windows\System32\cmd.exe`). That window has no `WT_SESSION` variable, so 1.10 chose 256 colours and ASCII Dee. dsize now also checks the console window itself (Windows Terminal's hidden `PseudoConsoleWindow`) and uses 24-bit colour and the round eyes there.
+
+### Notes
+- Tested on Linux with Python 3.9 and 3.13: 47 tests pass (3 Windows-only skipped). Changed test: a screen reader keeps motion on. New test: `anim off/on`, `glyphs ascii`, and `anim on` refused when output is piped. Checked in a pseudo-terminal: the ASCII splash, and `anim off` / `rescan` / `anim` / `glyphs unicode` in one session.
+- Not yet run on Windows: the Windows Terminal detection. `docs/windows-retest-1.10.1.md` covers it.
+
 ## [1.10] - 2026-12-02
 
 The look-and-feel release (step 1.10 of the 2.0 plan). No change to scanning results or to the safety rules.
@@ -37,7 +56,7 @@ The look-and-feel release (step 1.10 of the 2.0 plan). No change to scanning res
 - Delete/move/restore confirmations: no Dee, no motion, no gradient. Their warnings and the "Type ... to go ahead" line are now always plain bold red at every colour level.
 
 ### Screen readers
-- When Windows reports a screen reader (Narrator, NVDA, JAWS), dsize keeps colour but turns off animation, the splash, Dee's faces (result lines start with "Done:", "Warning:", "Error:") and Tab completion, because live redraws and pyreadline3's own line editing are noisy or unreadable with a screen reader. `--fancy` and `--tab` turn them back on.
+- (Reverted in 1.10.1: animation now stays on.) When Windows reports a screen reader (Narrator, NVDA, JAWS), dsize keeps colour but turns off animation, the splash, Dee's faces (result lines start with "Done:", "Warning:", "Error:") and Tab completion, because live redraws and pyreadline3's own line editing are noisy or unreadable with a screen reader. `--fancy` and `--tab` turn them back on.
 
 ### Fixed
 - A folder that failed half-way through listing (seen on Linux in `/proc`; possible on a network drive that drops) ended the whole scan with a traceback. It now counts as one unreadable item.

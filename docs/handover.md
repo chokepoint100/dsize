@@ -1,14 +1,20 @@
-# dsize – project handover (v1.10, 2026-12-02)
+# dsize – project handover (v1.10.1, 2026-12-04)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.10.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.10.1.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.10.1 (Windows test fixes)
+- Screen reader no longer changes any default (user's decision 2026-12-04); `T.reader` is only reported by `--theme-test`.
+- `T.set_animate(on, reason)` (respects `T.motion_ok`: tty + VT + not plain/NO_COLOR); Browser `anim [on|off]` and `glyphs unicode|ascii`. `Live` reads `T.animate` when created, so a switch applies from the next job.
+- `Theme._conpty()`: `GetConsoleWindow` class `PseudoConsoleWindow` = Windows Terminal (defterm hand-off sets no `WT_SESSION`) -> 24-bit colour + Unicode.
+- Flags `--anim/--no-anim` (`--fancy` hidden alias). Splash plays in ASCII mode too (`T.can_splash` = encoding can show box drawing).
 
 ## New in 1.10 (look and feel)
 - Theme section near the top of dsize.py: `Theme` (single instance `T`), `vis_len`/`fit` (ANSI-aware width), `Live` (live status area: daemon thread redraws ≤10/s when `T.animate`; throttled single `\r` line when not animated; silent when not a tty; `say()` prints above it), `Job(Live)` (count/total line with Dee's eyes), `_key_pressed`/`_drain_keys` (splash skip).
 - `T.setup(plain, glyphs, splash, fancy, tab, stream)` runs at import (plain defaults) and again in `main()` with the flags. It fills the global `C` dict in place: `b c y g r d x` keep their meaning (c=dee teal, y=warn, g=ok, r=error, d=meta grey) plus `v` (value) and `danger` (always `\033[1;31m`, used only by `_confirm`). Colour off -> every value is "".
-- Detection: tty + VT (`SetConsoleMode` ENABLE_VIRTUAL_TERMINAL_PROCESSING) -> 24-bit if `WT_SESSION`/`COLORTERM`/`TERM_PROGRAM`, else 256 on Windows. Unicode glyphs only in Windows Terminal/VS Code by default. Screen reader: `SystemParametersInfoW(SPI_GETSCREENREADER)` -> no animation, no faces (`T.mark()` returns words), no Tab, unless `--fancy`/`--tab`. `T.why` records the reason for each choice (shown by `--theme-test`).
+- Detection: tty + VT (`SetConsoleMode` ENABLE_VIRTUAL_TERMINAL_PROCESSING) -> 24-bit if `WT_SESSION`/`COLORTERM`/`TERM_PROGRAM`, else 256 on Windows. Unicode glyphs only in Windows Terminal/VS Code by default. Screen reader: `SystemParametersInfoW(SPI_GETSCREENREADER)` (1.10 turned motion/faces/Tab off; 1.10.1 only reports it). `T.mark()` returns words when faces are off (plain/piped). `T.why` records the reason for each choice (shown by `--theme-test`).
 - Scanner: `progress()` only stores `_at` and pokes the Live; `_render(tick)` builds the 2-line bar (drive: `target` known) or the 1-line spinner (folder). `scan()` wraps `_scan()` with the Live and removes `_live`/`_at` before the scan is pickled. `done_line()` = Dee's verdict; `scan_header()` + `drive_kind()` in `open_scan`. `_entries()` turns a mid-listing OSError into one unreadable item.
 - `match`/`mem check` (`_same_size_files` -> `_walk_sizes`, `_find_copies`), `_meta_filter` and `docs contains` use `Job`.
 - Splash: `T.LETTERS` (ANSI Shadow "DSIZE", 35 cols), `splash_frame(x)`, `show_splash()` (12 frames/0.9 s, `\033[6F` redraw, cursor hidden), `one_liner()`.
@@ -71,8 +77,8 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
   - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 46 tests). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 not yet run on Windows: `docs/windows-test-1.10.md`.
-- Keep output screen-reader friendly (live redraws and glyph faces are off when a screen reader runs).
+- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 46 tests). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.1 retest: `docs/windows-retest-1.10.1.md`.
+- Animation stays on with a screen reader (user's choice); `--plain`/`anim off` give screen-reader-friendly output.
 - Next per the 2.0 plan: 1.11 speed (threaded scan, SSD/HDD/network detection shown in the scan header, hash, bench/diskinfo).
 
 ## Backlog

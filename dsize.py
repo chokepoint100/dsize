@@ -35,7 +35,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.10"
+VERSION = "1.10.1"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -114,7 +114,7 @@ C = {}     # colour codes by short name; filled by the theme (T.setup) and blank
 # Everything that colours or animates output goes through the one Theme object T. Detection runs once at start-up:
 #   colour level  true / 256 / 16 / none   (none when piped, NO_COLOR, --plain, or the console refuses VT codes)
 #   glyphs        unicode / ascii           (ascii by default in the classic Windows console, whose fonts lack ◔◑◕)
-#   animate       Dee moves on a side thread (off when piped, NO_COLOR, --plain, or a screen reader is running)
+#   animate       Dee moves on a side thread (off when piped, NO_COLOR, --plain or --no-anim; 'anim on|off' inside)
 # Delete/move confirmations never use the theme's motion or palette: they stay static bold red (C["danger"]).
 _ANSI_RE = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
 
@@ -193,6 +193,24 @@ class Theme(object):
             return False
 
     @staticmethod
+    def _conpty():
+        """True when the console is hosted by Windows Terminal (also when Windows 11 hands a cmd/PowerShell
+        window to it as the default terminal, where WT_SESSION is not set)."""
+        if not IS_WIN:
+            return False
+        try:
+            import ctypes
+            ctypes.windll.kernel32.GetConsoleWindow.restype = ctypes.c_void_p
+            hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+            if not hwnd:
+                return False
+            buf = ctypes.create_unicode_buffer(64)
+            ctypes.windll.user32.GetClassNameW(ctypes.c_void_p(hwnd), buf, 64)
+            return buf.value == "PseudoConsoleWindow"
+        except Exception:
+            return False
+
+    @staticmethod
     def screen_reader():
         """True when Windows says a screen reader (Narrator, NVDA, JAWS...) is running."""
         if not IS_WIN:
@@ -206,7 +224,7 @@ class Theme(object):
             pass
         return False
 
-    def setup(self, plain=False, glyphs=None, splash=True, fancy=False, tab=None, stream=None):
+    def setup(self, plain=False, glyphs=None, splash=True, fancy=False, tab=None, stream=None, anim=None):
         stream = stream or sys.stdout
         env = os.environ
         try:
@@ -216,12 +234,13 @@ class Theme(object):
         self.reader = self.screen_reader()
         no_color = bool(env.get("NO_COLOR"))
         self.vt = self.tty and self._enable_vt()
+        wt = bool(env.get("WT_SESSION")) or (self.tty and self._conpty())
         why = {}
         if plain or not self.tty or no_color or not self.vt:
             self.color = "none"
             why["color"] = ("--plain" if plain else "output is not a console" if not self.tty
                             else "NO_COLOR is set" if no_color else "this console does not accept colour codes")
-        elif env.get("WT_SESSION") or env.get("COLORTERM", "").lower() in ("truecolor", "24bit") \
+        elif wt or env.get("COLORTERM", "").lower() in ("truecolor", "24bit") \
                 or env.get("TERM_PROGRAM") in ("vscode", "iTerm.app", "WezTerm"):
             self.color, why["color"] = "true", "terminal supports 24-bit colour"
         elif IS_WIN or "256" in env.get("TERM", ""):
@@ -240,36 +259,43 @@ class Theme(object):
             self.unicode, why["glyphs"] = False, "--plain" if plain else "output is not a console"
         elif not can_encode:
             self.unicode, why["glyphs"] = False, "output encoding %s has no room for them" % enc
-        elif IS_WIN and not (env.get("WT_SESSION") or env.get("TERM_PROGRAM")):
+        elif IS_WIN and not (wt or env.get("TERM_PROGRAM")):
             self.unicode, why["glyphs"] = False, "classic Windows console (its fonts show boxes) - try --glyphs unicode"
         else:
-            self.unicode, why["glyphs"] = True, "Windows Terminal" if env.get("WT_SESSION") else "terminal"
-        motion_ok = self.tty and self.vt and not plain and not no_color
-        if not motion_ok:
-            self.animate = False
-            why["animate"] = why["color"]
-        elif self.reader and not fancy:
-            self.animate, why["animate"] = False, "a screen reader is running (add --fancy to animate anyway)"
-        else:
-            self.animate, why["animate"] = True, "--fancy" if fancy and self.reader else "interactive console"
-        self.faces = self.tty and not plain and (not self.reader or fancy)
-        why["faces"] = ("on" if self.faces else "--plain" if plain else "output is not a console" if not self.tty
-                        else "screen reader running; add --fancy to show them")
-        self.splash = splash and self.animate and self.unicode
+            self.unicode, why["glyphs"] = True, "Windows Terminal" if wt else "terminal"
+        # 1.10.1: animation, faces and Tab are on by default, also when a screen reader runs (Chokepoint Labs' choice).
+        self.motion_ok = self.tty and self.vt and not plain and not no_color
+        if fancy and anim is None:
+            anim = True
+        self.can_splash = can_encode
+        self.faces = self.tty and not plain
+        why["faces"] = "on" if self.faces else "--plain" if plain else "output is not a console"
+        self.why = why
+        self.set_animate(anim is not False, "--no-anim" if anim is False else
+                         "--anim" if anim else "interactive console")
+        self.splash = splash and self.animate and self.can_splash
         try:
             interactive_in = sys.stdin.isatty()
         except Exception:
             interactive_in = False
         if tab is not None:
             self.tab, why["tab"] = bool(tab), "--tab" if tab else "--no-tab"
-        elif self.reader:
-            self.tab, why["tab"] = False, "a screen reader is running (add --tab to turn it on)"
         else:
             self.tab = interactive_in and self.tty
             why["tab"] = "interactive" if self.tab else "input or output is not a console"
         self.why = why
         self._fill_c()
         return self
+
+    def set_animate(self, on, reason=""):
+        """Turn Dee's motion on or off (start-up flags, or 'anim on|off' inside dsize). Returns the new state."""
+        if on and not self.motion_ok:
+            self.animate = False
+            self.why["animate"] = self.why.get("color", "not possible here")
+        else:
+            self.animate = bool(on)
+            self.why["animate"] = reason or ("on" if on else "off")
+        return self.animate
 
     def _fill_c(self):
         C.clear()
@@ -404,7 +430,7 @@ class Theme(object):
     def show_splash(self, frames=12, seconds=0.9):
         """B-center reveal, about 0.9 s; any key skips to the end. Falls back to one line."""
         out = sys.stdout
-        if not self.splash or term_cols() < 50:
+        if not (self.splash and self.animate) or term_cols() < 50:
             print(self.one_liner() if self.faces else "dsize %s - disk audit %s Chokepoint Labs" % (VERSION, self.g("dot")))
             return
         w = len(self.LETTERS[0])
@@ -3311,6 +3337,39 @@ class Browser(cmd.Cmd):
     def complete_help(self, text, *args):
         return [n for n in self.completenames(text) if n not in ("EOF",)]
 
+    def do_anim(self, arg):
+        """anim [on|off]    turn Dee's animation on or off for this session (no argument: switch it)
+                 Keep a choice for every start:  setx DSIZE_OPTIONS "--no-anim"   (or "" to clear)"""
+        a = arg.strip().lower()
+        if a in ("on", "yes", "1"):
+            want = True
+        elif a in ("off", "no", "0"):
+            want = False
+        elif not a:
+            want = not T.animate
+        else:
+            print("Use:  anim on   or   anim off")
+            return
+        got = T.set_animate(want, "anim %s" % ("on" if want else "off"))
+        if want and not got:
+            print("Animation can't run here (%s)." % T.why.get("animate", ""))
+            return
+        if got:
+            print("  %s Animation on: Dee moves during scans and searches." % T.face("idle"))
+        else:
+            print("  Animation off: progress is one plain line, results still show Dee's verdict.")
+
+    def do_glyphs(self, arg):
+        """glyphs [unicode|ascii]   switch Dee's look: round eyes (◕‿◕) or ASCII (o_o) for this session"""
+        a = arg.strip().lower()
+        if a not in ("unicode", "ascii"):
+            print("Now: %s.  Use:  glyphs unicode   or   glyphs ascii" % ("unicode" if T.unicode else "ascii"))
+            return
+        T.unicode = a == "unicode"
+        T.why["glyphs"] = "glyphs %s" % a
+        print("  %s %s glyphs. If you see boxes instead of %s, type  glyphs ascii" % (
+            T.face("done"), a.capitalize(), "◔ ◑ ◕" if T.unicode else "round eyes"))
+
     def do_theme(self, arg):
         """theme        show the colours, glyphs and Dee faces this console gets (same as dsize --theme-test)"""
         T.test_screen()
@@ -4840,7 +4899,7 @@ class Browser(cmd.Cmd):
         print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s> | open <#> | show <#>"
               % (C["b"], C["x"]))
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
-        print("          theme | version | quit       (help <command> for details%s)"
+        print("          anim [on|off] | glyphs [unicode|ascii] | theme | version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
         print("%sScanning is read-only. delete/move always show the list and need a typed confirmation.%s" % (C["d"], C["x"]))
 
@@ -5061,15 +5120,18 @@ def main():
     look.add_argument("--plain", action="store_true", help="no colour, no animation, no splash, plain ASCII text")
     look.add_argument("--no-splash", action="store_true", help="skip the start-up animation")
     look.add_argument("--glyphs", choices=("unicode", "ascii"), help="force Dee's Unicode or ASCII look")
-    look.add_argument("--fancy", action="store_true",
-                      help="animate even when a screen reader is running (it is off by default then)")
+    look.add_argument("--anim", dest="anim", action="store_true", default=None,
+                      help="animate Dee and the splash (the default in a console)")
+    look.add_argument("--no-anim", dest="anim", action="store_false",
+                      help="no animation (results and colours stay); inside dsize: anim off")
+    look.add_argument("--fancy", action="store_true", help=argparse.SUPPRESS)     # 1.10 name for --anim
     look.add_argument("--tab", dest="tab", action="store_true", default=None, help="turn Tab completion on")
     look.add_argument("--no-tab", dest="tab", action="store_false", help="turn Tab completion off")
     look.add_argument("--theme-test", action="store_true", help="show colours, glyphs and every Dee state, then exit")
     # DSIZE_OPTIONS keeps look-and-feel flags for double-click starts, e.g.  setx DSIZE_OPTIONS "--plain"
     extra = os.environ.get("DSIZE_OPTIONS", "").split()
     a = ap.parse_args(extra + sys.argv[1:])
-    T.setup(plain=a.plain, glyphs=a.glyphs, splash=not a.no_splash, fancy=a.fancy, tab=a.tab)
+    T.setup(plain=a.plain, glyphs=a.glyphs, splash=not a.no_splash, fancy=a.fancy, tab=a.tab, anim=a.anim)
     if a.version:
         print(version_text())
         return
