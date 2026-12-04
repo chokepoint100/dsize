@@ -1,4 +1,4 @@
-dsize 1.10.1 - portable disk auditor for Windows
+dsize 1.10.2 - portable disk auditor for Windows
 ================================================
 
 No install needed. Python 3.11 is included in the "python" folder.
@@ -49,6 +49,7 @@ Inside dsize type  help . Main commands:
   drives        list connected drives again
   drive E       switch to drive E (or: drive 3, drive E:\Photos); add --rescan to rescan
   rescan        scan the current drive again (old scan is kept for diff)
+  admin         open dsize again as Administrator on this drive (complete scan)
   media                  list video, audio and photo files here, biggest first
     media video            only videos (also: music, photos)
     media video 1GB        videos of 1 GB and up

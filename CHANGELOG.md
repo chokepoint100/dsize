@@ -6,6 +6,16 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.10.2] - 2026-12-04
+
+### Added
+- `admin` command: opens dsize again as Administrator on the drive or folder you are looking at (Windows asks for permission through UAC), for a complete scan. It uses the portable `dsize.cmd` when present, otherwise the same Python. The current window stays open. If Windows' permission prompt is cancelled, dsize says so and nothing changes. In an Administrator window it says it already is one.
+- The start-up tip and the "unreadable" hint after a scan now point to `admin`.
+
+### Notes
+- Requested by Chokepoint Labs during the 1.10 Windows test (2026-12-04). That test ran 1.10, not 1.10.1: Tab completion failing there is expected, because 1.10 switched Tab off when a screen reader was detected (`drive` + Tab only looked right because a bare `drive` lists the drives). 1.10.1 turned Tab on; it is still to be confirmed on Windows.
+- Tested on Linux with Python 3.9 and 3.13: 49 tests pass (3 Windows-only skipped). New test: the admin command line keeps paths with spaces together, the command reports success/already-elevated, and it refuses on non-Windows. The UAC prompt itself is untested until the Windows retest.
+
 ## [1.10.1] - 2026-12-04
 
 Fixes from the first Windows test of 1.10 (Chokepoint Labs, 2026-12-04): no animation showed at all.
@@ -26,7 +36,7 @@ Fixes from the first Windows test of 1.10 (Chokepoint Labs, 2026-12-04): no anim
 
 ### Notes
 - Tested on Linux with Python 3.9 and 3.13: 48 tests pass (3 Windows-only skipped). Changed test: a screen reader keeps motion on. New tests: `anim off/on`, `glyphs ascii`, `anim on` refused when output is piped; Unicode by default in a classic console; settings remembered; `plain on/off` restores the remembered look. Checked in a pseudo-terminal: the ASCII splash, `anim off` / `rescan` / `anim` / `glyphs` / `plain on` / `plain off` in one session, and the saved look on the next start.
-- Not yet run on Windows: the Windows Terminal detection. `docs/windows-retest-1.10.1.md` covers it.
+- Not yet run on Windows: the Windows Terminal detection. `docs/windows-retest-1.10.2.md` covers it.
 
 ## [1.10] - 2026-12-02
 

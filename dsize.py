@@ -35,7 +35,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.10.1"
+VERSION = "1.10.2"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -789,6 +789,38 @@ def save_setting(key, value):
         return False
 
 
+def admin_command(paths):
+    """(program, parameters, folder) that start dsize again on `paths`: through the portable dsize.cmd when it
+    sits next to dsize.py, otherwise through this Python."""
+    import subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
+    launcher = os.path.join(here, "dsize.cmd")
+    if os.path.isfile(launcher):
+        return launcher, subprocess.list2cmdline(list(paths)), here
+    args = (["-I"] if sys.flags.isolated else []) + [os.path.abspath(__file__)] + list(paths)
+    return sys.executable, subprocess.list2cmdline(args), here
+
+
+def run_as_admin(paths):
+    """Start dsize elevated (Windows asks through UAC). Returns (ok, message)."""
+    if not IS_WIN:
+        return False, "Administrator mode is a Windows feature. On this system start dsize with sudo instead."
+    prog, params, folder = admin_command(paths)
+    try:
+        import ctypes
+        sh = ctypes.windll.shell32
+        sh.ShellExecuteW.restype = ctypes.c_void_p
+        r = sh.ShellExecuteW(None, "runas", prog, params, folder, 1)
+    except Exception as ex:
+        return False, "Could not start the Administrator window (%s)." % ex
+    r = r or 0
+    if r > 32:
+        return True, "An Administrator window is opening (Windows asks for permission first)."
+    if r == 5:
+        return False, "Windows did not give permission (the request was cancelled). Nothing changed."
+    return False, "Could not start the Administrator window (Windows error %d)." % r
+
+
 _elevated = None
 
 
@@ -1108,7 +1140,7 @@ class Scanner(object):
                                            dot, took)
         if self.errors:
             hint = "" if is_elevated() or not IS_WIN else "\n         " + T.c(
-                "meta", "run as Administrator (dsize-admin.cmd) to read them")
+                "meta", "type  admin  to scan again as Administrator and read them")
             return "  %s done%s%s%s%s unreadable%s" % (T.mark("warn"), dot, summary, dot,
                                                      T.c("warn", "{:,}".format(self.errors)), hint)
         return "  %s spotless%s%s" % (T.mark("done"), dot, summary)
@@ -3426,6 +3458,17 @@ class Browser(cmd.Cmd):
         else:
             print("  %s Plain mode off: colours%s are back." % (T.face("done"), " and animation" if T.animate else ""))
 
+    def do_admin(self, arg):
+        """admin        open dsize again as Administrator (asks Windows for permission) and scan this drive/folder,
+                 for a complete scan. This window stays open: type quit to close it."""
+        if is_elevated():
+            print("  %s This window already runs as Administrator." % T.face("done"))
+            return
+        ok, msg = run_as_admin([self.sc.root])
+        print("  %s %s" % (T.mark("done" if ok else "warn"), msg))
+        if ok:
+            print("  This window stays open. Type  quit  here when you have switched.")
+
     def do_theme(self, arg):
         """theme        show the colours, glyphs and Dee faces this console gets (same as dsize --theme-test)"""
         T.test_screen()
@@ -4957,7 +5000,7 @@ class Browser(cmd.Cmd):
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
         print("%sLook    %s  anim [on|off] | glyphs [unicode|ascii] | plain [on|off] | theme   (remembered between sessions)"
               % (C["b"], C["x"]))
-        print("          version | quit       (help <command> for details%s)"
+        print("          admin (reopen as Administrator) | version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
         print("%sScanning is read-only. delete/move always show the list and need a typed confirmation.%s" % (C["d"], C["x"]))
 
@@ -5206,7 +5249,8 @@ def main():
         try:
             import ctypes
             if not ctypes.windll.shell32.IsUserAnAdmin():
-                print("%sTip: run as Administrator (dsize-admin.cmd) for a complete scan.%s" % (C["y"], C["x"]))
+                print("%sTip: run as Administrator for a complete scan: type  admin  inside dsize, or use dsize-admin.cmd.%s"
+                      % (C["y"], C["x"]))
         except Exception:
             pass
     picks = [(p, a.load) for p in a.path] if a.path else pick_start(a.load)

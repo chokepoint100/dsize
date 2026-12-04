@@ -28,7 +28,7 @@ Run as Administrator for a complete scan.
 
 | Area | Commands |
 |---|---|
-| Drives | `drives`, `drive <#\|letter\|path> [--rescan]`, `rescan` |
+| Drives | `drives`, `drive <#\|letter\|path> [--rescan]`, `rescan`, `admin` (reopen as Administrator) |
 | Navigate | `ls [n]`, `cd <#\|#,#,#\|name\|path\|..\|home>`, `up [n]`, `home`, `tree [depth] [minGB]`, `open` |
 | Analyse | `top [n]`, `old [years] [n]`, `find <pattern>`, `ext`, `age`, `hogs`, `info`, `diff [n]` |
 | Documents | `docs [pdf\|word\|excel\|ppt\|text] [n] [size] [name] [Ny] [new\|old\|name] [all] [contains <keywords>]` |

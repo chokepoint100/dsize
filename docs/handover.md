@@ -1,9 +1,12 @@
-# dsize – project handover (v1.10.1, 2026-12-04)
+# dsize – project handover (v1.10.2, 2026-12-04)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.10.1.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.10.2.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.10.2
+- `admin_command(paths)` (portable `dsize.cmd` next to dsize.py, else `sys.executable [-I] dsize.py`), `run_as_admin(paths)` (`ShellExecuteW` verb `runas`; 5 = UAC cancelled), Browser `do_admin` relaunches on `self.sc.root`.
 
 ## New in 1.10.1 (Windows test fixes)
 - Screen reader no longer changes any default (user's decision 2026-12-04); `T.reader` is only reported by `--theme-test`.
@@ -79,7 +82,7 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
   - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 46 tests). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.1 retest: `docs/windows-retest-1.10.1.md`.
+- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 46 tests). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest (covers 1.10.1 too): `docs/windows-retest-1.10.2.md`.
 - Animation stays on with a screen reader (user's choice); `--plain`/`anim off` give screen-reader-friendly output.
 - Next per the 2.0 plan: 1.11 speed (threaded scan, SSD/HDD/network detection shown in the scan header, hash, bench/diskinfo).
 
