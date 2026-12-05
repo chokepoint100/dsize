@@ -35,7 +35,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.11"
+VERSION = "1.12"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -96,6 +96,39 @@ def parse_size(tok):
             except ValueError:
                 return None
     return None
+
+
+MONTH = YEAR / 12.0
+AGE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(d|days?|w|wks?|weeks?|m|mo|mos|mths?|months?|y|yrs?|years?)?$", re.I)
+
+
+def parse_age(tok, bare="y"):
+    """1.12: '6m' or '18mo' (months), '1y', '90d', '2w', or a bare number (years) -> seconds; None if not an age.
+    Note: here 'm' means months. Sizes (50m = 50 MB) are read by parse_size, never by this."""
+    m = AGE_RE.match(tok.strip())
+    if not m:
+        return None
+    n, u = float(m.group(1)), (m.group(2) or bare).lower()
+    if u.startswith("d"):
+        return n * 86400
+    if u.startswith("w"):
+        return n * 7 * 86400
+    if u.startswith("m"):
+        return n * MONTH
+    return n * YEAR
+
+
+def age_words(sec):
+    """seconds -> '18 months', '2 years', '90 days' (for headers)."""
+    days = sec / 86400.0
+    if days < 60:
+        n, unit = days, "day"
+    elif sec < 2 * YEAR and abs(sec / MONTH - round(sec / MONTH)) < 0.05 and round(sec / MONTH) % 12:
+        n, unit = sec / MONTH, "month"
+    else:
+        n, unit = sec / YEAR, "year"
+    txt = ("%d" % round(n)) if abs(n - round(n)) < 0.05 else ("%.1f" % n)
+    return "%s %s%s" % (txt, unit, "" if txt == "1" else "s")
 
 
 DIVE_RE = re.compile(r"^\s*(\d+|\.\.)(\s*[,\s]\s*(\d+|\.\.))+\s*$")   # cd 1,1,3  /  cd ..,2
@@ -166,6 +199,8 @@ class Theme(object):
         "clean": ("░", "-"), "dirty": ("█", "#"), "ok": ("✓", " ok"), "warn": ("!", "!"), "error": ("⚡", "!!"),
         "bullet": ("▸", ">"), "dot": ("·", "-"), "full": ("█", "#"), "empty": ("░", "-"), "refresh": ("↻", "<~"),
         "speed": ("≡", "="), "track": ("░", "-"),
+        # 1.12: tree view and refresh
+        "arrow": ("→", "->"), "tee": ("├─", "|--"), "elbow": ("└─", "`--"), "ell": ("…", "..."), "stale": ("░", "."), "star": ("★", "*"),
     }
 
     def __init__(self):
@@ -1233,7 +1268,7 @@ class Scanner(object):
             return self._scan()
         except KeyboardInterrupt:
             self._close_live()
-            print("  %s scan stopped - nothing was saved" % T.mark("warn"))
+            print("  %s %s" % (T.mark("warn"), getattr(self, "stop_msg", "scan stopped - nothing was saved")))
             raise
         finally:
             self._close_live()
@@ -1727,6 +1762,27 @@ def recycle(path):
     if op.fAnyOperationsAborted:
         return "cancelled"
     return None
+
+
+def recycle_bin_size(path):
+    """(bytes, items) in the Recycle Bin of the drive holding path (Windows), or None."""
+    if not IS_WIN:
+        return None
+    try:
+        import ctypes
+
+        class SHQUERYRBINFO(ctypes.Structure):
+            if ctypes.sizeof(ctypes.c_void_p) == 4:
+                _pack_ = 1
+            _fields_ = [("cbSize", ctypes.c_uint32), ("i64Size", ctypes.c_int64), ("i64NumItems", ctypes.c_int64)]
+        q = SHQUERYRBINFO()
+        q.cbSize = ctypes.sizeof(SHQUERYRBINFO)
+        root = os.path.splitdrive(disp(path))[0] + "\\"
+        if ctypes.windll.shell32.SHQueryRecycleBinW(ctypes.c_wchar_p(root), ctypes.byref(q)) != 0:
+            return None
+        return q.i64Size, q.i64NumItems
+    except Exception:
+        return None
 
 
 # ---------- interactive browser ----------
@@ -3637,13 +3693,17 @@ class Browser(cmd.Cmd):
         self.prev = None
         self.last_list = []
         self.last_rows = (None, [])   # (description, [(type, size, mtime, path)])
+        self.nav_desc = None          # 1.12: last_rows description while last_list is a folder list (bare numbers)
+        self.dupes = None             # 1.12: the last dupes result (groups, keepers)
+        if not hasattr(self, "view"):
+            self.view = "ls"          # 1.12: what cd/up/numbers show afterwards: "ls" or "tree"
         self.set_prompt()
 
     def _show_new(self):
         print()
         self.do_info("")
         print()
-        self.do_ls("")
+        self._show_here()
 
     # --- drives ---
     def do_drives(self, arg):
@@ -3683,9 +3743,156 @@ class Browser(cmd.Cmd):
         self._show_new()
 
     def do_rescan(self, arg):
-        """rescan       scan the current drive/folder again (the old scan is kept for diff)"""
-        self._switch(*open_scan(self.sc.root, False, self.min_mb))
-        self._show_new()
+        """rescan       1.12: scan the folder you are in again, with everything under it, and update the totals
+                 above it (quick when you only changed one folder). At the top of the scan: the whole scan.
+rescan all     the whole scan again (what rescan did before 1.12)
+rescan drive   the whole drive this folder is on
+               refresh is the same as rescan. diff keeps comparing with the last full scan."""
+        a = arg.strip().lower()
+        if a in ("all", "full", "root", "scan", "everything", "whole") or (not a and self.cur is self.top_node):
+            self._switch(*open_scan(self.sc.root, False, self.min_mb))
+            return self._show_new()
+        if a in ("drive", "disk", "volume"):
+            if IS_WIN:
+                drive = os.path.splitdrive(self.sc.root)[0]
+                drive = drive + "\\" if drive.endswith(":") else drive
+            else:
+                drive = "/"
+            if not drive or os.path.normcase(norm_root(drive)) == os.path.normcase(self.sc.root):
+                self._switch(*open_scan(self.sc.root, False, self.min_mb))
+                return self._show_new()
+            return self.do_drive(drive + " --rescan")
+        if a in ("here", "this", "."):
+            a = ""
+        if a:
+            print("rescan  (this folder and everything under it)  |  rescan all  (the whole scan)  |  rescan drive")
+            return
+        self._refresh()
+
+    do_refresh = do_rescan
+
+    def _refresh(self):
+        """Rescan only the current folder's subtree and graft it into the tree (plan spec 12)."""
+        node, sc = self.cur, self.sc
+        here = node.path()
+        if not os.path.isdir(lp(here)):
+            print("  %s %s is no longer there. Type  up , then  rescan ." % (T.mark("warn"), here))
+            return
+        threads, how = pick_threads(here, SCAN_THREADS)
+        sub = Scanner(here, getattr(sc, "min_mb", 10), threads=threads)
+        sub.target = 0
+        sub.stop_msg = "refresh stopped - the old figures for %s are kept" % (node.name or here)
+        old_size, old_files = node.size, node.files
+        sub._render = self._refresh_render(sub, node.name or here, old_size)
+        new = sub.scan()                  # Ctrl+C: Scanner says so and the old subtree stays as it was
+        # graft the fresh subtree into the tree
+        old_dirs = self._count_dirs(node)
+        node.children = new.children
+        for k in node.children.values():
+            k.parent = node
+        old_newest = node.newest
+        node.own, node.size, node.files, node.newest = new.own, new.size, new.files, new.newest
+        d_size, d_files = node.size - old_size, node.files - old_files
+        p = node.parent
+        while p is not None:
+            p.size += d_size
+            p.files += d_files
+            if node.newest >= old_newest:
+                p.newest = max(p.newest, node.newest)
+            else:                         # the newest file went away: work the date out again on the way up
+                p.newest = max([k.newest for k in p.children.values()] + [self._own_newest(p)])
+            p = p.parent
+        sc.scanned_bytes += d_size
+        sc.scanned_files += d_files
+        sc.scanned_dirs += self._count_dirs(node) - old_dirs
+        base = os.path.normcase(here.rstrip("\\/") + os.sep)
+        keep = lambda b: not os.path.normcase(b[2]).startswith(base)
+        for k in ("big", "media", "docs"):
+            setattr(sc, k, [b for b in getattr(sc, k, []) if keep(b)] + list(getattr(sub, k, [])))
+        first = not getattr(sc, "refreshes", None)
+        sc.refreshes = list(getattr(sc, "refreshes", None) or []) + [(time.time(), here, sub.errors)]
+        self.last_rows = (None, [])
+        self.last_list = []
+        self.dupes = None
+        if self.cache_file:
+            # the first refresh after a full scan keeps that full scan as the 'previous' one, so diff
+            # shows what changed since the last full scan; later refreshes don't rotate again
+            save_cache(self.cache_file, self.top_node, sc, rotate=first)
+            if first:
+                self.prev = None
+        self.set_prompt()
+        dot = " %s " % T.g("dot")
+        change = "%s %s %s" % (hs(old_size), T.g("arrow"), hs(node.size))
+        delta = node.size - old_size
+        if delta:
+            change += " (%s)" % T.c("ok" if delta < 0 else "error", hsd(delta))
+        took = "%.1f s" % sub.elapsed
+        name = T.c("eyes", node.name or here)
+        if sub.errors:
+            print("  %s %s %s refreshed with %s unreadable%s%s%s%s" % (
+                T.c("brand.1", T.g("refresh")), T.mark("warn"), name, "{:,}".format(sub.errors), dot, change, dot, took))
+        else:
+            print("  %s %s %s refreshed%s%s%s%s files%s%s" % (
+                T.c("brand.1", T.g("refresh")), T.mark("done"), name, dot, change, dot, "{:,}".format(node.files), dot,
+                took))
+        print("%s  (diff compares with the full scan of %s; ext and age stay as of that scan; rescan all redoes"
+              " everything)%s" % (C["d"], fd(getattr(sc, "scanned_at", 0)), C["x"]))
+        self._show_here()
+
+    @staticmethod
+    def _count_dirs(node):
+        n, stack = 0, [node]
+        while stack:
+            x = stack.pop()
+            n += 1
+            stack.extend(x.children.values())
+        return n
+
+    @staticmethod
+    def _own_newest(node):
+        """Newest date of the files directly in one folder, read from disk (used after a refresh)."""
+        newest = 0
+        try:
+            with os.scandir(lp(node.path())) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                        attrs = getattr(st, "st_file_attributes", 0)
+                        if e.is_dir(follow_symlinks=False) or attrs & CLOUD_ATTRS or \
+                                Scanner.is_link(e, attrs, getattr(st, "st_reparse_tag", None)):
+                            continue
+                        newest = max(newest, st.st_mtime)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return newest
+
+    @staticmethod
+    def _refresh_render(sub, name, old_size):
+        """Dee's re-sweep (plan, Dee visual spec): one line, a 12-cell track, Dee going right to left over
+        ground already cleaned, eyes spinning; held at 99% until done. Nothing for the first 0.3 s."""
+        def render(tick):
+            el = time.time() - sub.started
+            if el < 0.3:
+                return []
+            done_b, done_f = sub._totals()
+            frac = min(done_b / float(old_size), 0.99) if old_size else None
+            pct = ("%3.0f%%" % (frac * 100)) if frac is not None else ""
+            dot = " %s " % T.g("dot")
+            if not T.animate:
+                return ["  refreshing %s%s%s%s files" % (name, dot + pct if pct else "", dot, "{:,}".format(done_f))]
+            w = 12
+            if frac is not None:
+                pos = int(round((1 - frac) * w))
+            else:
+                pos = w - (tick // 2) % (w + 1)
+            ahead = T.c("dust", T.g("stale") * pos)
+            behind = "".join(T.brand(i, w, T.g("clean")) for i in range(w - pos))
+            face = T.face("working", None, tick)
+            return ["  %s %s  %s%s%s  %s" % (T.c("brand.1", T.g("refresh")), T.c("eyes", name), ahead, face, behind,
+                                             T.c("meta", pct))]
+        return render
 
     def set_prompt(self):
         try:
@@ -3752,6 +3959,8 @@ class Browser(cmd.Cmd):
             return self._complete_tail(cands, line, text, endidx)
         except Exception:
             return []
+
+    complete_tree = complete_cd
 
     def complete_drive(self, text, line, begidx, endidx):
         try:
@@ -3878,6 +4087,10 @@ class Browser(cmd.Cmd):
     def emptyline(self):
         pass
 
+    def default(self, line):
+        print("Unknown command: %s   (help lists the commands; a folder path or a list number works on its own)"
+              % line.split()[0] if line.split() else line)
+
     def do_version(self, arg):
         """version      show the dsize version and which copy of dsize.py is running"""
         print(version_text())
@@ -3887,6 +4100,8 @@ class Browser(cmd.Cmd):
         if line.strip().lower() in VERSION_WORDS:
             return self.do_version("")
         try:
+            if line.strip() and self._bare(line.strip()):     # 1.12: 3, .., f:\ or a path on its own
+                return None
             return cmd.Cmd.onecmd(self, line)
         except KeyboardInterrupt:
             print("\n(cancelled)")
@@ -3894,12 +4109,33 @@ class Browser(cmd.Cmd):
             print("%sError: %s%s" % (C["r"], ex, C["x"]))
 
     # --- navigation ---
+    def _set_nav(self, nodes, desc, rows):
+        """A folder list on screen: cd <#>, tree <#> and a bare number go into its folders."""
+        self.last_list = nodes
+        self.remember(desc, rows)
+        self.nav_desc = desc
+
+    def _show_here(self):
+        """After moving to another folder: the view you used last (ls list or tree)."""
+        if getattr(self, "view", "ls") == "tree":
+            self._tree_view()
+        else:
+            self._ls_view("")
+
     def do_ls(self, arg):
-        """ls [n]        list subfolders of current folder by size (default 25)"""
+        """ls [n]        list subfolders of current folder by size (default 25)
+ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered for open / show / hash
+                 (sorted by size; name = A to Z, new / old = by date; default 50, print saves all)"""
+        a = arg.split()
+        if a and a[0].lower() in ("files", "file", "f"):
+            return self._ls_files(a[1:])
+        self.view = "ls"
+        self._ls_view(arg)
+
+    def _ls_view(self, arg):
         n = int(arg) if arg.strip().isdigit() else 25
         kids = sorted(self.cur.children.values(), key=lambda k: k.size, reverse=True)
-        self.last_list = kids[:n]
-        self.remember('ls %s' % self.cur.path(), [('folder', k.size, k.newest, k.path()) for k in self.last_list])
+        self._set_nav(kids[:n], 'ls %s' % self.cur.path(), [('folder', k.size, k.newest, k.path()) for k in kids[:n]])
         total = self.cur.size or 1
         print("%s  #   %-10s %6s  %-20s %10s  %-10s  %s%s" % (C["b"], "Size", "%", "", "Files", "Newest", "Name", C["x"]))
         for i, k in enumerate(self.last_list, 1):
@@ -3908,42 +4144,108 @@ class Browser(cmd.Cmd):
             print("%s%3d  %-10s %5.1f%%  %s %10s  %-10s  %s%s" % (col, i, hs(k.size), frac * 100, bar(frac),
                                                                    "{:,}".format(k.files), fd(k.newest, "-"), k.name, C["x"]))
         if self.cur.own:
-            print("%s     %-10s %5.1f%%  (files directly in this folder)%s" % (C["d"], hs(self.cur.own),
-                                                                             self.cur.own * 100.0 / total, C["x"]))
+            print("%s     %-10s %5.1f%%  (files directly in this folder - ls files lists them)%s"
+                  % (C["d"], hs(self.cur.own), self.cur.own * 100.0 / total, C["x"]))
         if len(kids) > n:
             print("%s     ... %d more folders (ls %d to see all)%s" % (C["d"], len(kids) - n, len(kids), C["x"]))
+
+    def _ls_files(self, args):
+        """1.12 (Chokepoint Labs): file names directly in the current folder, read from disk now (the scan keeps
+        only totals for small files). Read-only."""
+        n, order = 50, "size"
+        for t in args:
+            t = t.lower()
+            if t.isdigit():
+                n = max(1, int(t))
+            elif t == "all":
+                n = 10 ** 9
+            elif t in ("name", "new", "old", "size"):
+                order = t
+            else:
+                print("ls files takes a number and name, new, old or size, e.g.  ls files 100 name")
+                return
+        here = self.cur.path()
+        rows, links, unread = [], 0, 0
+        try:
+            it = os.scandir(lp(here))
+        except OSError as ex:
+            print("  %s can't read %s (%s)" % (T.mark("warn"), here, ex.strerror or ex))
+            return
+        with it:
+            for e in it:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                    attrs = getattr(st, "st_file_attributes", 0)
+                    if Scanner.is_link(e, attrs, getattr(st, "st_reparse_tag", None)):
+                        links += 1
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        continue
+                    rows.append((st.st_size, st.st_mtime, disp(e.path), bool(attrs & CLOUD_ATTRS)))
+                except OSError:
+                    unread += 1
+        key = {"size": lambda r: (-r[0], r[2].lower()), "name": lambda r: os.path.basename(r[2]).lower(),
+               "new": lambda r: -r[1], "old": lambda r: r[1]}[order]
+        rows.sort(key=key)
+        total = sum(r[0] for r in rows if not r[3])
+        self.remember("ls files in %s" % here, [("file", sz, mt, p) for sz, mt, p, _ in rows])
+        print("%s%s file%s directly in %s, %s%s" % (C["b"], "{:,}".format(len(rows)), "" if len(rows) == 1 else "s",
+                                                    here, hs(total), C["x"]))
+        if not rows:
+            print("  No files directly here%s." % ("" if not self.cur.children else " - only folders (ls lists them)"))
+        for i, (sz, mt, p, online) in enumerate(rows[:n], 1):
+            print("%4d  %-10s %s  %s%s" % (i, hs(sz), fd(mt), os.path.basename(p),
+                                          "  %s(online-only, not on this PC)%s" % (C["d"], C["x"]) if online else ""))
+        if len(rows) > n:
+            print("%s  ... %d more (ls files all, or print saves the whole list)%s" % (C["d"], len(rows) - n, C["x"]))
+        extra = []
+        if links:
+            extra.append("%d link%s skipped" % (links, "" if links == 1 else "s"))
+        if unread:
+            extra.append("%d unreadable" % unread)
+        if extra:
+            print("%s  (%s)%s" % (C["d"], ", ".join(extra), C["x"]))
+        if rows:
+            print("%sNext: open 1 | show 1 | hash 1 | mem add 1 | print | move/delete%s" % (C["d"], C["x"]))
+
+    def _go(self, arg):
+        """Where cd/tree <arg> leads: a Node, or None (the reason is printed)."""
+        arg = arg.strip().strip('"')
+        if arg in ("..", "up"):
+            return self.cur.parent or self.cur
+        if arg.lower() in ("/", "\\", "~", "root", "home", "top"):
+            return self.top_node
+        if arg.isdigit() and 0 < int(arg) <= len(self.last_list):
+            return self.last_list[int(arg) - 1]
+        if os.path.isabs(arg) or (len(arg) > 1 and arg[1] == ":"):
+            target = find_node(self.top_node, arg)
+            if target is None:
+                print("'%s' is not inside this scan (%s). Type the path on its own to switch to it." % (
+                    arg, self.top_node.path()))
+            return target
+        target = self.cur
+        for part in [p for p in arg.replace("/", "\\").split("\\") if p]:
+            match = target.parent if part == ".." else child_ci(target, part)
+            if match is None:
+                print("No folder '%s' here. Use 'ls' and 'cd <#>'." % part)
+                return None
+            target = match
+        return target
 
     def do_cd(self, arg):
         """cd <#|#,#,#|name|path|..|home>   enter a folder by list number, name or full path
                  cd 1,1,3   dive several levels: #1 here, then #1 inside it, then #3 (ls numbering)
-                 cd ..,2    up one level, then into #2;   '..' up;  home (or / ~) = scan root"""
-        arg = arg.strip().strip('"')
-        if DIVE_RE.match(arg) and child_ci(self.cur, arg) is None and ("," in arg or " " in arg):
-            return self._dive(arg)
-        if arg in ("..", "up"):
-            if self.cur.parent:
-                self.cur = self.cur.parent
-        elif arg.lower() in ("/", "\\", "~", "root", "home", "top"):
-            self.cur = self.top_node
-        elif arg.isdigit() and 0 < int(arg) <= len(self.last_list):
-            self.cur = self.last_list[int(arg) - 1]
-        elif os.path.isabs(arg) or (len(arg) > 1 and arg[1] == ":"):
-            target = find_node(self.top_node, arg)
-            if target is None:
-                print("'%s' is not inside this scan (%s)." % (arg, self.top_node.path()))
-                return
-            self.cur = target
-        else:
-            target = self.cur
-            for part in [p for p in arg.replace("/", "\\").split("\\") if p]:
-                match = target.parent if part == ".." else child_ci(target, part)
-                if match is None:
-                    print("No folder '%s' here. Use 'ls' and 'cd <#>'." % part)
-                    return
-                target = match
-            self.cur = target
+                 cd ..,2    up one level, then into #2;   '..' up;  home (or / ~) = scan root
+                 1.12: a number or a path typed on its own works too:  3   ..   D:\\Photos"""
+        a = arg.strip().strip('"')
+        if DIVE_RE.match(a) and child_ci(self.cur, a) is None and ("," in a or " " in a):
+            return self._dive(a)
+        target = self._go(a)
+        if target is None:
+            return
+        self.cur = target
         self.set_prompt()
-        self.do_ls("")
+        self._show_here()
 
     def _dive(self, arg):
         """cd 1,1,3 - one ls-number per level. Stops at the last valid level if a step fails."""
@@ -3973,7 +4275,7 @@ class Browser(cmd.Cmd):
             print("%s%s%s" % (C["d"], " > ".join(trail), C["x"]))
         self.cur = node
         self.set_prompt()
-        self.do_ls("")
+        self._show_here()
 
     def do_home(self, arg):
         """home         jump back to the root of the current scan (same as cd home, cd /, cd ~)"""
@@ -3986,11 +4288,133 @@ class Browser(cmd.Cmd):
             if self.cur.parent:
                 self.cur = self.cur.parent
         self.set_prompt()
-        self.do_ls("")
+        self._show_here()
 
+    def _bare(self, s):
+        """1.12: a number, '..' or a path typed on its own. Returns True when handled."""
+        if s in ("..", "...") or re.match(r"^\.\.([\\/]\.\.)*[\\/]?$", s):
+            levels = max(1, s.count(".."))
+            return self.do_up(str(levels)) or True
+        if s.isdigit():
+            if self.last_list and self.nav_desc and self.last_rows[0] == self.nav_desc:
+                if not 1 <= int(s) <= len(self.last_list):
+                    print("There is no folder %s in the list on screen (1-%d)." % (s, len(self.last_list)))
+                    return True
+                self.do_cd(s)
+            else:
+                print("The last list is not a folder list. Use  open %s  /  show %s  for its items, or ls / tree first."
+                      % (s, s))
+            return True
+        p = s.strip('"')
+        if IS_WIN:
+            pathlike = bool(re.match(r"^[A-Za-z]:([\\/].*)?$", p)) or p.startswith("\\\\")
+        else:
+            pathlike = p.startswith("/") or p.startswith("~/")
+            p = os.path.expanduser(p)
+        if not pathlike:
+            return False
+        self._jump(p)
+        return True
+
+    def _jump(self, p):
+        """1.12 fix (Chokepoint Labs): 'f:\\', 'f:' or any folder path typed at the prompt goes there."""
+        full = norm_root(p)
+        if not os.path.isdir(lp(full)):
+            if os.path.isfile(lp(full)):
+                print("That is a file. Use  open \"%s\"  or  show \"%s\"." % (full, full))
+            else:
+                print("%s is not a folder that exists here (drives lists the drives)." % full)
+            return
+        node = find_node(self.top_node, full)
+        if node is None:
+            for key, (root, sc, cp) in list(self.scans.items()):
+                if sc is not self.sc and find_node(root, full) is not None:
+                    self._switch(root, sc, cp)
+                    print("%s(switched to this session's scan of %s)%s" % (C["d"], sc.root, C["x"]))
+                    node = find_node(root, full)
+                    break
+        if node is None:
+            return self.do_drive(full)
+        self.cur = node
+        self.set_prompt()
+        self._show_here()
+
+    # --- 1.12: tree view (Chokepoint Labs' sketch): the branch you are in, numbered ---
     def do_tree(self, arg):
-        """tree [depth] [minGB]   folder tree from here (default depth 3, folders >= 1 GB)"""
+        """tree [#|name|path|..]   the folder you are in as a tree: its subfolders numbered (same order as ls),
+                 folders that have subfolders end in \\..., the levels above are shortened to ...\\
+                 3 or tree 3 goes into #3 (opens that branch), .. goes up (closes it), ls returns to the list view.
+                 While the tree view is on, cd / up / home and numbers show the tree.
+tree all        every subfolder here, not only the first 25
+tree deep [depth] [minGB]   the older many-level view (default 3 levels, folders >= 1 GB)"""
         a = arg.split()
+        if a and a[0].lower() in ("deep", "levels"):
+            return self._tree_deep(a[1:])
+        limit = 25
+        if a and a[0].lower() in ("all", "full", "more"):
+            limit, a = 10 ** 9, a[1:]
+        if a:
+            target = self._go(" ".join(a))
+            if target is None:
+                return
+            self.cur = target
+            self.set_prompt()
+        self.view = "tree"
+        self._tree_view(limit)
+
+    def tree_head(self, node):
+        """'C:\\…\\…\\Sam\\Downloads\\': the scan root, one … per hidden level, the parent and this folder."""
+        chain, n = [], node
+        while n is not None:
+            chain.append(n)
+            n = n.parent
+        chain.reverse()
+        sep = os.sep
+        root = chain[0].path()
+        root = root if root.endswith(("\\", "/")) else root + sep
+        if len(chain) == 1:
+            return root
+        named = [c.name for c in chain[-2:]] if len(chain) > 2 else [chain[-1].name]
+        hidden = len(chain) - 1 - len(named)
+        ell = T.g("ell")
+        dots = [ell] * hidden if hidden <= 8 else [ell, "(%d levels)" % hidden, ell]
+        return root + sep.join(dots + named) + sep
+
+    def _tree_view(self, limit=25):
+        node = self.cur
+        kids = sorted(node.children.values(), key=lambda k: k.size, reverse=True)
+        shown = kids[:limit]
+        self._set_nav(shown, "tree %s" % node.path(), [("folder", k.size, k.newest, k.path()) for k in shown])
+        nf = len(kids)
+        print("%s%s%s  %s  %s" % (C["b"], self.tree_head(node), C["x"], T.c("value", hs(node.size)),
+                                  T.c("meta", "%d folder%s, %s file%s" % (nf, "" if nf == 1 else "s",
+                                                                        "{:,}".format(node.files), "" if node.files == 1 else "s"))))
+        more = T.g("ell")
+        width = min(48, max([len(k.name) + (len(more) + 1 if k.children else 0) for k in shown] + [10]))
+        own_line = node.own > 0
+        for i, k in enumerate(shown, 1):
+            last = i == len(shown) and not own_line and len(kids) <= limit
+            name = k.name + (os.sep + more if k.children else "")
+            print("%4d  %s %s  %s" % (i, T.c("dee", T.g("elbow" if last else "tee")), fit(name, width).ljust(width),
+                                      T.c("value", "%10s" % hs(k.size))))
+        if len(kids) > limit:
+            print("      %s %s" % (T.c("dee", T.g("tee") if own_line else T.g("elbow")),
+                                   T.c("meta", "%d more folders (tree all)" % (len(kids) - limit))))
+        if own_line:
+            print("      %s %s  %s" % (T.c("dee", T.g("elbow")), T.c("meta", "files directly here".ljust(width)),
+                                       T.c("value", "%10s" % hs(node.own))))
+        if not kids:
+            print("      %s" % T.c("meta", "(no subfolders here%s)" % (" - ls files lists the files" if node.own else "")))
+        hints = []
+        if shown:
+            hints.append("type a number to go in")
+        if node.parent is not None:
+            hints.append(".. goes up to %s" % (node.parent.name if node.parent.parent else node.parent.path()))
+        hints.append("ls for the size list")
+        print(T.c("meta", "      " + (" %s " % T.g("dot")).join(hints)))
+
+    def _tree_deep(self, a):
+        """The many-level tree of 1.11 and before (now  tree deep [depth] [minGB])."""
         depth = int(a[0]) if a and a[0].isdigit() else 3
         min_b = float(a[1]) * 1024 ** 3 if len(a) > 1 else 1024 ** 3
 
@@ -3998,9 +4422,10 @@ class Browser(cmd.Cmd):
             kids = [k for k in sorted(n.children.values(), key=lambda k: k.size, reverse=True) if k.size >= min_b]
             for i, k in enumerate(kids):
                 last = i == len(kids) - 1
-                print("%s%s %s%-9s%s %s" % (pre, "└─" if last else "├─", C["y"], hs(k.size), C["x"], k.name))
+                print("%s%s %s%-9s%s %s" % (pre, T.g("elbow") if last else T.g("tee"), C["y"], hs(k.size), C["x"],
+                                            k.name))
                 if d > 1:
-                    walk(k, d - 1, pre + ("   " if last else "│  "))
+                    walk(k, d - 1, pre + ("   " if last else ("│  " if T.unicode else "|  ")))
         print("%s%s %s%s" % (C["b"], hs(self.cur.size), self.cur.path(), C["x"]))
         walk(self.cur, depth, "")
 
@@ -4024,15 +4449,22 @@ class Browser(cmd.Cmd):
             print("%3d  %s%-10s%s %s  %s" % (i, C["y"], hs(sz), C["x"], fd(mt), p))
 
     def do_old(self, arg):
-        """old [years] [n]   largest files not modified for N years under current folder (default 2)"""
+        """old [age] [n]   largest files not modified for that long under current folder (default 2 years)
+                 age: 2 or 2y (years), 6m or 18mo (months), 90d.   e.g.  old 6m   old 1y 50
+old folders <age>  folders where no file changed for that long (same as: inactive <age>)"""
         a = arg.split()
-        yrs = float(a[0]) if a else 2
-        n = int(a[1]) if len(a) > 1 else 30
-        cutoff = NOW - yrs * YEAR
+        if a and a[0].lower() in ("folders", "folder", "dirs"):
+            return self.do_inactive(" ".join(a[1:]) or "2y")
+        secs = parse_age(a[0]) if a else 2 * YEAR
+        if secs is None:
+            print("old takes an age: 2 (years), 18m (months), 90d - e.g.  old 6m")
+            return
+        n = int(a[1]) if len(a) > 1 and a[1].isdigit() else 30
+        cutoff = time.time() - secs
         old = [b for b in self._big_here() if b[1] < cutoff]
         rows = heapq.nlargest(n, old)
-        self.remember('old %g years in %s' % (yrs, self.cur.path()), [('file', a, b, c) for a, b, c in rows])
-        print("%sFiles >= %s untouched for %g+ years: %s total%s" % (C["b"], hs(self.sc.min_bytes), yrs,
+        self.remember('old %s in %s' % (age_words(secs), self.cur.path()), [('file', a, b, c) for a, b, c in rows])
+        print("%sFiles >= %s untouched for %s or more: %s total%s" % (C["b"], hs(self.sc.min_bytes), age_words(secs),
                                                                      hs(sum(b[0] for b in old)), C["x"]))
         for i, (sz, mt, p) in enumerate(rows, 1):
             print("%3d  %-10s %s  %s" % (i, hs(sz), fd(mt), p))
@@ -4065,8 +4497,8 @@ class Browser(cmd.Cmd):
             b, c = self.sc.age[label]
             print("  %-10s %-10s %5.1f%%  %s %10s files" % (label, hs(b), b * 100 / tot, bar(b / tot, 15), "{:,}".format(c)))
 
-    def do_hogs(self, arg):
-        """hogs         check well-known space hogs (temp, caches, installers, updates)"""
+    def _hogs_found(self):
+        """[(size, relative path, advice, Node)] for the well-known space hogs over 50 MB in this scan."""
         checks = [
             ("Windows\\Temp", "Windows temp files - safe via Disk Cleanup"),
             ("Windows\\SoftwareDistribution\\Download", "Windows Update downloads - safe via Disk Cleanup"),
@@ -4085,6 +4517,7 @@ class Browser(cmd.Cmd):
             return find_node(self.top_node, os.path.join(base, rel.replace("\\", os.sep)))
 
         users = node_at("Users")
+        self._hogs_users = users is not None
         for u in (users.children.values() if users else ()):
             for rel, why in (("AppData\\Local\\Temp", "User temp files - safe"),
                              ("Downloads", "Review manually"),
@@ -4100,19 +4533,24 @@ class Browser(cmd.Cmd):
         for rel, why in checks:
             n = node_at(rel)
             if n and n.size > 50 * 1024 * 1024:
-                found.append((n.size, rel, why))
+                found.append((n.size, rel, why, n))
         found.sort(key=lambda f: f[0], reverse=True)
+        return found
+
+    def do_hogs(self, arg):
+        """hogs         check well-known space hogs (temp, caches, installers, updates)"""
+        found = self._hogs_found()
         rows = []
-        for i, (sz, rel, why) in enumerate(found, 1):
-            n = node_at(rel)
+        for i, (sz, rel, why, n) in enumerate(found, 1):
             rows.append(("folder", sz, n.newest, n.path()))
             print("%3d  %s%-10s%s %-60s %s%s%s" % (i, C["y"], hs(sz), C["x"], rel, C["d"], why, C["x"]))
-        self.remember("hogs in %s" % top_path, rows)
+        self.remember("hogs in %s" % self.top_node.path(), rows)
         if found:
             print("%s  show <#> opens Explorer there. Follow the advice next to each one before deleting anything.%s"
                   % (C["d"], C["x"]))
         if not found:
-            print("  Nothing over 50 MB in the usual places%s." % ("" if users else " (scan a whole drive for this check)"))
+            print("  Nothing over 50 MB in the usual places%s." % ("" if self._hogs_users else
+                                                                   " (scan a whole drive for this check)"))
 
     def do_info(self, arg):
         """info         scan summary"""
@@ -4436,6 +4874,7 @@ class Browser(cmd.Cmd):
         self.sc.changes.append((action, sz, path))
 
     def _after(self):
+        self.dupes = None
         self.last_rows = (None, [])
         self.last_list = []
         if self.cache_file:
@@ -4462,6 +4901,7 @@ class Browser(cmd.Cmd):
         items = self._pick(arg, "delete")
         if items is None:
             return
+        items = self._dupes_guard(items)
         items, bad = self._check(items)
         warnings = []
         no_bin = set()
@@ -4516,6 +4956,7 @@ class Browser(cmd.Cmd):
         items = self._pick(arg, "move")
         if items is None:
             return
+        items = self._dupes_guard(items)
         items, bad = self._check(items)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         if dest is None:
@@ -5423,6 +5864,744 @@ class Browser(cmd.Cmd):
             if err:
                 print("  " + err)
 
+    # --- 1.12: find and clean ---
+    def _scope_words(self, words, default="here"):
+        """Split 'in' words off: returns (scope Node or None, remaining words). Scope words: here, all, a list
+        number after 'in', or a folder path after 'in'."""
+        rest, scope_txt = list(words), default
+        low = [w.lower() for w in rest]
+        if "in" in low:
+            i = len(low) - 1 - low[::-1].index("in")
+            scope_txt = " ".join(rest[i + 1:]) or default
+            rest = rest[:i]
+        else:
+            for w in ("here", "all", "everything", "scan"):
+                if w in low:
+                    scope_txt = w
+                    rest = [x for x in rest if x.lower() != w]
+                    break
+        node = self._scope(scope_txt)
+        if node is None and (os.path.isabs(scope_txt.strip('"')) or scope_txt[1:2] == ":"):
+            print("  To search there, scan it first: type the path on its own (or  drive <path>).")
+        return node, rest
+
+    @staticmethod
+    def _walk_nodes(top):
+        """Every folder under top (not top itself), parents before children."""
+        stack = list(top.children.values())
+        while stack:
+            n = stack.pop()
+            yield n
+            stack.extend(n.children.values())
+
+    def do_scour(self, arg):
+        """scour <words> [exact] [n] [by name|by path] [in here|<#>|<folder>]   find FOLDERS by name (1.12)
+                 scour tax          folder names containing "tax" (any case), across the whole scan
+                 scour tax 2023     names containing both words, any order
+                 scour "old photos" that exact phrase       scour *backup*  /  scour proj?   wildcards
+                 scour tax exact    the whole name is "tax"        scour tax 200   show up to 200 (default 50)
+                 scour tax in here  only under the folder you are in (also: in 3, in D:\\Work)
+                 Results are numbered: cd 3 (or just 3) goes there, show 3, open 3, print, move/delete."""
+        phrases = [p.lower() for p in re.findall(r'"([^"]+)"', arg)]
+        rest = re.sub(r'"[^"]*"', " ", arg).split()
+        scope, rest = self._scope_words(rest, "all")
+        if scope is None:
+            return
+        exact, limit, order, words = False, 50, "size", []
+        i = 0
+        while i < len(rest):
+            w, wl = rest[i], rest[i].lower()
+            if wl == "exact":
+                exact = True
+            elif wl == "by" and i + 1 < len(rest) and rest[i + 1].lower() in ("name", "path", "size"):
+                order = rest[i + 1].lower()
+                i += 1
+            elif w.isdigit() and len(w) <= 3 and words and i == len(rest) - 1:
+                limit = max(1, int(w))          # scour tax 200: how many to show (4 digits, like 2023, is a word)
+            else:
+                words.append(wl)
+            i += 1
+        terms = words + phrases
+        if not terms:
+            print('Say what to look for, e.g.  scour tax   scour "old photos"   scour *backup*')
+            return
+        whole = " ".join(terms)
+
+        def hit(name):
+            nl = name.lower()
+            if exact:
+                return nl == whole
+            for t in terms:
+                if any(ch in t for ch in "*?["):
+                    if not fnmatch.fnmatch(nl, t):
+                        return False
+                elif t not in nl:
+                    return False
+            return True
+        checked, found = 0, []
+        for n in self._walk_nodes(scope):
+            checked += 1
+            if hit(n.name):
+                found.append(n)
+        key = {"size": lambda n: (-n.size, n.path().lower()), "name": lambda n: (n.name.lower(), n.path().lower()),
+               "path": lambda n: n.path().lower()}[order]
+        found.sort(key=key)
+        what = '"%s"%s' % (whole, " (whole name)" if exact else "")
+        dot = " %s " % T.g("dot")
+        if not found:
+            print("  %s no folder names match %s in %s%s%s folders checked" % (
+                T.mark("warn"), what, scope.path(), dot, "{:,}".format(checked)))
+            return
+        print("  %s %s folder%s %s in %s%s%s folders checked" % (
+            T.mark("done"), "{:,}".format(len(found)), " matches" if len(found) == 1 else "s match", what, scope.path(), dot,
+            "{:,}".format(checked)))
+        self._set_nav(found, "scour %s in %s" % (whole, scope.path()),
+                      [("folder", n.size, n.newest, n.path()) for n in found])
+        bold, off = ("\033[1m", "\033[22m") if T.color != "none" else ("", "")
+        plain_terms = [t for t in terms if not any(ch in t for ch in "*?[")]
+        for i, n in enumerate(found[:limit], 1):
+            p = n.path()
+            cut = len(p) - len(n.name)
+            name = n.name
+            for t in sorted(plain_terms, key=len, reverse=True):
+                j = name.lower().find(t)
+                if j >= 0 and bold:
+                    name = name[:j] + bold + name[j:j + len(t)] + off + name[j + len(t):]
+                    break
+            print("%4d  %-10s %9s files  %-10s  %s%s" % (i, hs(n.size), "{:,}".format(n.files), fd(n.newest, "-"),
+                                                         p[:cut], name))
+        if len(found) > limit:
+            print("%s  ... %d more (scour %s %d, or print saves them all)%s" % (C["d"], len(found) - limit, whole,
+                                                                               len(found), C["x"]))
+        print("%sNext: 3 or cd 3 goes there | tree 3 | show 3 | print | move/delete%s" % (C["d"], C["x"]))
+
+    # empty and inactive folders
+    JUNK_NAMES = {"desktop.ini", "thumbs.db", ".ds_store", "ehthumbs.db", "ehthumbs_vista.db", "._.ds_store",
+                  "icon\r", ".localized", "folder.jpg"}
+
+    @classmethod
+    def _empty_check(cls, path):
+        """Look on disk now: (kind, files, bytes, subfolders, folder mtime). kind is 'empty' (no files at all),
+        'junk' (only desktop.ini, Thumbs.db, empty files... or under 4 KB) or None (real files, links,
+        online-only files or something unreadable - never offered)."""
+        files = size = dirs = 0
+        junk = True
+        try:
+            mt = os.stat(lp(path)).st_mtime
+        except OSError:
+            return None, 0, 0, 0, 0
+        stack = [lp(path)]
+        while stack:
+            try:
+                it = os.scandir(stack.pop())
+            except OSError:
+                return None, files, size, dirs, mt
+            with it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        return None, files, size, dirs, mt
+                    attrs = getattr(st, "st_file_attributes", 0)
+                    if Scanner.is_link(e, attrs, getattr(st, "st_reparse_tag", None)) or attrs & CLOUD_ATTRS:
+                        return None, files, size, dirs, mt
+                    if e.is_dir(follow_symlinks=False):
+                        dirs += 1
+                        stack.append(e.path)
+                        continue
+                    files += 1
+                    size += st.st_size
+                    if st.st_size and e.name.lower() not in cls.JUNK_NAMES:
+                        junk = False
+        if not files:
+            return "empty", 0, 0, dirs, mt
+        return ("junk" if junk or size < 4096 else None), files, size, dirs, mt
+
+    @staticmethod
+    def _app_folder(node):
+        """AppData, ProgramData, Windows... - left out of 'empty' unless asked (apps expect their empty folders)."""
+        nl = node.name.lower()
+        if nl == "appdata":
+            return True
+        top = node.parent is not None and node.parent.parent is None and \
+            os.path.splitdrive(node.parent.path())[1] in ("\\", "/")
+        return top and nl in APP_TOP
+
+    def do_empty(self, arg):
+        """empty [here|all|in <#|folder>] [near] [apps] [n]   folders with no files in them (1.12)
+                 Also folders that hold only empty folders. Listed are the top-most ones; each is checked on disk
+                 first, so a folder with online-only cloud files, links or unreadable parts is never listed.
+                 near   also folders holding only junk (desktop.ini, Thumbs.db, .DS_Store, empty files)
+                        or less than 4 KB in all
+                 apps   also look inside AppData, ProgramData and Windows folders (apps may expect their
+                        empty folders to exist - left out by default)
+                 Default: the folder you are in. Clean up with  delete 1-5  or  delete all  (Recycle Bin,
+                 the usual typed confirmation and safety checks)."""
+        words = arg.split()
+        scope, rest = self._scope_words(words, "here")
+        if scope is None:
+            return
+        near = apps = False
+        limit = 100
+        for w in rest:
+            wl = w.lower()
+            if wl in ("near", "almost", "junk"):
+                near = True
+            elif wl in ("apps", "appdata", "system"):
+                apps = True
+            elif wl.isdigit():
+                limit = max(1, int(wl))
+            else:
+                print("empty takes: here, all, in <#|folder>, near, apps and a number - e.g.  empty all near")
+                return
+        cands, stack, skipped_apps = [], list(scope.children.values()), 0
+        while stack:
+            n = stack.pop()
+            if not apps and self._app_folder(n):
+                skipped_apps += 1
+                continue
+            if n.files == 0 or (near and (n.size < 4096 or n.files <= 3)):
+                cands.append(n)
+                if n.files == 0:
+                    continue              # the top-most empty folder is listed; its empty subfolders go with it
+            stack.extend(n.children.values())
+        cands.sort(key=lambda n: n.path().lower())
+        job = Job("checking on disk", total=len(cands)).start() if len(cands) > 200 else None
+        found, protected, notempty = [], 0, 0
+        try:
+            for i, n in enumerate(cands, 1):
+                if job:
+                    job.set(i, n.path())
+                p = n.path()
+                if any(os.path.normcase(p).startswith(os.path.normcase(f[0].path().rstrip("\\/") + os.sep))
+                       for f in found[-50:]):
+                    continue               # inside a folder already listed
+                if protected_reason(p):
+                    protected += 1
+                    continue
+                kind, files, size, dirs, mt = self._empty_check(p)
+                if kind is None or (kind == "junk" and not near):
+                    if n.files == 0:
+                        notempty += 1     # the scan saw no files, the disk now says otherwise
+                    continue
+                found.append((n, kind, files, size, dirs, mt))
+        except KeyboardInterrupt:
+            print("  (stopped - showing what was checked so far)")
+        finally:
+            if job:
+                job.close()
+        dot = " %s " % T.g("dot")
+        what = "empty or nearly empty folders" if near else "empty folders"
+        notes = []
+        if skipped_apps:
+            notes.append("AppData/ProgramData/Windows left out (add apps)")
+        if protected:
+            notes.append("%d protected left out" % protected)
+        if notempty:
+            notes.append("%d not empty on disk now (online-only files, links or changed since the scan)" % notempty)
+        if not found:
+            print("  %s no %s in %s%s" % (T.mark("done"), what, scope.path(),
+                                         (dot + "; ".join(notes)) if notes else ""))
+            return
+        print("  %s %d %s in %s%s" % (T.mark("idle") or "", len(found), what, scope.path(),
+                                      T.c("meta", "  (checked on disk just now)")))
+        rows = []
+        for i, (n, kind, files, size, dirs, mt) in enumerate(found, 1):
+            if kind == "empty":
+                desc = "empty" + (", %d empty subfolder%s" % (dirs, "" if dirs == 1 else "s") if dirs else "")
+            else:
+                desc = "near-empty: %d file%s, %s" % (files, "" if files == 1 else "s", hs(size))
+            rows.append(("folder", size, n.newest, n.path()))
+            if i <= limit:
+                print("%4d  %-34s changed %s  %s" % (i, desc, fd(mt), n.path()))
+        if len(found) > limit:
+            print("%s  ... %d more (empty ... %d, or print saves them all)%s" % (C["d"], len(found) - limit,
+                                                                                len(found), C["x"]))
+        if notes:
+            print("%s  %s%s" % (C["d"], "; ".join(notes), C["x"]))
+        self._set_nav([f[0] for f in found], "empty in %s" % scope.path(), rows)
+        print("%sNext: show 1 | delete 1-5 or delete all (Recycle Bin, typed confirmation) | print%s" % (C["d"], C["x"]))
+
+    def do_inactive(self, arg):
+        """inactive <age> [here|all|in <#|folder>] [n]   folders where no file changed for that long (1.12)
+                 age: 6m or 18mo (months), 1y, 2y, 90d; a plain number means years.   e.g.  inactive 12m
+                 Lists the top-most such folders, biggest first. Default: the folder you are in.
+                 Uses the newest file date from the scan. Same as  old folders <age>."""
+        scope, rest = self._scope_words(arg.split(), "here")
+        if scope is None:
+            return
+        secs, limit = None, 50
+        for w in rest:
+            a = parse_age(w)
+            if a is not None and secs is None:
+                secs = a
+            elif w.isdigit():
+                limit = max(1, int(w))
+            else:
+                print("inactive takes an age (6m, 12m, 2y, 90d), here/all/in <#|folder> and a number,"
+                      " e.g.  inactive 12m all")
+                return
+        if secs is None:
+            print("Say how long, e.g.  inactive 12m   inactive 2y   inactive 18m all")
+            return
+        cutoff = time.time() - secs
+        found, stack = [], list(scope.children.values())
+        while stack:
+            n = stack.pop()
+            if n.files == 0:
+                continue                  # empty: see 'empty'
+            if 0 < n.newest < cutoff:
+                found.append(n)
+                continue
+            stack.extend(n.children.values())
+        found.sort(key=lambda n: (-n.size, n.path().lower()))
+        dot = " %s " % T.g("dot")
+        if not found:
+            print("  %s every folder in %s has a file changed in the last %s" % (T.mark("done"), scope.path(),
+                                                                               age_words(secs)))
+            return
+        total = sum(n.size for n in found)
+        print("  %s folders where nothing changed for %s or more, in %s%s%s in %d folder%s" % (
+            T.mark("idle") or "", age_words(secs), scope.path(), dot, T.c("value", hs(total)), len(found), "" if len(found) == 1 else "s"))
+        print("%s  #   %-10s %10s  %-10s  %s%s" % (C["b"], "Size", "Files", "Newest", "Folder", C["x"]))
+        for i, n in enumerate(found[:limit], 1):
+            print("%4d  %-10s %10s  %-10s  %s" % (i, hs(n.size), "{:,}".format(n.files), fd(n.newest), n.path()))
+        if len(found) > limit:
+            print("%s  ... %d more (print saves them all)%s" % (C["d"], len(found) - limit, C["x"]))
+        self._set_nav(found, "inactive %s in %s" % (age_words(secs), scope.path()),
+                      [("folder", n.size, n.newest, n.path()) for n in found])
+        print("%sNext: 3 or cd 3 goes there | show 3 | print | move 1-5 (holding folder) | delete%s" % (C["d"], C["x"]))
+
+    # offenders: one screen of the biggest things
+    def do_offenders(self, arg):
+        """offenders     one screen: the 10 biggest files, the 10 folders holding the most in their own files,
+                 the known space hogs and the Recycle Bin (1.12). Instant: it only uses the scan.  (also: big)"""
+        node = self.cur
+        rows = []
+        dot = " %s " % T.g("dot")
+        print("  %s offenders in %s%s%s" % (T.mark("idle") or "", node.path(), dot, T.c("value", hs(node.size))))
+        files = heapq.nlargest(10, self._big_here())
+        print("%sBiggest files%s" % (C["b"], C["x"]))
+        if not files:
+            print("  (none of %s or more here)" % hs(self.sc.min_bytes))
+        for sz, mt, p in files:
+            rows.append(("file", sz, mt, p))
+            print("%4d  %-10s %s  %s" % (len(rows), hs(sz), fd(mt), p))
+        folders = heapq.nlargest(10, (n for n in [node] + list(self._walk_nodes(node)) if n.own),
+                                 key=lambda n: n.own)
+        print("%sFolders with the most in their own files (not counting subfolders)%s" % (C["b"], C["x"]))
+        for n in folders:
+            rows.append(("folder", n.size, n.newest, n.path()))
+            print("%4d  %-10s %s  %s  %s" % (len(rows), hs(n.own), fd(n.newest), n.path(),
+                                             T.c("meta", "(%s with subfolders)" % hs(n.size)) if n.size > n.own else ""))
+        hogs = self._hogs_found()
+        if hogs:
+            print("%sKnown space hogs (follow the advice before deleting)%s" % (C["b"], C["x"]))
+            for sz, rel, why, n in hogs:
+                rows.append(("folder", sz, n.newest, n.path()))
+                print("%4d  %-10s %s  %s" % (len(rows), hs(sz), n.path(), T.c("meta", why)))
+        rb = recycle_bin_size(node.path())
+        if rb is not None:
+            print("%sRecycle Bin%s  %s in %s item%s%s" % (C["b"], C["x"], hs(rb[0]), "{:,}".format(rb[1]),
+                                                       "" if rb[1] == 1 else "s",
+                                                       "  - empty it from the desktop icon" if rb[0] else ""))
+        self.remember("offenders in %s" % node.path(), rows)
+        print("%sNext: show 3 | open 3 | print | move/delete (typed confirmation)%s" % (C["d"], C["x"]))
+
+    do_big = do_offenders
+
+    # duplicates and near-matches
+    def _files_in(self, scope, min_b, label):
+        """[(path, size, mtime)] for files of at least min_b under scope: from the scan's file index when it
+        covers that size, else a read-only walk on disk (online-only files and links left out)."""
+        if min_b >= self.sc.min_bytes:
+            base = os.path.normcase(scope.path().rstrip("\\/") + os.sep)
+            seen, out = set(), []
+            for sz, mt, p in self.sc.big + list(getattr(self.sc, "media", [])) + list(getattr(self.sc, "docs", [])):
+                np = os.path.normcase(p)
+                if sz >= min_b and np not in seen and (scope is self.top_node or np.startswith(base)):
+                    seen.add(np)
+                    out.append((p, sz, mt))
+            return out
+        out, stack, seen = [], [lp(scope.path())], 0
+        job = Job(label).start()
+        try:
+            while stack:
+                path = stack.pop()
+                try:
+                    it = os.scandir(path)
+                except OSError:
+                    continue
+                with it:
+                    for e in it:
+                        try:
+                            st = e.stat(follow_symlinks=False)
+                            attrs = getattr(st, "st_file_attributes", 0)
+                            if Scanner.is_link(e, attrs, getattr(st, "st_reparse_tag", None)):
+                                continue
+                            if e.is_dir(follow_symlinks=False):
+                                stack.append(e.path)
+                                continue
+                            seen += 1
+                            if st.st_size >= min_b and not attrs & CLOUD_ATTRS:
+                                out.append((disp(e.path), st.st_size, st.st_mtime))
+                        except OSError:
+                            pass
+                job.set(seen, disp(path), "%s files of %s or more" % ("{:,}".format(len(out)), hs(min_b)))
+        finally:
+            job.close()
+        return out
+
+    def _dupes_args(self, arg, default_min=1024 * 1024):
+        words = arg.split()
+        scope, rest = self._scope_words(words, "here")
+        min_b, limit = default_min, None
+        i = 0
+        while i < len(rest):
+            w = rest[i].lower()
+            if w in ("min", "size", ">") and i + 1 < len(rest):
+                v = parse_size(rest[i + 1])
+                if v is None and rest[i + 1].isdigit():
+                    v = float(rest[i + 1]) * 1024 * 1024
+                if v is None:
+                    print("min takes a size, e.g.  min 50MB")
+                    return None
+                min_b = max(1, int(v))
+                i += 1
+            elif parse_size(w) is not None:
+                min_b = max(1, int(parse_size(w)))
+            elif w.isdigit():
+                limit = max(1, int(w))
+            else:
+                print("Unknown word '%s'. Use: here, all, in <#|folder>, min <size>, and a number." % rest[i])
+                return None
+            i += 1
+        if scope is None:
+            return None
+        return scope, min_b, limit
+
+    @staticmethod
+    def _hash_pool(files, label, workers, stage):
+        """Hash [(path, size, mtime)] with a few threads. stage 'quick' = 3 samples of 64 KB, 'full' = SHA-256.
+        Returns {path: digest}; unreadable files are left out. Ctrl+C stops every worker."""
+        import concurrent.futures as cf
+        stop = threading.Event()
+        total = sum(f[1] for f in files) if stage == "full" else 0
+        done = {"b": 0, "n": 0}
+        lock = threading.Lock()
+
+        def one(f):
+            p, sz = f[0], f[1]
+            if stop.is_set():
+                return p, None
+            try:
+                if stage == "quick":
+                    return p, quick_hash(p, sz)
+                h = hashlib.sha256()
+                with open(lp(p), "rb") as fh:
+                    while True:
+                        if stop.is_set():
+                            return p, None
+                        b = fh.read(1 << 20)
+                        if not b:
+                            break
+                        h.update(b)
+                        with lock:
+                            done["b"] += len(b)
+                return p, h.hexdigest()
+            except OSError:
+                return p, None
+        out = {}
+        job = Job(label, total=len(files)).start()
+        ex = cf.ThreadPoolExecutor(max_workers=max(1, workers))
+        try:
+            futs = [ex.submit(one, f) for f in files]
+            pending = set(futs)
+            while pending:
+                fin, pending = cf.wait(pending, timeout=0.2)
+                for fu in fin:
+                    p, d = fu.result()
+                    done["n"] += 1
+                    if d is not None:
+                        out[p] = d
+                job.set(done["n"], None, "%s of %s" % (hs(done["b"]), hs(total)) if total else "")
+        except KeyboardInterrupt:
+            stop.set()
+            raise
+        finally:
+            stop.set()
+            ex.shutdown(wait=True)
+            job.close()
+        return out
+
+    def do_dupes(self, arg):
+        """dupes [here|all|in <#|folder>] [min <size>] [n]   identical files, grouped (1.12)
+                 Compared by content (size, then a quick sample, then SHA-256), never by name.
+                 Default: the folder you are in, files of 1 MB or more. Biggest saving first; n = groups shown.
+                 In each group one copy is kept: the newest, marked with a star. Nothing is selected for you.
+dupes keep <#>              keep row # instead (its group's star moves there)
+dupes clean [groups]        every copy except the starred ones goes to the delete confirmation
+                            (Recycle Bin, typed phrase); e.g.  dupes clean   or   dupes clean 1-3
+dupes move [groups] [to <folder>]   the same, but moved to a holding folder (restore undoes it)"""
+        words = arg.split()
+        if words and words[0].lower() in ("keep", "clean", "move", "delete"):
+            return self._dupes_action(words[0].lower(), " ".join(words[1:]))
+        parsed = self._dupes_args(arg)
+        if parsed is None:
+            return
+        scope, min_b, limit = parsed
+        limit = limit or 20
+        t0 = time.time()
+        try:
+            files = self._files_in(scope, min_b, "listing files")
+            by_size = {}
+            for f in files:
+                if f[1] > 0:
+                    by_size.setdefault(f[1], []).append(f)
+            cands = []
+            for sz, fs in by_size.items():
+                if len(fs) < 2:
+                    continue
+                ids, keep = set(), []
+                for f in fs:            # the same file twice (hard links) is one file
+                    try:
+                        st = os.stat(lp(f[0]))
+                    except OSError:
+                        continue
+                    if st.st_size != sz:
+                        continue
+                    key = (st.st_dev, st.st_ino)
+                    if st.st_ino and key in ids:
+                        continue
+                    ids.add(key)
+                    keep.append((f[0], sz, st.st_mtime))
+                if len(keep) > 1:
+                    cands.extend(keep)
+            kind = disk_info(scope.path()).get("kind", "unknown")
+            workers = 4 if kind in ("ssd", "network") else 1
+            quick = self._hash_pool(cands, "sampling", workers, "quick") if cands else {}
+            by_q = {}
+            for f in cands:
+                if f[0] in quick:
+                    by_q.setdefault((f[1], quick[f[0]]), []).append(f)
+            second = [f for fs in by_q.values() if len(fs) > 1 for f in fs]
+            full = self._hash_pool(second, "comparing", workers, "full") if second else {}
+        except KeyboardInterrupt:
+            print("  %s dupes stopped - nothing was changed" % T.mark("warn"))
+            return
+        by_h = {}
+        for f in second:
+            if f[0] in full:
+                by_h.setdefault((f[1], full[f[0]]), []).append(f)
+        groups = []
+        for (sz, h), fs in by_h.items():
+            if len(fs) < 2:
+                continue
+            fs.sort(key=lambda f: (-f[2], f[0].lower()))
+            groups.append({"size": sz, "sha256": h, "files": fs, "keep": 0})
+        groups.sort(key=lambda g: (-g["size"] * (len(g["files"]) - 1), g["files"][0][0].lower()))
+        dot = " %s " % T.g("dot")
+        took = "%.1f s" % (time.time() - t0)
+        where = "%s, files of %s or more" % (scope.path(), hs(min_b))
+        if not groups:
+            print("  %s no identical files in %s%s%s files compared%s%s" % (
+                T.mark("done"), where, dot, "{:,}".format(len(cands)), dot, took))
+            return
+        back = sum(g["size"] * (len(g["files"]) - 1) for g in groups)
+        print("  %s %d group%s of identical files in %s%s%s could be freed%s%s" % (
+            T.mark("done"), len(groups), "" if len(groups) == 1 else "s", where, dot, T.c("value", hs(back)), dot, took))
+        self.dupes = {"groups": groups, "desc": "dupes in %s" % scope.path(), "shown": limit}
+        self._dupes_print()
+
+    def _dupes_print(self, only=None):
+        d = self.dupes
+        rows, star = [], T.g("star")
+        for gi, g in enumerate(d["groups"], 1):
+            show = gi <= d["shown"] and (only is None or gi == only)
+            if show:
+                n = len(g["files"])
+                print("%sGroup %d%s  %d copies of %s %s %s back%s" % (
+                    C["b"], gi, C["x"], n, hs(g["size"]), T.g("dot"), T.c("value", hs(g["size"] * (n - 1))), ""))
+            for ci, (p, sz, mt) in enumerate(g["files"]):
+                rows.append(("file", sz, mt, p))
+                if show:
+                    mark = T.c("brand.1", star) if ci == g["keep"] else " " * len(star)
+                    print("%5d %s %s  %s%s" % (len(rows), mark, fd(mt), p, T.c("meta", "  (kept)") if ci == g["keep"] else ""))
+        if len(d["groups"]) > d["shown"] and only is None:
+            print("%s  ... %d more groups (dupes ... %d shows more; print saves every row)%s" % (
+                C["d"], len(d["groups"]) - d["shown"], len(d["groups"]), C["x"]))
+        self.remember(d["desc"], rows)
+        print("%s%s = kept (the newest copy). dupes keep 3 keeps row 3 instead | dupes clean | dupes move | show 2%s"
+              % (C["d"], star, C["x"]))
+
+    def _dupes_action(self, verb, arg):
+        d = self.dupes
+        if not d:
+            print("Run dupes first (e.g.  dupes  or  dupes all), then  dupes %s." % verb)
+            return
+        groups = d["groups"]
+        if verb == "keep":
+            m = re.match(r"^\s*(\d+)(?:\.(\d+))?\s*$", arg)
+            if not m:
+                print("Say which row to keep, e.g.  dupes keep 3  (row 3 of the dupes list), or  dupes keep 2.1")
+                return
+            if m.group(2):
+                gi, ci = int(m.group(1)) - 1, int(m.group(2)) - 1
+                if not (0 <= gi < len(groups) and 0 <= ci < len(groups[gi]["files"])):
+                    print("There is no copy %s." % arg.strip())
+                    return
+            else:
+                r, gi, ci = int(m.group(1)), None, None
+                k = 0
+                for i, g in enumerate(groups):
+                    if r <= k + len(g["files"]):
+                        gi, ci = i, r - k - 1
+                        break
+                    k += len(g["files"])
+                if gi is None:
+                    print("There is no row %d in the dupes list." % r)
+                    return
+            groups[gi]["keep"] = ci
+            print("  Group %d now keeps %s" % (gi + 1, groups[gi]["files"][ci][0]))
+            self._dupes_print(only=gi + 1)
+            return
+        perm = "--permanent" in arg.split()
+        arg = " ".join(w for w in arg.split() if w != "--permanent")
+        dest = ""
+        if verb == "move" and " to " in " %s " % arg.lower():
+            i = (" %s " % arg).lower().index(" to ")
+            dest = (" %s " % arg)[i:].strip()
+            arg = (" %s " % arg)[:i].strip()
+        try:
+            pick = parse_sel(arg, len(groups)) if arg.strip() else list(range(len(groups)))
+        except ValueError as ex:
+            print("%s (there are %d groups)." % (str(ex).capitalize(), len(groups)))
+            return
+        rows, dropped = [], []
+        for gi in pick:
+            g = groups[gi]
+            kp, ksz, kmt = g["files"][g["keep"]]
+            try:
+                st = os.stat(lp(kp))
+                ok = st.st_size == ksz and abs(st.st_mtime - kmt) <= 2
+            except OSError:
+                ok = False
+            if not ok:
+                dropped.append((gi + 1, kp))
+                continue
+            rows += [("file", sz, mt, p) for ci, (p, sz, mt) in enumerate(g["files"]) if ci != g["keep"]]
+        for gi, kp in dropped:
+            print("  %s group %d left out: the copy to keep changed or is gone (%s) - run dupes again"
+                  % (T.mark("warn"), gi, kp))
+        if not rows:
+            print("Nothing to do.")
+            return
+        self.last_rows = ("dupes: copies other than the kept one (%d group%s)" % (
+            len(pick) - len(dropped), "" if len(pick) - len(dropped) == 1 else "s"), rows)
+        self.nav_desc = None
+        if verb == "move":
+            return self.do_move("all" + (" " + dest if dest else ""))
+        return self.do_delete("all" + (" --permanent" if perm else ""))
+
+    def _dupes_guard(self, items):
+        """delete/move picked rows straight from a dupes list: never every copy of a group."""
+        d = self.dupes
+        if not d or self.last_rows[0] != d["desc"]:
+            return items
+        chosen = set(os.path.normcase(r[3]) for r in items)
+        drop = set()
+        for gi, g in enumerate(d["groups"], 1):
+            paths = [os.path.normcase(f[0]) for f in g["files"]]
+            if all(p in chosen for p in paths):
+                kp = paths[g["keep"]]
+                drop.add(kp)
+                print("  %s group %d: every copy was picked, so the kept one stays: %s" % (
+                    T.mark("warn"), gi, g["files"][g["keep"]][0]))
+        return [r for r in items if os.path.normcase(r[3]) not in drop]
+
+    SIM_PATTERNS = [re.compile(p, re.I) for p in (
+        r"^copy\s*(\(\d+\)\s*)?of\s+", r"\s*-\s*copy(\s*\(\d+\))?$", r"\s*\(\d+\)$", r"\s*\[\d+\]$",
+        r"[\s_-]+copy\s*\d*$", r"\s*-\s*kopie(\s*\(\d+\))?$", r"\s*-\s*copie(\s*\(\d+\))?$", r"[\s_]+\d{1}$",
+        r"[\s_-]+(final|new|old|edited|backup|bak)$")]
+
+    @classmethod
+    def sim_key(cls, name):
+        """'Copy of Report (2).PDF' -> ('report', '.pdf'): the name with copy marks and counters taken off."""
+        stem, ext = os.path.splitext(name.lower())
+        while os.path.splitext(stem)[1] == ext and ext:
+            stem = os.path.splitext(stem)[0]          # 'clip.mp4.mp4'
+        prev = None
+        while prev != stem:
+            prev = stem
+            for rx in cls.SIM_PATTERNS:
+                stem = rx.sub("", stem)
+        stem = re.sub(r"[\s_.-]+", " ", stem).strip()
+        return stem, ext
+
+    def do_similar(self, arg):
+        """similar [here|all|in <#|folder>] [min <size>] [n]   files that are probably the same thing under
+                 different names (1.12): Report (1).pdf, Copy of Report.pdf, report - Copy.pdf, clip.mp4.mp4...
+                 Same type, the name without copy marks, and sizes within 5%. Only "possible" matches:
+                 nothing is selected. match <#> checks whether one is an exact copy. Default: here, 1 MB+."""
+        parsed = self._dupes_args(arg)
+        if parsed is None:
+            return
+        scope, min_b, limit = parsed
+        limit = limit or 30
+        try:
+            files = self._files_in(scope, min_b, "listing files")
+        except KeyboardInterrupt:
+            print("  %s similar stopped" % T.mark("warn"))
+            return
+        by_key = {}
+        for f in files:
+            k = self.sim_key(os.path.basename(f[0]))
+            if len(k[0]) >= 2:
+                by_key.setdefault(k, []).append(f)
+        groups = []
+        for k, fs in by_key.items():
+            if len(fs) < 2:
+                continue
+            fs.sort(key=lambda f: f[1])
+            cluster = [fs[0]]
+            for f in fs[1:]:
+                if f[1] <= cluster[-1][1] * 1.05:
+                    cluster.append(f)
+                else:
+                    if len(cluster) > 1:
+                        groups.append(cluster)
+                    cluster = [f]
+            if len(cluster) > 1:
+                groups.append(cluster)
+        groups = [g for g in groups if len(set(os.path.normcase(f[0]) for f in g)) > 1]
+        groups.sort(key=lambda g: (-sum(f[1] for f in g), g[0][0].lower()))
+        dot = " %s " % T.g("dot")
+        where = "%s, files of %s or more" % (scope.path(), hs(min_b))
+        if not groups:
+            print("  %s no similar names in %s%s%s files looked at" % (T.mark("done"), where, dot,
+                                                                     "{:,}".format(len(files))))
+            return
+        print("  %s %d possible group%s in %s%s%s files looked at" % (
+            T.mark("idle") or "", len(groups), "" if len(groups) == 1 else "s", where, dot, "{:,}".format(len(files))))
+        rows = []
+        for gi, g in enumerate(groups, 1):
+            show = gi <= limit
+            if show:
+                names = set(os.path.basename(f[0]).lower() for f in g)
+                print("%sPossible group %d%s  %d files%s%s" % (C["b"], gi, C["x"], len(g),
+                                                             "  (same name, different folders)" if len(names) == 1 else "",
+                                                             ""))
+            for p, sz, mt in sorted(g, key=lambda f: -f[2]):
+                rows.append(("file", sz, mt, p))
+                if show:
+                    print("%5d  %-10s %s  %s" % (len(rows), hs(sz), fd(mt), p))
+        if len(groups) > limit:
+            print("%s  ... %d more groups (similar ... %d; print saves every row)%s" % (
+                C["d"], len(groups) - limit, len(groups), C["x"]))
+        self.remember("similar in %s" % scope.path(), rows)
+        print("%sNothing is selected. match 2 checks for an exact copy | show 2 | open 2 | delete 2 (typed confirmation)%s"
+              % (C["d"], C["x"]))
+
     # --- 1.11: threads, hash, diskinfo, bench ---
     def do_threads(self, arg):
         """threads [n|auto]  how many folders a scan reads at once. auto = by drive type
@@ -5464,6 +6643,11 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
                 algos = list(HASH_ALGOS) if tok == "all" else [tok] + algos
             elif len(tok) in HASH_BY_LEN and HEX_RE.match(tok) and expected is None and m.start(1) > 0:
                 expected = tok
+            elif len(tok) >= 20 and HEX_RE.match(tok) and m.start(1) > 0:
+                # 1.12: a value of the wrong length was read as list numbers ("number 0 is outside 1-30")
+                print("The expected value has %d characters, but MD5 has 32, SHA-1 40 and SHA-256 64."
+                      " Check that it was copied whole." % len(tok))
+                return
             else:
                 break
             text = text[:m.start(1)].rstrip()
@@ -5778,9 +6962,19 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         if arg:
             return cmd.Cmd.do_help(self, arg)
         print("dsize %s - TreeSize-style disk auditor" % VERSION)
-        print("%sDrives  %s  drives | drive <#|letter|path> [--rescan] | rescan" % (C["b"], C["x"]))
-        print("%sNavigate%s  ls [n] | cd <#|#,#,#|name|path|..> | up [n] | home | tree [depth] [minGB] | open" % (C["b"], C["x"]))
-        print("%sAnalyse %s  top [n] | old [years] [n] | find <pattern> | ext | age | hogs | info | diff [n]" % (C["b"], C["x"]))
+        print("%sDrives  %s  drives | drive <#|letter|path> [--rescan] | or type a path on its own:  f:\\   D:\\Photos"
+              % (C["b"], C["x"]))
+        print("%sRescan  %s  rescan (this folder and below; same as refresh) | rescan all | rescan drive" % (C["b"], C["x"]))
+        print("%sNavigate%s  ls [n] | ls files | cd <#|#,#,#|name|path|..> | 3 or .. on its own | up [n] | home"
+              % (C["b"], C["x"]))
+        print("%sTree    %s  tree (numbered branch view; 3 goes in, .. goes up) | tree all | tree deep [depth] [minGB]"
+              % (C["b"], C["x"]))
+        print("%sAnalyse %s  top [n] | old [6m|2y] [n] | find <pattern> | ext | age | hogs | offenders | info | diff [n]"
+              % (C["b"], C["x"]))
+        print("%sFind    %s  scour <name words> [exact] [in here|#|folder] (folders by name) | inactive <12m|2y> [all]"
+              % (C["b"], C["x"]))
+        print("%sClean   %s  empty [all] [near] [apps] | dupes [all] [min 1MB] | dupes keep/clean/move | similar [all]"
+              % (C["b"], C["x"]))
         print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
         print("%sMemory  %s  mem | mem add <#s|path> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
               % (C["b"], C["x"]))
@@ -6014,6 +7208,9 @@ BUS_TYPES = {1: "SCSI", 2: "ATAPI", 3: "ATA", 4: "FireWire", 5: "SSA", 6: "Fibre
 # folder listing that waits on the network (2 ms per folder) 8 threads were 3.7x faster; on a local disk whose
 # listings come back at once, 4+ threads were up to 5x SLOWER (the workers queue for Python's interpreter lock).
 # So local drives stay at 1 until Windows measurements say otherwise; 'threads 8' or --threads 8 tries more.
+# Windows, Chokepoint Labs' PC (1.11 test, 2026-12-05): NVMe SSD C:\Users best with 4 threads at only 1.44x (8: 1.42x,
+# 16: 1.39x); Storage Spaces SSD E: 2+ threads about 2x SLOWER (0.5x); USB stick no difference. A gain on one drive
+# and a loss on another did not justify a new default, so local drives stay at 1 (decided for 1.12).
 AUTO_THREADS = {"ssd": 1, "hdd": 1, "network": 8, "removable": 1, "unknown": 1}
 NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "sshfs", "fuse.sshfs", "9p", "afs", "ceph", "glusterfs",
               "fuse.rclone", "davfs", "fuse.s3fs"}

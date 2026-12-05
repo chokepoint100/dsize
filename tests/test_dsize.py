@@ -1139,3 +1139,416 @@ class TestOpenShow(Base):
         b = self.browser()
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(b.onecmd("EOF"))
+
+
+# ---------- 1.12: find, clean and tree view ----------
+def tree_sizes(node):
+    out, stack = {}, [node]
+    while stack:
+        n = stack.pop()
+        out[os.path.normcase(n.path())] = (n.size, n.files, n.own, sorted(n.children))
+        stack.extend(n.children.values())
+    return out
+
+
+class TestAges(unittest.TestCase):
+    def test_parse_age(self):
+        Y, M = dsize.YEAR, dsize.MONTH
+        self.assertEqual(dsize.parse_age("2"), 2 * Y)
+        self.assertEqual(dsize.parse_age("1y"), Y)
+        self.assertEqual(dsize.parse_age("6m"), 6 * M)
+        self.assertEqual(dsize.parse_age("18mo"), 18 * M)
+        self.assertEqual(dsize.parse_age("90d"), 90 * 86400)
+        self.assertIsNone(dsize.parse_age("abc"))
+        self.assertIsNone(dsize.parse_age("10mb"))
+        self.assertEqual(dsize.age_words(12 * M), "1 year")
+        self.assertEqual(dsize.age_words(18 * M), "18 months")
+        self.assertEqual(dsize.age_words(2 * Y), "2 years")
+        self.assertEqual(dsize.age_words(90 * 86400), "3 months")
+
+
+class TestNavigation(Base):
+    def test_bare_number_and_dotdot(self):
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        self.run_cmd(b, str(self.ls_index(b, "b")))
+        self.assertEqual(os.path.normcase(b.cur.path()), os.path.normcase(self.folder_b))
+        self.run_cmd(b, "..")
+        self.assertIs(b.cur, b.top_node)
+        self.run_cmd(b, "top")
+        out = self.run_cmd(b, "1")
+        self.assertIn("not a folder list", out)
+        self.assertIs(b.cur, b.top_node)
+
+    def test_path_typed_on_its_own(self):
+        b = self.browser()
+        out = self.run_cmd(b, os.path.join(self.root, "b", "deep"))
+        self.assertEqual(b.cur.name, "deep")
+        self.assertNotIn("Unknown", out)
+        out = self.run_cmd(b, os.path.join(self.root, "nope"))
+        self.assertIn("not a folder that exists", out)
+        other = os.path.join(self.tmp, "other")
+        write(os.path.join(other, "z.bin"), 10)
+        with mock.patch.object(dsize, "pick_threads", lambda p, w=None: (1, "auto")), \
+                mock.patch.object(dsize, "scan_header", lambda sc: "header"):
+            self.run_cmd(b, other)
+        self.assertEqual(os.path.normcase(b.sc.root), os.path.normcase(other))
+        self.run_cmd(b, os.path.join(self.root, "a"))       # back to the first scan, this session's copy
+        self.assertEqual(b.cur.name, "a")
+
+    def test_drive_letter_forms_are_paths(self):
+        b = self.browser()
+        seen = []
+        with mock.patch.object(dsize, "IS_WIN", True), mock.patch.object(b, "_jump", lambda p: seen.append(p)):
+            for s in ("f:", "f:\\", "F:\\Photos", '"D:\\My Stuff"'):
+                self.assertTrue(b._bare(s))
+            self.assertFalse(b._bare("ls"))
+        self.assertEqual(seen, ["f:", "f:\\", "F:\\Photos", "D:\\My Stuff"])
+
+    def test_unknown_command_message(self):
+        b = self.browser()
+        self.assertIn("Unknown command: frobnicate", self.run_cmd(b, "frobnicate now"))
+
+    def test_ls_files(self):
+        write(os.path.join(self.root, "a", "z note.txt"), text="x")
+        b = self.browser()
+        self.run_cmd(b, "cd a")
+        out = self.run_cmd(b, "ls files")
+        self.assertIn("4 files directly in", out)
+        self.assertIn("big1.bin", out)
+        self.assertNotIn(os.path.join(self.root, "a", "big1.bin"), out)   # names only
+        self.assertEqual(os.path.basename(b.last_rows[1][0][3]), "big1.bin")
+        out = self.run_cmd(b, "ls files name")
+        self.assertEqual(os.path.basename(b.last_rows[1][-1][3]), "z note.txt")
+        opened = []
+        with mock.patch.object(dsize, "launch", lambda p: opened.append(p)):
+            self.run_cmd(b, "open 1")
+        self.assertEqual(os.path.normcase(opened[0]), os.path.normcase(self.big1))
+        self.assertIn("SHA-256", self.run_cmd(b, "hash 3"))
+        self.assertIn("No files directly here", self.run_cmd(b, "home") and self.run_cmd(b, "ls files"))
+
+
+class TestTree(Base):
+    def setUp(self):
+        Base.setUp(self)
+        write(os.path.join(self.root, "u", "sam", "dl", "x", "y", "f.bin"), 100)
+
+    def test_tree_view_and_navigation(self):
+        b = self.browser()
+        out = self.run_cmd(b, "tree")
+        self.assertEqual(b.view, "tree")
+        names = [k.name for k in b.last_list]
+        self.run_cmd(b, "ls")
+        self.assertEqual(names, [k.name for k in b.last_list])        # same numbers as ls
+        self.assertIn("|-- a", out.replace("├─", "|--"))
+        self.assertIn("b" + os.sep + "...", out)                        # b has subfolders
+        self.assertNotIn("a" + os.sep + "...", out)                     # a has none
+        self.run_cmd(b, "tree")
+        out = self.run_cmd(b, str(names.index("u") + 1))                 # a number on its own goes in
+        self.assertEqual(b.cur.name, "u")
+        self.assertIn("sam", out)
+        self.run_cmd(b, "cd sam/dl/x")
+        head = b.tree_head(b.cur)
+        self.assertTrue(head.startswith(b.top_node.path().rstrip(os.sep) + os.sep + "..." + os.sep + "..." + os.sep))
+        self.assertTrue(head.endswith("dl" + os.sep + "x" + os.sep))
+        self.assertNotIn("sam", head)
+        out = self.run_cmd(b, "..")
+        self.assertEqual(b.cur.name, "dl")
+        self.assertIn(".. goes up to sam", out)
+        self.run_cmd(b, "ls")
+        self.assertEqual(b.view, "ls")
+        self.assertIn("Files", self.run_cmd(b, "up"))
+
+    def test_tree_deep_keeps_old_view(self):
+        b = self.browser()
+        out = self.run_cmd(b, "tree deep 3 0")
+        self.assertIn("deep", out)
+        self.assertIn("y.bin" if False else "b", out)
+
+
+class TestRefresh(Base):
+    def test_rescan_here_matches_a_full_scan(self):
+        p = mock.patch.dict(sys.modules, {"dsize": dsize})     # the scan cache pickles dsize objects
+        p.start()
+        self.addCleanup(p.stop)
+        b = self.browser()
+        b.cache_file = os.path.join(self.data, "scan_test.pkl")
+        dsize.save_cache(b.cache_file, b.top_node, b.sc)
+        self.run_cmd(b, "cd b")
+        write(os.path.join(self.folder_b, "deep", "new.bin"), 13 * MB)
+        os.remove(os.path.join(self.folder_b, "x.bin"))
+        write(os.path.join(self.folder_b, "fresh", "n.txt"), text="n")
+        out = self.run_cmd(b, "rescan")
+        self.assertIn("refreshed", out)
+        self.assertIn("b", b.cur.path())
+        sc = dsize.Scanner(self.root, quiet=True)
+        full = sc.scan()
+        self.assertEqual(tree_sizes(b.top_node), tree_sizes(full))
+        self.assertEqual(b.sc.scanned_files, sc.scanned_files)
+        self.assertEqual(b.sc.scanned_bytes, sc.scanned_bytes)
+        self.assertEqual(b.sc.scanned_dirs, sc.scanned_dirs)
+        self.assertEqual(sorted(x[2] for x in b.sc.big), sorted(x[2] for x in sc.big))
+        self.assertEqual(b.last_rows[0].split()[0], "ls")                # list redrawn with fresh numbers
+        self.assertTrue(os.path.exists(dsize.prev_path(b.cache_file)))   # diff compares with the full scan
+        out = self.run_cmd(b, "home") and self.run_cmd(b, "diff")
+        self.assertIn("b", out)
+        self.assertIn("13.0 MB", out)
+        # a second refresh keeps the full scan as 'previous'
+        before = os.path.getmtime(dsize.prev_path(b.cache_file))
+        self.run_cmd(b, "cd b")
+        self.run_cmd(b, "refresh")
+        self.assertEqual(before, os.path.getmtime(dsize.prev_path(b.cache_file)))
+
+    def test_newest_date_goes_down_after_refresh(self):
+        b = self.browser()
+        write(os.path.join(self.folder_b, "deep", "late.bin"), 5)
+        b = self.browser()
+        newest_before = b.top_node.newest
+        os.remove(os.path.join(self.folder_b, "deep", "late.bin"))
+        self.run_cmd(b, "cd b")
+        self.run_cmd(b, "rescan")
+        self.assertLess(b.top_node.newest, newest_before)
+        self.assertEqual(b.top_node.newest, dsize.Scanner(self.root, quiet=True).scan().newest)
+
+    def test_ctrl_c_keeps_old_figures(self):
+        b = self.browser()
+        self.run_cmd(b, "cd b")
+        before = tree_sizes(b.top_node)
+        write(os.path.join(self.folder_b, "more.bin"), 999)
+        with mock.patch.object(dsize.Scanner, "_scan", side_effect=KeyboardInterrupt):
+            out = self.run_cmd(b, "rescan")
+        self.assertIn("refresh stopped", out)
+        self.assertEqual(tree_sizes(b.top_node), before)
+
+    def test_rescan_all_and_at_top(self):
+        b = self.browser()
+        calls = []
+        with mock.patch.object(dsize, "open_scan", lambda p, load, m: calls.append(p) or (b.top_node, b.sc, None)):
+            self.run_cmd(b, "cd b")
+            self.run_cmd(b, "rescan all")
+            self.run_cmd(b, "rescan")              # back at the top after a full rescan: whole scan
+        self.assertEqual(len(calls), 2)
+        self.assertIn("rescan all", self.run_cmd(b, "rescan sideways"))
+
+    def test_folder_gone(self):
+        b = self.browser()
+        self.run_cmd(b, "cd b")
+        shutil.rmtree(self.folder_b)
+        self.assertIn("no longer there", self.run_cmd(b, "rescan"))
+
+
+class TestScour(Base):
+    def setUp(self):
+        Base.setUp(self)
+        for p in ("Tax 2023", "tax-2022", "old photos/taxes", "Work/TAX", "Work/syntax"):
+            write(os.path.join(self.root, p, "f.txt"), text=p)
+
+    def names(self, b):
+        return sorted(os.path.basename(r[3]) for r in b.last_rows[1])
+
+    def test_words_phrase_exact_wildcard(self):
+        b = self.browser()
+        self.run_cmd(b, "scour tax")
+        self.assertEqual(self.names(b), ["TAX", "Tax 2023", "syntax", "tax-2022", "taxes"])
+        self.run_cmd(b, "scour tax 2023")
+        self.assertEqual(self.names(b), ["Tax 2023"])
+        self.run_cmd(b, 'scour "old photos"')
+        self.assertEqual(self.names(b), ["old photos"])
+        self.run_cmd(b, "scour tax exact")
+        self.assertEqual(self.names(b), ["TAX"])
+        self.run_cmd(b, "scour tax*")
+        self.assertEqual(self.names(b), ["TAX", "Tax 2023", "tax-2022", "taxes"])
+        out = self.run_cmd(b, "scour nothinghere")
+        self.assertIn("no folder names match", out)
+
+    def test_scope_limit_and_cd(self):
+        b = self.browser()
+        self.run_cmd(b, "cd Work")
+        self.run_cmd(b, "scour tax in here")
+        self.assertEqual(self.names(b), ["TAX", "syntax"])
+        out = self.run_cmd(b, "scour tax 2")
+        self.assertIn("3 more", out)
+        self.assertEqual(len(b.last_rows[1]), 5)
+        self.run_cmd(b, "scour taxes")
+        self.run_cmd(b, "cd 1")
+        self.assertEqual(b.cur.name, "taxes")
+        self.run_cmd(b, "scour 2023")
+        self.run_cmd(b, "1")
+        self.assertEqual(b.cur.name, "Tax 2023")
+
+
+class TestEmptyInactive(Base):
+    def setUp(self):
+        Base.setUp(self)
+        os.makedirs(os.path.join(self.root, "e1"))
+        os.makedirs(os.path.join(self.root, "e2", "in1", "in2"))
+        write(os.path.join(self.root, "j", "desktop.ini"), text="[x]")
+        write(os.path.join(self.root, "j", "zero.txt"), text="")
+        os.makedirs(os.path.join(self.root, "AppData", "Local", "app", "keep"))
+        self.oldf = write(os.path.join(self.root, "arch", "2019", "r.txt"), text="old")
+        age(self.oldf, 3 * dsize.YEAR)
+
+    def test_empty_lists_top_most_and_checks_disk(self):
+        b = self.browser()
+        write(os.path.join(self.root, "e1", "now.txt"), text="added after the scan")
+        out = self.run_cmd(b, "empty all")
+        got = [os.path.basename(r[3]) for r in b.last_rows[1]]
+        self.assertEqual(got, ["e2"])                    # e1 has a file now; in1/in2 go with e2; j has files
+        self.assertIn("2 empty subfolders", out)
+        self.assertIn("left out (add apps)", out)
+        self.run_cmd(b, "empty all apps")
+        self.assertIn("AppData", [os.path.basename(r[3]) for r in b.last_rows[1]])   # holds only empty folders
+        self.run_cmd(b, "empty all near")
+        self.assertIn("j", [os.path.basename(r[3]) for r in b.last_rows[1]])
+
+    def test_empty_then_delete(self):
+        b = self.browser()
+        self.run_cmd(b, "empty")
+        n = [os.path.basename(r[3]) for r in b.last_rows[1]].index("e2") + 1
+        out = self.run_cmd(b, "delete %d --permanent" % n, "PERMANENTLY DELETE 1")
+        self.assertIn("done", out)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "e2")))
+        self.assertTrue(os.path.exists(os.path.join(self.root, "e1")))
+
+    def test_inactive_and_old_months(self):
+        b = self.browser()
+        out = self.run_cmd(b, "inactive 2y all")
+        self.assertEqual([os.path.basename(r[3]) for r in b.last_rows[1]], ["arch"])
+        self.assertIn("2 years", out)
+        self.run_cmd(b, "old folders 2y")
+        self.assertEqual([os.path.basename(r[3]) for r in b.last_rows[1]], ["arch"])
+        self.assertIn("every folder", self.run_cmd(b, "inactive 5y all"))
+        self.assertIn("Say how long", self.run_cmd(b, "inactive"))
+        self.assertIn("6 months", self.run_cmd(b, "old 6m"))
+        self.assertIn("2 years", self.run_cmd(b, "old"))
+
+    def test_offenders(self):
+        b = self.browser()
+        out = self.run_cmd(b, "offenders")
+        self.assertIn("Biggest files", out)
+        self.assertEqual(os.path.normcase(b.last_rows[1][0][3]), os.path.normcase(self.big1))
+        self.assertIn("Folders with the most", out)
+        self.assertIn("offenders", self.run_cmd(b, "big"))
+
+
+class TestDupes(Base):
+    def setUp(self):
+        Base.setUp(self)
+        data = os.urandom(2 * MB)
+        self.c1 = write(os.path.join(self.root, "d1", "clip.mp4"), 0)
+        with open(self.c1, "wb") as f:
+            f.write(data)
+        self.c2 = os.path.join(self.root, "d2", "clip - Copy.mp4")
+        self.c3 = os.path.join(self.root, "d3", "other name.mp4")
+        for p in (self.c2, self.c3):
+            os.makedirs(os.path.dirname(p))
+            shutil.copyfile(self.c1, p)
+        age(self.c1, 7200)
+        age(self.c2, 3600)            # c3 is the newest copy
+        same_size = write(os.path.join(self.root, "d4", "same size.bin"), 2 * MB)   # same size, other content
+        self.assertTrue(os.path.exists(same_size))
+
+    def test_groups_and_keeper(self):
+        b = self.browser()
+        out = self.run_cmd(b, "dupes all")
+        g = b.dupes["groups"]
+        self.assertEqual(len(g), 1)
+        self.assertEqual(len(g[0]["files"]), 3)
+        self.assertEqual(os.path.normcase(g[0]["files"][g[0]["keep"]][0]), os.path.normcase(self.c3))
+        self.assertIn("4.0 MB could be freed", out)
+        out = self.run_cmd(b, "dupes keep 2")
+        self.assertEqual(g[0]["keep"], 1)
+
+    def test_clean_keeps_the_starred_copy(self):
+        b = self.browser()
+        self.run_cmd(b, "dupes all")
+        out = self.run_cmd(b, "dupes clean --permanent", "PERMANENTLY DELETE 2")
+        self.assertIn("2 of 2 done", out)
+        self.assertTrue(os.path.exists(self.c3))
+        self.assertFalse(os.path.exists(self.c1) or os.path.exists(self.c2))
+
+    def test_keeper_changed_drops_group(self):
+        b = self.browser()
+        self.run_cmd(b, "dupes all")
+        with open(self.c3, "ab") as f:
+            f.write(b"!")
+        out = self.run_cmd(b, "dupes clean --permanent", "PERMANENTLY DELETE 2")
+        self.assertIn("left out", out)
+        self.assertTrue(os.path.exists(self.c1) and os.path.exists(self.c2))
+
+    def test_delete_all_from_list_never_removes_every_copy(self):
+        b = self.browser()
+        self.run_cmd(b, "dupes all")
+        out = self.run_cmd(b, "delete all --permanent", "PERMANENTLY DELETE 2")
+        self.assertIn("the kept one stays", out)
+        self.assertTrue(os.path.exists(self.c3))
+
+    def test_hard_link_is_not_a_copy(self):
+        if not hasattr(os, "link"):
+            self.skipTest("no hard links")
+        os.remove(self.c2)
+        os.remove(self.c3)
+        os.link(self.c1, os.path.join(self.root, "d2", "link.mp4"))
+        b = self.browser()
+        out = self.run_cmd(b, "dupes all")
+        self.assertIn("no identical files", out)
+
+    def test_min_size_and_scope(self):
+        b = self.browser()
+        self.assertIn("no identical files", self.run_cmd(b, "dupes all min 5MB"))
+        self.run_cmd(b, "cd d1")
+        self.assertIn("no identical files", self.run_cmd(b, "dupes"))
+
+    def test_similar(self):
+        write(os.path.join(self.root, "r", "Report (1).pdf"), 1000 * 1024)
+        write(os.path.join(self.root, "r2", "Copy of Report.PDF"), 1020 * 1024)
+        write(os.path.join(self.root, "r3", "report - Copy.pdf"), 1010 * 1024)
+        write(os.path.join(self.root, "r4", "Report.pdf"), 3000 * 1024)       # far bigger: another document
+        self.assertEqual(dsize.Browser.sim_key("clip.mp4.mp4"), ("clip", ".mp4"))
+        self.assertEqual(dsize.Browser.sim_key("IMG_2041 (2).JPG"), ("img 2041", ".jpg"))
+        b = self.browser()
+        out = self.run_cmd(b, "similar all min 500k")
+        names = [os.path.basename(r[3]) for r in b.last_rows[1]]
+        self.assertIn("Copy of Report.PDF", names)
+        self.assertIn("report - Copy.pdf", names)
+        self.assertNotIn("Report.pdf", names)
+        self.assertIn("Nothing is selected", out)
+
+
+class TestHash112(Base):
+    def test_wrong_length_expected_value(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        out = self.run_cmd(b, "hash 1 " + "0" * 74)
+        self.assertIn("has 74 characters", out)
+        self.assertNotIn("outside", out)
+
+
+class TestBenchScanTool(unittest.TestCase):
+    def test_selfcheck_and_changing_folder(self):
+        spec = importlib.util.spec_from_file_location("bench_scan", os.path.join(os.path.dirname(HERE), "tools",
+                                                                                  "bench_scan.py"))
+        bs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bs)
+        out = io.StringIO()
+        tmp = tempfile.mkdtemp(prefix="dsize_bs_")
+        try:
+            bs.make_static_tree(tmp, folders=40, files=300)
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(bs.run(tmp, [1, 2, 8], 2), 0)
+            self.assertIn("identical totals in every run", out.getvalue())
+            # a folder that changes between runs: said plainly, not "please report"
+            real = bs.dsize.Scanner.scan
+            count = [0]
+
+            def changing(sc):
+                count[0] += 1
+                write(os.path.join(tmp, "live", "f%d.txt" % count[0]), text="x" * count[0])
+                return real(sc)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(bs.dsize.Scanner, "scan", changing):
+                self.assertEqual(bs.run(tmp, [1, 4], 2), 0)
+            self.assertIn("The folder changed while the test ran", out.getvalue())
+            self.assertNotIn("please report", out.getvalue())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)

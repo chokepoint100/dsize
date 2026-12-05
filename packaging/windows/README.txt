@@ -1,4 +1,4 @@
-dsize 1.11 - portable disk auditor for Windows
+dsize 1.12 - portable disk auditor for Windows
 ==============================================
 
 No install needed. Python 3.11 is included in the "python" folder.
@@ -60,7 +60,11 @@ LOOK AND FEEL (new in 1.10)
 Inside dsize type  help . Main commands:
   drives        list connected drives again
   drive E       switch to drive E (or: drive 3, drive E:\Photos); add --rescan to rescan
-  rescan        scan the current drive again (old scan is kept for diff)
+  f:\  or  D:\Photos   a drive or folder typed on its own goes there (like drive)
+  rescan        scan the folder you are in again, with everything under it
+                (1.12; same as refresh). rescan all = the whole scan again,
+                rescan drive = the whole drive. diff compares with the last
+                full scan.
   admin         open dsize again as Administrator on this drive (complete scan)
   media                  list video, audio and photo files here, biggest first
     media video            only videos (also: music, photos)
@@ -96,7 +100,32 @@ Inside dsize type  help . Main commands:
   cd 1,1,3               dive several levels at once (#1, then #1 inside it, then #3)
   up 2                   go up two levels
   home                   back to the root of the scan (also: cd home, cd /)
-  ls, cd <#>, up, tree, top, old, find *.iso, ext, age, hogs, info
+  ls, cd <#>, up, top, old, find *.iso, ext, age, hogs, info
+  3  or  ..              a list number on its own goes into that folder; .. goes up
+  ls files               the files directly in this folder, numbered (open 3,
+                         show 3, hash 3 work on them); ls files name = A to Z
+  tree                   the folder you are in as a numbered tree; folders with
+                         subfolders end in \... ; type a number to go in, .. to go
+                         up, ls to go back to the size list. tree deep = old view
+
+FIND AND CLEAN (new in 1.12)
+  scour tax              folders whose NAME contains "tax", in the whole scan
+    scour tax 2023         both words      scour "old photos"   exact phrase
+    scour tax exact        name is exactly "tax"      scour tax in here
+  inactive 12m           folders where no file changed for 12 months (2y, 18m, 90d)
+  old 6m                 big files untouched for 6 months (old 2 = 2 years)
+  empty                  empty folders here (empty all = whole scan); folders
+                         holding only empty folders count too. Checked on disk
+                         first. empty all near = also only desktop.ini/Thumbs.db
+  dupes                  identical files here (1 MB and up), by content.
+                         The newest copy in each group is kept (star).
+    dupes all min 50MB     whole scan, 50 MB and up
+    dupes keep 3           keep row 3 instead
+    dupes clean            send the other copies to the delete confirmation
+  similar                files that look like copies by name: Report (1).pdf,
+                         Copy of Report.pdf ... nothing is selected for you
+  offenders              one screen: biggest files, fullest folders, space
+                         hogs and the Recycle Bin
   diff          what grew or shrank since the previous scan of the same drive
   print [name]  save the last list as a .csv + a .txt checklist (Documents\dsize_reports)
   ticked        load the lines you marked [x] in the newest checklist

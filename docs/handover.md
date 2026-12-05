@@ -1,9 +1,17 @@
-# dsize – project handover (v1.11, 2026-12-05)
+# dsize – project handover (v1.12, 2026-12-05)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.11.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.12.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.12 (find and clean, tree view, rescan here)
+- Browser navigation: `_set_nav(nodes, desc, rows)` marks a folder list (ls, tree, scour, empty, inactive) so a bare number works (`onecmd` -> `_bare`: number, `..`, or a path/drive -> `_jump`, which cds inside the scan, switches to another of this session's scans, else `do_drive`). `_go(arg)` resolves cd/tree targets. `self.view` ("ls"/"tree") picks what `_show_here` draws after cd/up/home/numbers. `default()` prints "Unknown command".
+- `tree`: `_tree_view(limit=25)` with `tree_head()` (scan root, one `…` per hidden level, parent and current named), glyphs `tee`/`elbow`/`ell`; old view is `_tree_deep` (`tree deep`). `ls files` = `_ls_files` (live scandir of the current folder only).
+- `rescan` / `refresh` (`do_refresh = do_rescan`): at the top or `rescan all` = full rescan as before; `rescan drive` = drive root (do_drive --rescan); otherwise `_refresh()`: Scanner on `cur.path()` with `_render` replaced by `_refresh_render` (re-sweep, nothing for 0.3 s), `stop_msg`; grafts children/own/size/files/newest, adds deltas up the parents (newest recomputed with `_own_newest` when it went down), fixes scanned_bytes/files/dirs, swaps big/media/docs under the path, `sc.refreshes` list; the first refresh after a full scan rotates the cache so diff compares with that full scan. `sc.errors`, ext and age stay as of the full scan.
+- Find/clean: `_scope_words`, `_walk_nodes`, `do_scour`, `do_empty` (+ `_empty_check` disk walk, `JUNK_NAMES`, `_app_folder`), `do_inactive` (`parse_age`, `age_words`, `MONTH`), `do_old` accepts ages and `old folders`, `do_offenders`/`do_big` (`_hogs_found` refactored out of `do_hogs`, `recycle_bin_size()` = SHQueryRecycleBinW), `_files_in` (index if min >= --min, else disk walk), `_hash_pool` (ThreadPoolExecutor, 4 workers on SSD/network else 1, stop Event), `do_dupes` (size -> hard links dropped by st_dev/st_ino -> quick_hash -> SHA-256; keeper = newest), `_dupes_print`, `_dupes_action` (keep / clean / move: re-checks the keeper, then do_delete/do_move "all"), `_dupes_guard` (in delete/move: never every copy of a group), `sim_key` + `do_similar`.
+- `do_hash`: a 20+ hex-digit value of the wrong length gets its own message. `Scanner.scan` uses `stop_msg` when set.
+- `tools/bench_scan.py`: control run + "two runs with the same thread count differ" detection -> "The folder changed while the test ran" (not a threading problem); `--selfcheck` builds a static tree, checks every thread count, removes it.
 
 ## New in 1.11 (speed: threads, drive type, hash, diskinfo, bench; open/show everywhere)
 - Scanner: `threads` arg (default 1 = 1.10.3 loop). Per-folder body is `_scan_dir(acc, path, node, hardlinks, winsxs)`; `acc` is the Scanner itself (1 thread) or a `_Tally` per worker (`_scan_threaded`: LifoQueue, pending counter under a lock, `done` Event waited with 0.2 s timeouts so Ctrl+C reaches the main thread on Windows, `_stop` Event, worker exceptions re-raised). `_merge` adds tallies and sorts big/media/docs by path. `_totals()` feeds the live line. `_close_live` drops `_tallies`/`_stop` before pickling. `Live.poke` takes the lock non-blocking (several workers poke).
@@ -98,10 +106,12 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
   - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 82 tests in 1.11). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest 2026-12-05: all OK except `anim off` during scans (fixed in 1.10.3) and boxes for the eyes in classic cmd (ASCII fallback in 1.10.3). 1.10.3 retest: `docs/windows-retest-1.10.3.md`.
+- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 110 tests in 1.12). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest 2026-12-05: all OK except `anim off` during scans (fixed in 1.10.3) and boxes for the eyes in classic cmd (ASCII fallback in 1.10.3). 1.10.3 retest: `docs/windows-retest-1.10.3.md`.
 - Animation stays on with a screen reader (user's choice); `--plain`/`anim off` give screen-reader-friendly output.
 - 1.11 built 2026-12-05 on top of 1.10.3 before its retest came back; 1.10.3 behaviour unchanged. Windows test: `docs/windows-retest-1.11.md` (section 2 = thread benchmark that decides the local-drive default).
-- Next per the plan: 1.12 find & clean (dupes, similar, empty, old, offenders, `refresh`, `scour`).
+- 1.11 Windows test 2026-12-05: all OK. bench_scan "TOTALS DIFFER" on C:\Users was the profile changing between runs (fixed wording in 1.12). Threads: NVMe best 1.44x at 4, Storage Spaces SSD 0.5x, USB no change -> local default stays 1.
+- 1.12 built 2026-12-05: find & clean + tree view + rescan-here. Windows test: `docs/windows-retest-1.12.md`.
+- Next per the plan: 1.13 gather (`collect`, `bridge`), then reports.
 
 ## Backlog
-- Duplicate-file finder (size → partial hash → full hash)
+- Next releases per the 2.0 plan: 1.13 gather (collect, bridge), 1.14 reports, 1.15 seal, 1.16 Hunter.
