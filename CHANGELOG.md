@@ -6,6 +6,39 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.11] - 2026-12-05
+
+The "speed" release of the 2.0 plan: threaded scanning with drive-type detection, file hashes, drive details and a disk speed test. Also new from Chokepoint Labs: open a file, or show it in Explorer, from any numbered list. Built on 1.10.3, whose Windows retest had not come back yet; nothing in 1.10.3's look, animation or launcher behaviour was changed.
+
+### Added
+- **Threaded scan.** `--threads N` (1 to 64) or `threads N` inside dsize (remembered) reads several folders at once with a stdlib thread pool. `--threads 1` is exactly the 1.10.3 loop. Each folder's tree entry is filled only by the worker that reads it, counters go into one tally per worker and are added up at the end, so results are identical to a one-thread scan (a test compares every folder, count, type/age table and file list for 1, 2, 4, 8 and 16 threads). Ctrl+C stops every worker. Safety re-checks before delete/move stay at one thread.
+- **Drive-type detection**, shown in the scan header: `▸ C:\  local disk · SSD (NVMe) · 1 thread · 238.4 GB used`. Windows: `GetDriveTypeW` for network/removable, then `IOCTL_STORAGE_QUERY_PROPERTY` on the volume (seek penalty = HDD or SSD, bus type NVMe/SATA/USB/SD), opened with no access rights so no Administrator is needed. Linux: `/sys/block/*/queue/rotational` and `/proc/mounts`.
+- `hash <#s|file> [md5|sha1|sha256|all]`: a file's hash, SHA-256 by default, several algorithms in one read. Files from 64 MB get Dee's progress bar; Ctrl+C stops cleanly. Online-only cloud files are refused (reading them would download them).
+- `hash <#|file> <expected>`: checks against a value you have (MD5, SHA-1 or SHA-256, picked by length): `(◕‿◕)✓ matches` or `(◔_◔)! does NOT match` with the expected value shown. With no expected value, dsize looks for `file.sha256` / `.sha1` / `.md5` (and `.sha256sum` etc.) or a `SHA256SUMS` / `MD5SUMS` / `CHECKSUMS` file in the same folder (GNU and BSD formats) and checks against it.
+- `diskinfo [folder]`: model, firmware, bus, SSD or HDD, TRIM, file system, volume label, cluster size, logical/physical sector size, space, temperature when Windows reports it, and the thread count a scan would use. Read-only; serial numbers are left out.
+- `bench [quick|full]`: disk speed test where you are. Sequential write and read (1 MB blocks), random 4 KB read and write at queue depth 1 (MB/s, IOPS, latency). quick = 256 MB test file (default), full = 1 GB. Dee runs "at speed" (`≡≡≡(◑‿◑)░░░  45%  518 MB/s`), then a small bar chart scaled to the fastest test. Results are saved in `%LOCALAPPDATA%\dsize\bench.json`; `bench history` shows them side by side, fastest per column in green.
+  - Safety: writes only a new file `_dsize_bench_<random>.tmp`, created with CREATE_NEW (never replaces anything) and FILE_FLAG_DELETE_ON_CLOSE (Windows removes it even after a crash), also deleted in a `finally` and checked gone; if it can't be removed, dsize says so with the exact path. Asks `Start? [y/N]` naming the size first. Refused in OneDrive/Dropbox/Google Drive/iCloud/Box folders (the file would be uploaded). System folders (Windows, Program Files...) use `<drive>:\_dsize_bench\` instead, which dsize creates and removes. Needs room for the file + 10% + 2 GB. Unbuffered, write-through I/O with page-aligned buffers on Windows so the result is the disk, not memory; where a drive refuses that (some network shares) the result is marked "cached, may read high". Test data is random so compressing drives can't inflate it.
+- `tools/bench_scan.py`: times a scan with 1, 2, 4, 8 and 16 threads (each twice) and checks every run gives identical totals. Also in the portable zip: `python\python.exe tools\bench_scan.py C:\Users`.
+- `info` says how many threads the scan used.
+
+### Changed
+- **`open` and `show` work from any numbered list** (top, old, find, hogs, media, docs, match, mem check, diff, ticked, ls) and with a typed path (`open "D:\x\report.pdf"`).
+  - `open <#>`: a file opens in its default app (programs and scripts are still refused, as in 1.3); a folder opens in Explorer, and dsize says "opening folder ... in Explorer".
+  - `show <#>`: Explorer opens on the item's folder with the item selected; for a folder dsize says it is selected in the folder above it and that `open <#>` goes inside.
+  - An item deleted or moved since the list was made: "item 3 is no longer there: ... (moved or deleted since the list was made)". `show` then opens the folder it was in, if that still exists. A bad number names the list and its length.
+  - At most 5 at a time for both.
+- `hogs` now numbers its rows, so `show 2` / `open 2` / `print` work on them.
+- `help` has new Open, Hash and Disk lines.
+
+### Fixed
+- End of input (Ctrl+Z then Enter in a Windows console, or the end of piped commands) now quits instead of printing "Unknown syntax: EOF" forever.
+
+### Notes
+- **Thread defaults differ from the plan, on purpose.** The plan proposed SSD 8, HDD 2, network 16. Measured on Linux with `tools/bench_scan.py`: when every folder listing waits on the network (simulated 2 ms per folder), 8 threads were 3.7x faster (21.6 s → 5.9 s on 9,548 folders). But on a local disk whose listings come straight back, 4 or more threads were 3 to 5x *slower* (`/usr`: 0.46 s with 1 thread, 5.8 s with 4), because the workers queue for Python's interpreter lock on every file. So `auto` is: network shares 8 threads, local SSD/HDD/USB 1 thread, until Chokepoint Labs' Windows numbers (retest sheet, section 2) show whether Windows behaves differently. `threads 8` or `--threads 8` tries more on any drive.
+- Plan questions answered with the plan's own defaults (say if you want different): bench quick 256 MB by default, full 1 GB on request; test file in the current folder, `<drive>:\_dsize_bench\` for system folders; temperature shown when Windows gives it without Administrator, no SMART health. Random 4 KB tests run at queue depth 1 only (depth 4 needs several handles on the same delete-on-close file; left for later).
+- Tested on Linux with Python 3.9, 3.11, 3.12 and 3.13: 82 tests pass (4 skipped: 3 Windows-only, 1 needs a non-root user and passed when run as one). New tests: identical results for 1/2/4/8/16 threads; threaded scan pickles; unreadable folder counted once with threads; Ctrl+C leaves no worker running; thread choice per drive type; scan header names media and threads; Windows device and temperature descriptors parsed from hand-made bytes (serial never shown); hash of several algorithms, expected value match and mismatch, by list number, sibling `.sha256` and `SHA256SUMS`, BSD format, folders and missing files; bench runs and leaves the folder exactly as it was, saves history, needs "y", never replaces an existing file, refuses cloud folders, moves out of system folders, removes the file after Ctrl+C, refuses when space is short; diskinfo; open/show from top, ls and hogs, folder messages, missing items, programs refused, bad numbers; EOF quits. Checked in a pseudo-terminal: Dee at speed during bench, hash progress bar, scan header.
+- **Not testable on Linux, to check on Windows** (`docs/windows-retest-1.11.md`): the Windows drive queries (seek penalty, bus, model, TRIM, sectors, temperature), unbuffered/write-through bench I/O with delete-on-close, Explorer `/select`, opening files from an Administrator window, and whether threads speed up scans on Windows SSDs/HDDs.
+
 ## [1.10.3] - 2026-12-05
 
 Fixes from Chokepoint Labs' Windows retest of 1.10.2 (2026-12-05), plus two approved to-dos.

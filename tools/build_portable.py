@@ -84,6 +84,7 @@ def main():
                 if name.startswith("pyreadline3/") or name.startswith("readline.py") or ".dist-info/" in name:
                     z.writestr("dsize/python/Lib/site-packages/" + name, wz.read(name))
         z.write(os.path.join(ROOT, "dsize.py"), "dsize/dsize.py")
+        z.write(os.path.join(ROOT, "tools", "bench_scan.py"), "dsize/tools/bench_scan.py")     # 1.11 scan timing
         win = os.path.join(ROOT, "packaging", "windows")
         for f in sorted(os.listdir(win)):
             text = open(os.path.join(win, f), encoding="utf-8").read().replace("\r\n", "\n")

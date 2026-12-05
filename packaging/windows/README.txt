@@ -1,5 +1,5 @@
-dsize 1.10.3 - portable disk auditor for Windows
-================================================
+dsize 1.11 - portable disk auditor for Windows
+==============================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
@@ -82,7 +82,10 @@ Inside dsize type  help . Main commands:
   docs with author=chokepoint pages>10            media with holiday   (word in any field)
   play 1      play/open item 1 from the last list in its default app
   play 1-10   several audio/video files play as a playlist (play all = whole list)
-  open 3      open item 3 with its default app     show 3   show it in Explorer
+  open 3      open item 3 of ANY numbered list (top, find, old, hogs, media, docs,
+              match, ls...): a file opens in its default app, a folder in Explorer
+  show 3      open Explorer where item 3 is, with it selected (files and folders)
+  open "D:\x\report.pdf"    show "D:\x\report.pdf"    also work with a path
   match 2                find exact copies of file #2 from the last list (by content, SHA-256)
   match 2 in here        ... only in the current folder (or: in 3, in D:\Backup)
   match "C:\x\a.mp4"     ... any file by path
@@ -102,8 +105,25 @@ Inside dsize type  help . Main commands:
   move all               move items to <drive>:\_dsize_moved\<date_time>\
   restore                list / undo moves
 
+SPEED, HASH AND DISK TESTS (new in 1.11)
+  hash 3                 SHA-256 of file #3 (also: hash 3 md5 / sha1 / all, or a path)
+  hash 3 <expected>      check it against a value from a website: matches or NOT
+                         (MD5, SHA-1 or SHA-256, picked by length). A .sha256 / .md5
+                         or SHA256SUMS file next to the file is checked by itself.
+  diskinfo               drive details where you are: model, NVMe/SATA/USB, SSD or
+                         HDD, TRIM, file system, cluster size, space, temperature
+  bench                  disk speed test here (256 MB test file, asks first);
+                         bench full = 1 GB. Writes ONLY its own temporary file
+                         _dsize_bench_<random>.tmp and deletes it afterwards.
+  bench history          past speed tests side by side, to compare drives
+  threads 8 / threads auto   how many folders a scan reads at once (next scan).
+                         auto: network drives 8, local drives 1. --threads 8
+                         does the same for one run.
+
 SAFETY
-  - Scanning never changes anything.
+  - Scanning never changes anything. bench writes only its own new temporary
+    file (never in OneDrive/Dropbox folders, never over an existing file) and
+    removes it, also after Ctrl+C.
   - delete/move show the full list and only run after you type the exact
     phrase shown (e.g. DELETE 3, PERMANENTLY DELETE 3, MOVE 3).
   - Always refused: drive roots, Windows, Program Files, ProgramData\Microsoft,

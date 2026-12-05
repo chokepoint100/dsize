@@ -1,9 +1,18 @@
-# dsize – project handover (v1.10.3, 2026-12-05)
+# dsize – project handover (v1.11, 2026-12-05)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.10.3.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.11.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.11 (speed: threads, drive type, hash, diskinfo, bench; open/show everywhere)
+- Scanner: `threads` arg (default 1 = 1.10.3 loop). Per-folder body is `_scan_dir(acc, path, node, hardlinks, winsxs)`; `acc` is the Scanner itself (1 thread) or a `_Tally` per worker (`_scan_threaded`: LifoQueue, pending counter under a lock, `done` Event waited with 0.2 s timeouts so Ctrl+C reaches the main thread on Windows, `_stop` Event, worker exceptions re-raised). `_merge` adds tallies and sorts big/media/docs by path. `_totals()` feeds the live line. `_close_live` drops `_tallies`/`_stop` before pickling. `Live.poke` takes the lock non-blocking (several workers poke).
+- `disk_info(path, fresh)` (cached per path): Windows `_win_volume` (GetVolumePathNameW, `\\.\X:` or volume GUID), `_win_open_device` (CreateFileW access 0), `_win_query` (IOCTL_STORAGE_QUERY_PROPERTY 0x2D1400: 0 device -> `parse_device_descriptor`, 6 alignment, 7 seek penalty, 8 TRIM, 52 temperature -> `parse_temperature`, retried on `\\.\PhysicalDriveN` from IOCTL_STORAGE_GET_DEVICE_NUMBER). Linux `_disk_info_linux` (/proc/mounts, /sys/dev/block). `media_label`, `pick_threads(path, wanted)`, `AUTO_THREADS` (network 8, local 1: measured, see CHANGELOG 1.11), global `SCAN_THREADS` (from `--threads`, settings `threads`, `threads` command). `scan_header` shows media + threads; `open_scan` sets `sc.threads_how`.
+- `hash_file(path, algos, progress)` (one read, several algorithms; `full_hash` uses it), `sibling_checksum`, `_sum_lookup` (GNU/BSD/bare). Browser `do_hash` parses trailing algo / expected-hex tokens off the argument, `_hash_one` (cloud refused, Live bar from `HASH_BAR_MIN` 64 MB).
+- Bench: `bench_place` (cloud refused; protected ancestors except drive root/profile/main user folders -> `<drive>\_dsize_bench`), `_BenchFile` (Windows CREATE_NEW + NO_BUFFERING + WRITE_THROUGH + DELETE_ON_CLOSE, VirtualAlloc buffers; else os.open O_EXCL|O_TEMPORARY + fsync + posix_fadvise DONTNEED, `cached` flag), `run_bench` (seq 1 MB blocks, random 4 KB QD1 for 3 s / 8 s), `bench.json` via `load_bench_history`/`save_bench_result`. Browser `do_bench` (prompt, Live with `T.speed_bar`, PermissionError -> `<drive>\_dsize_bench`, result bars, history), `do_diskinfo`, `do_threads`.
+- Open/show: `Browser._targets` (numbers from `last_rows` or a path), `_gone`, `do_open`/`do_show` rewritten; `explorer_select()` module function (mockable). `hogs` remembers rows. `do_EOF` quits.
+- Theme: glyphs `speed` (≡ / =) and `track`; `T.speed_bar()`.
+- `tools/bench_scan.py` (also shipped in the portable zip under tools\).
 
 ## New in 1.10.3 (1.10.2 retest fixes)
 - Animation off = nothing moves: `dee_bar()` returns the plain `bar()` and `Job._render`/`Scanner._render` drop the face/spinner when `not T.animate`; the drive-scan line starts with the word "scanning" instead of a bar. `T.mark()` (verdict) unchanged.
@@ -89,9 +98,10 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
   - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 46 tests). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest 2026-12-05: all OK except `anim off` during scans (fixed in 1.10.3) and boxes for the eyes in classic cmd (ASCII fallback in 1.10.3). 1.10.3 retest: `docs/windows-retest-1.10.3.md`.
+- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 82 tests in 1.11). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest 2026-12-05: all OK except `anim off` during scans (fixed in 1.10.3) and boxes for the eyes in classic cmd (ASCII fallback in 1.10.3). 1.10.3 retest: `docs/windows-retest-1.10.3.md`.
 - Animation stays on with a screen reader (user's choice); `--plain`/`anim off` give screen-reader-friendly output.
-- Next per the 2.0 plan: 1.11 speed (threaded scan, SSD/HDD/network detection shown in the scan header, hash, bench/diskinfo).
+- 1.11 built 2026-12-05 on top of 1.10.3 before its retest came back; 1.10.3 behaviour unchanged. Windows test: `docs/windows-retest-1.11.md` (section 2 = thread benchmark that decides the local-drive default).
+- Next per the plan: 1.12 find & clean (dupes, similar, empty, old, offenders, `refresh`, `scour`).
 
 ## Backlog
 - Duplicate-file finder (size → partial hash → full hash)
