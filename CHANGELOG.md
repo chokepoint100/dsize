@@ -6,6 +6,27 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.10.3] - 2026-12-05
+
+Fixes from Chokepoint Labs' Windows retest of 1.10.2 (2026-12-05), plus two approved to-dos.
+
+### Fixed
+- **`anim off` now stops all motion, not only the splash.** In 1.10.2 the no-animation line still drew Dee riding the bar with changing eyes, and the folder-scan spinner still turned. With `anim off` (or `--no-anim` for one run) a scan now shows one plain line of words and numbers, rewritten at most 4 times a second: `scanning  45%  12.0 GB / 98.2 GB  ETA 01:10 · 120,331 files · 2,950/s · C:\Users`. `match`, `mem check` and `docs contains` show `comparing 12/40 (30%)`. The scan still ends with Dee's verdict, for example `(◕‿◕)✓ spotless`. `anim off` is remembered in settings.json; `anim on` (or `anim`) brings Dee back.
+
+### Changed
+- **Classic console font without Dee's eyes: ASCII look automatically.** The classic console window (cmd or PowerShell not inside Windows Terminal) cannot borrow characters from other fonts, so with Consolas, Lucida Console or a raster font the eyes `◔◑◕` show as boxes. dsize now asks Windows which font the window uses and whether it has those characters. If not, Dee uses the ASCII look `(o_o)`, and `theme` names the font. Windows Terminal, and classic windows whose font has the characters, keep the Unicode default (Chokepoint Labs' decision of 2026-12-04). An explicit `glyphs unicode` (or `--glyphs unicode`) still wins; dsize then warns that this font may show boxes.
+- **Double-click launchers open in Windows Terminal** when it is installed. `dsize.cmd`, `dsize-admin.cmd` and the in-app `admin` command start dsize in a new Windows Terminal window (title "dsize", same start folder, same options, Administrator when asked for), and the classic window closes. Without Windows Terminal, dsize runs in the classic window as before. Typed in an open cmd or PowerShell window, dsize stays in that window. To keep the classic window for double-clicks: `wt off` inside dsize (remembered; `wt on` undoes it), or `--no-wt` / `setx DSIZE_OPTIONS "--no-wt"`.
+
+### Added
+- `glyphs auto` (and `--glyphs auto`): forget a remembered `glyphs unicode`/`glyphs ascii` and let dsize choose again.
+- `wt [on|off]` command (see above). Plain `wt` says the current setting and which kind of window you are in.
+- **`admin` on a standard (non-administrator) account.** dsize now checks the Windows account first. On a standard account it says that Windows will ask for the name and password of an administrator account, and that choosing No keeps dsize running as it is. If Windows does not give permission (No, no password, or a policy that refuses), dsize says: "Windows did not give Administrator permission ... this window keeps running without Administrator rights, and folders it can't read stay counted as unreadable." If Windows starts the new window without Administrator rights anyway (UAC switched off), that window says so at the top.
+
+### Notes
+- Chokepoint Labs' question: *what if the user has no administrator rights?* Windows' permission prompt then asks for an administrator's user name and password instead of Yes/No. Someone who knows one can type it, and dsize opens as Administrator under that account. Without one, choose No: nothing changes, the first window keeps running without admin rights, and protected folders (other users' profiles, System Volume Information, parts of Windows) are counted as unreadable in the `(◔_◔)! done ... unreadable` line. Scanning, listing and cleaning your own files work the same.
+- Tested on Linux with Python 3.9 and 3.13: 55 tests pass (3 Windows-only skipped). New tests: with animation off the scan line, folder-scan line and job line are identical on every redraw and contain no eyes or bar characters, while the verdict keeps Dee; `--no-anim` works for one run and is not saved; ASCII when a classic console font lacks the eyes, Unicode when the font has them, when the font can't be read, or in Windows Terminal, and `glyphs unicode` wins; the Windows Terminal command line (paths with spaces, `;` escaped, `--no-wt` added so it never bounces twice) and the cases where it is not used; the admin messages for a standard account. Checked in a pseudo-terminal: a real scan with `anim off` saved shows only the plain line and ends with `(◕‿◕)✓ spotless`.
+- Not testable on Linux, to check on Windows: the font check (GetCurrentConsoleFontEx + GetGlyphIndicesW), the launchers' double-click detection and the hand-over to Windows Terminal (also elevated), the account-type check, and the screen-reader experience in Windows Terminal. `docs/windows-retest-1.10.3.md` covers these.
+
 ## [1.10.2] - 2026-12-04
 
 ### Added

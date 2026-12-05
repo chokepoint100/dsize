@@ -22,7 +22,9 @@ python dsize.py --version        show the version (inside dsize: version)
 python dsize.py --theme-test     check colours, glyphs and Dee in this console
 ```
 
-Run as Administrator for a complete scan.
+Run as Administrator for a complete scan (`admin` inside dsize, or `dsize-admin.cmd`).
+
+**No administrator rights?** On a standard Windows account, the permission prompt asks for an administrator's user name and password. Without one, choose No: dsize keeps running without admin rights, everything works the same, and folders it can't read (other users' profiles, System Volume Information, parts of Windows) are counted as unreadable.
 
 ## Commands
 
@@ -48,12 +50,15 @@ dsize draws through one theme: a teal-to-blue palette, and Dee, a small robot va
 | Situation | What you get |
 |---|---|
 | Windows Terminal (also cmd/PowerShell opened in it by Windows 11) | 24-bit colour, Unicode Dee, start-up animation |
-| Classic console (conhost) | 256 colours, Unicode Dee, start-up animation |
+| Classic console (conhost) whose font has Dee's eyes | 256 colours, Unicode Dee, start-up animation |
+| Classic console with Consolas, Lucida Console or a raster font | 256 colours, ASCII Dee `(o_o)` (those fonts show boxes); `glyphs unicode` forces the round eyes |
 | Piped, `NO_COLOR`, or `--plain` | plain text, no colour, no motion |
 
-Inside dsize, `anim on|off`, `glyphs unicode|ascii` and `plain on|off` change the look, and dsize remembers your choice next time (`%LOCALAPPDATA%\dsize\settings.json`).
+Inside dsize, `anim on|off`, `glyphs unicode|ascii|auto` and `plain on|off` change the look, and dsize remembers your choice next time (`%LOCALAPPDATA%\dsize\settings.json`). With `anim off` nothing moves: progress is one plain line of words and numbers, and results still end with Dee's verdict.
 
-Options: `--plain`, `--no-splash`, `--anim` / `--no-anim`, `--glyphs unicode\|ascii`, `--tab` / `--no-tab`, `--theme-test`. Set `DSIZE_OPTIONS` (for example `setx DSIZE_OPTIONS "--no-splash"`) to keep options for double-click starts. Delete/move confirmations never animate: they stay plain bold red.
+Double-clicking `dsize.cmd` or `dsize-admin.cmd` opens dsize in Windows Terminal when it is installed, otherwise in the classic window. Typed in an open window, dsize stays there. `wt off` inside dsize (or `--no-wt`) keeps double-clicks in the classic window.
+
+Options: `--plain`, `--no-splash`, `--anim` / `--no-anim`, `--no-wt`, `--glyphs unicode\|ascii`, `--tab` / `--no-tab`, `--theme-test`. Set `DSIZE_OPTIONS` (for example `setx DSIZE_OPTIONS "--no-splash"`) to keep options for double-click starts. Delete/move confirmations never animate: they stay plain bold red.
 
 Tab completes commands, folder names, paths and drive letters. On Windows it needs `pyreadline3`, which the portable zip includes; dsize.py itself stays standard-library only.
 

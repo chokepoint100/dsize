@@ -1,6 +1,14 @@
 @echo off
 rem dsize portable launcher.
 rem Double-click: pick drive(s) from a list.   Or run:  dsize D:\   /  dsize C:\ E:\   /  dsize C:\ --load
+rem 1.10.3: a double-click opens dsize in Windows Terminal when it is installed (falls back to this window).
+rem         Typed in an open cmd or PowerShell window, dsize stays in that window.
+rem         To always stay in the classic window: type  wt off  inside dsize, or add --no-wt.
 setlocal
+rem DSIZE_CLICK=1 when cmd.exe was started just to run this file (double-click, or the admin launchers)
+setlocal EnableDelayedExpansion
+set "DSIZE_CLICK="
+if /i not "!cmdcmdline:/c =!"=="!cmdcmdline!" set "DSIZE_CLICK=1"
+endlocal & set "DSIZE_CLICK=%DSIZE_CLICK%"
 "%~dp0python\python.exe" -I "%~dp0dsize.py" %*
 if errorlevel 1 pause

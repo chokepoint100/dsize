@@ -485,7 +485,7 @@ class TestTheme(Base):
     def colour_on(self, unicode=True):
         t = dsize.T
         t.setup(stream=io.StringIO())
-        t.color, t.unicode, t.faces, t.tty = "true", unicode, True, True
+        t.color, t.unicode, t.faces, t.tty, t.animate = "true", unicode, True, True, True
         t._fill_c()
         return t
 
@@ -702,6 +702,130 @@ class TestTheme(Base):
             dsize.T.test_screen()
         self.assertIn("colour     none", out.getvalue())
         self.assertIn("Done: spotless", out.getvalue())
+
+    # ---- 1.10.3 ----
+    def test_anim_off_means_nothing_moves(self):
+        """anim off / --no-anim: no Dee riding the bar, no spinner - words and numbers only; the verdict keeps Dee."""
+        t = self.colour_on(True)
+        t.animate = False
+        for f in (0, 0.5, 1):
+            self.assertEqual(dsize._ANSI_RE.sub("", t.dee_bar(f, 10)), dsize.bar(f, 10))
+        sc = dsize.Scanner(self.root, quiet=True)
+        sc.scan()
+        sc.started = time.time() - 1
+        for target in (0, 10 * MB):
+            sc.target = target
+            frames = {dsize._ANSI_RE.sub("", "|".join(sc._render(k))) for k in range(8)}
+            self.assertEqual(len(frames), 1, frames)                 # identical every tick: nothing moves
+            line = frames.pop()
+            self.assertIn("scanning", line)
+            for ch in "○◔◑◕●(░█":
+                self.assertNotIn(ch, line)
+        j = dsize.Job("comparing", total=4)
+        j.n = 2
+        frames = {dsize._ANSI_RE.sub("", j._render(k)[0]) for k in range(8)}
+        self.assertEqual(frames, {"  comparing 2/4 (50%)"})
+        j = dsize.Job("checking files")
+        self.assertEqual({dsize._ANSI_RE.sub("", j._render(k)[0]) for k in range(8)}, {"  checking files"})
+        self.assertEqual(dsize._ANSI_RE.sub("", t.mark("done")), "(◕‿◕)✓")     # verdict still Dee
+        t.animate = True
+        self.assertIn("◑", dsize._ANSI_RE.sub("", t.dee_bar(0.5, 10)))
+
+    def test_no_anim_flag_for_one_run(self):
+        class Tty(io.StringIO):
+            encoding = "utf-8"
+
+            def isatty(self):
+                return True
+        with mock.patch.object(dsize.Theme, "_enable_vt", staticmethod(lambda: True)), \
+                mock.patch.object(dsize.sys, "argv", ["dsize", "--no-anim", "--version"]), \
+                mock.patch.object(dsize.sys, "stdout", Tty()):
+            dsize.save_setting("anim", True)
+            dsize.main()
+            self.assertFalse(dsize.T.animate)
+            self.assertFalse(dsize.T.splash)
+            self.assertTrue(dsize.load_settings()["anim"])          # --no-anim is not remembered
+            self.assertEqual(dsize.Job("x").mode, "line")
+
+    def classic(self, font, glyphs=None, wt=False):
+        class Tty(io.StringIO):
+            encoding = "utf-8"
+
+            def isatty(self):
+                return True
+        env = {"WT_SESSION": "1"} if wt else {}
+        with mock.patch.object(dsize, "IS_WIN", True), \
+                mock.patch.object(dsize.Theme, "_enable_vt", staticmethod(lambda: True)), \
+                mock.patch.object(dsize.Theme, "_conpty", staticmethod(lambda: False)), \
+                mock.patch.object(dsize.Theme, "screen_reader", staticmethod(lambda: False)), \
+                mock.patch.object(dsize.Theme, "_console_font", staticmethod(lambda chars=None: font)), \
+                mock.patch.dict(os.environ, env):
+            if not wt:
+                os.environ.pop("WT_SESSION", None)
+            return dsize.T.setup(stream=Tty(), glyphs=glyphs)
+
+    def test_classic_console_font_without_eyes_gets_ascii(self):
+        t = self.classic(("Consolas", False))
+        self.assertFalse(t.unicode)
+        self.assertIn("Consolas", t.why["glyphs"])
+        self.assertTrue(t.animate)                                   # only the glyphs change
+        self.assertTrue(self.classic(("Cascadia Mono", True)).unicode)
+        self.assertTrue(self.classic(None).unicode)                  # can't tell: keep the Unicode default
+        self.assertTrue(self.classic(("Consolas", False), glyphs="unicode").unicode)   # explicit choice wins
+        self.assertFalse(self.classic(("Cascadia Mono", True), glyphs="ascii").unicode)
+        self.assertTrue(self.classic(("Consolas", False), wt=True).unicode)            # Windows Terminal
+
+    def test_glyphs_unicode_in_boxy_font_warns(self):
+        b = self.browser()
+        self.classic(("Lucida Console", False))
+        dsize.T.faces = True
+        out = self.run_cmd(b, "glyphs unicode")
+        self.assertTrue(dsize.T.unicode)
+        self.assertIn("Lucida Console", out)
+        self.assertEqual(dsize.load_settings()["glyphs"], "unicode")
+        self.assertIn("Now: unicode (glyphs unicode)", self.run_cmd(b, "glyphs"))
+        with mock.patch.object(dsize, "IS_WIN", True), \
+                mock.patch.object(dsize.Theme, "_enable_vt", staticmethod(lambda: True)), \
+                mock.patch.object(dsize.Theme, "_conpty", staticmethod(lambda: False)), \
+                mock.patch.object(dsize.Theme, "_console_font", staticmethod(lambda chars=None: ("Lucida Console", False))):
+            out = self.run_cmd(b, "glyphs auto")
+        self.assertFalse(dsize.T.unicode)                      # automatic: this font gets ASCII again
+        self.assertIn("Lucida Console", out)
+        self.assertNotIn("glyphs", dsize.load_settings())
+
+    def test_wt_command_and_when_it_is_used(self):
+        cmdline = dsize.wt_command([r"C:\My Stuff", "--min", "5"], r"C:\wt.exe", cwd="C:\\")
+        self.assertTrue(cmdline.startswith(r"C:\wt.exe -w new --title dsize -d C:\ "))
+        self.assertIn('"C:\\My Stuff"', cmdline)
+        self.assertTrue(cmdline.endswith("--min 5 --no-wt"))
+        self.assertIn("a\\;b", dsize.wt_command(["a;b"], "wt"))           # ; would open a second tab
+        self.assertFalse(dsize.open_in_terminal([]))                         # not Windows / not a double-click
+        with mock.patch.object(dsize, "IS_WIN", True), mock.patch.dict(os.environ, {"DSIZE_CLICK": "1"}):
+            os.environ.pop("WT_SESSION", None)
+            self.assertFalse(dsize.open_in_terminal([], no_wt=True))
+            dsize.save_setting("wt", False)
+            self.assertFalse(dsize.open_in_terminal([]))
+        b = self.browser()
+        self.assertIn("off", self.run_cmd(b, "wt"))
+        self.run_cmd(b, "wt on")
+        self.assertTrue(dsize.load_settings()["wt"])
+
+    def test_admin_for_a_standard_user(self):
+        prog, params, folder = dsize.admin_command(["C:\\"])
+        self.assertTrue(params.endswith("--from-admin"))
+        self.assertIn("keeps running without Administrator rights", dsize.NO_ADMIN_TEXT)
+        self.assertIn("unreadable", dsize.NO_ADMIN_TEXT)
+        b = self.browser()
+        with mock.patch.object(dsize, "is_elevated", lambda: False), \
+                mock.patch.object(dsize, "elevation_type", lambda: "standard"), \
+                mock.patch.object(dsize, "run_as_admin", lambda paths: (False, dsize.NO_ADMIN_TEXT)):
+            out = self.run_cmd(b, "admin")
+        self.assertIn("not an administrator", out)
+        self.assertIn("password", out)
+        self.assertIn("Nothing changed", out)
+        self.assertNotIn("stays open", out)
+        if not dsize.IS_WIN:
+            self.assertEqual(dsize.elevation_type(), "")
 
 
 if __name__ == "__main__":

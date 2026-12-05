@@ -1,9 +1,16 @@
-# dsize – project handover (v1.10.2, 2026-12-04)
+# dsize – project handover (v1.10.3, 2026-12-05)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.10.2.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.10.3.zip` (dsize + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.10.3 (1.10.2 retest fixes)
+- Animation off = nothing moves: `dee_bar()` returns the plain `bar()` and `Job._render`/`Scanner._render` drop the face/spinner when `not T.animate`; the drive-scan line starts with the word "scanning" instead of a bar. `T.mark()` (verdict) unchanged.
+- `Theme._console_font()` (Windows, classic console only): `GetCurrentConsoleFontEx` face name; raster font -> lacks; TrueType -> GDI `CreateFontW` + `GetGlyphIndicesW(GGI_MARK_NONEXISTING_GLYPHS)` on `◔◑◕‿`. Lacking -> ASCII by default (`T.why["glyphs"]` names the font). Explicit `glyphs` (flag or settings.json) wins. `T.font`, `T.wt` stored.
+- Windows Terminal hand-off: `dsize.cmd` sets `DSIZE_CLICK=1` when `%cmdcmdline%` contains `/c ` (cmd started for this file); `open_in_terminal()` in `main()` relaunches via `wt_command()` (`wt -w new --title dsize -d <cwd> <python> [-I] dsize.py <args> --no-wt`, `;` escaped) only if: DSIZE_CLICK, no WT_SESSION, not `_conpty()`, `GetConsoleProcessList` <= 2 (console made for this double-click), `wt.exe` on PATH, settings `wt` not False, no `--no-wt`. Any failure -> runs in place.
+- `elevation_type()` (TokenElevationType: standard/limited/full); `do_admin` warns standard accounts about the password prompt; `NO_ADMIN_TEXT` for ShellExecute 5; `admin_command` adds hidden `--from-admin`, and a non-elevated `--from-admin` window says so at start-up.
+- Settings keys now `anim`, `glyphs`, `plain`, `wt`.
 
 ## New in 1.10.2
 - `admin_command(paths)` (portable `dsize.cmd` next to dsize.py, else `sys.executable [-I] dsize.py`), `run_as_admin(paths)` (`ShellExecuteW` verb `runas`; 5 = UAC cancelled), Browser `do_admin` relaunches on `self.sc.root`.
@@ -82,7 +89,7 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
   - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 46 tests). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest (covers 1.10.1 too): `docs/windows-retest-1.10.2.md`.
+- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 46 tests). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest 2026-12-05: all OK except `anim off` during scans (fixed in 1.10.3) and boxes for the eyes in classic cmd (ASCII fallback in 1.10.3). 1.10.3 retest: `docs/windows-retest-1.10.3.md`.
 - Animation stays on with a screen reader (user's choice); `--plain`/`anim off` give screen-reader-friendly output.
 - Next per the 2.0 plan: 1.11 speed (threaded scan, SSD/HDD/network detection shown in the scan header, hash, bench/diskinfo).
 
