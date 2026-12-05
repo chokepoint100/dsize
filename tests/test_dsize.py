@@ -830,3 +830,312 @@ class TestTheme(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------- 1.11: threaded scan, hash, bench, diskinfo, open/show ----------
+def scan_summary(sc, node):
+    """Everything a scan produces that must not depend on the number of threads."""
+    sizes = {}
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        sizes[n.path()] = (n.size, n.files, n.own, n.newest, sorted(n.children))
+        stack.extend(n.children.values())
+    counts = {k: getattr(sc, k) for k in dsize._Tally.COUNTS}
+    return (sizes, counts, sorted(sc.ext.items()), sorted(sc.age.items()),
+            sorted(sc.big), sorted(sc.media), sorted(sc.docs))
+
+
+class TestThreadedScan(Base):
+    def _tree(self):
+        for i in range(12):
+            for j in range(5):
+                write(os.path.join(self.root, "t%d" % i, "s%d" % j, "f%d.mp4" % j), 150 * 1024 + i * j)
+                write(os.path.join(self.root, "t%d" % i, "s%d" % j, "doc%d.pdf" % j), text="pdf %d %d" % (i, j))
+        write(os.path.join(self.root, "t3", "huge.iso"), 11 * MB)
+
+    def test_threads_give_identical_results(self):
+        self._tree()
+        sc1 = dsize.Scanner(self.root, quiet=True, threads=1)
+        want = scan_summary(sc1, sc1.scan())
+        for n in (2, 4, 8, 16):
+            sc = dsize.Scanner(self.root, quiet=True, threads=n)
+            got = scan_summary(sc, sc.scan())
+            self.assertEqual(got, want, "%d threads" % n)
+            self.assertFalse(hasattr(sc, "_tallies") and sc._tallies, "tallies are dropped after the merge")
+
+    def test_threaded_scan_pickles(self):
+        self._tree()
+        sc = dsize.Scanner(self.root, quiet=True, threads=4)
+        node = sc.scan()
+        import pickle
+        with mock.patch.dict(sys.modules, {"dsize": dsize}):
+            sc2, node2 = pickle.loads(pickle.dumps((sc, node)))
+        self.assertEqual(node2.size, node.size)
+
+    def test_threaded_scan_unreadable_folder(self):
+        if dsize.IS_WIN or os.geteuid() == 0:
+            self.skipTest("needs a folder the test user can't read (not root, not Windows)")
+        locked = os.path.join(self.root, "locked")
+        write(os.path.join(locked, "x.bin"), 10)
+        os.chmod(locked, 0)
+        try:
+            sc = dsize.Scanner(self.root, quiet=True, threads=4)
+            sc.scan()
+            self.assertEqual(sc.errors, 1)
+        finally:
+            os.chmod(locked, 0o755)
+
+    def test_ctrl_c_stops_workers(self):
+        self._tree()
+        sc = dsize.Scanner(self.root, quiet=True, threads=4)
+        real = sc._scan_dir
+        calls = []
+
+        def slow(*a):
+            calls.append(1)
+            if len(calls) == 5:
+                raise KeyboardInterrupt
+            return real(*a)
+        sc._scan_dir = slow
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                sc.scan()
+        import threading
+        time.sleep(0.3)
+        self.assertFalse([t for t in threading.enumerate() if t.name.startswith("dsize-scan")])
+
+    def test_pick_threads(self):
+        with mock.patch.object(dsize, "disk_info", lambda p, fresh=False: {"kind": "ssd"}):
+            self.assertEqual(dsize.pick_threads(self.root), (dsize.AUTO_THREADS["ssd"], "auto"))
+            self.assertEqual(dsize.pick_threads(self.root, 3), (3, "chosen"))
+        for kind, n in (("hdd", 1), ("network", 8), ("removable", 1), ("unknown", 1)):
+            with mock.patch.object(dsize, "disk_info", lambda p, fresh=False, k=kind: {"kind": k}):
+                self.assertEqual(dsize.pick_threads(self.root)[0], n)
+
+    def test_scan_header_names_media_and_threads(self):
+        sc = dsize.Scanner(self.root, quiet=True, threads=8)
+        with mock.patch.object(dsize, "disk_info", lambda p, fresh=False: {"kind": "ssd", "bus": "NVMe"}):
+            h = dsize._ANSI_RE.sub("", dsize.scan_header(sc))
+        self.assertIn("SSD (NVMe)", h)
+        self.assertIn("8 threads", h)
+
+    def test_disk_info_never_raises(self):
+        info = dsize.disk_info(self.root, fresh=True)
+        self.assertIn(info["kind"], ("ssd", "hdd", "network", "removable", "unknown"))
+        self.assertIn("free", info)
+
+
+class TestDescriptors(unittest.TestCase):
+    def test_device_descriptor(self):
+        raw = bytearray(80)
+        dsize._st.pack_into("<II", raw, 0, 1, 80)
+        raw[10] = 0
+        vend, prod, rev, ser = 40, 48, 64, 72
+        dsize._st.pack_into("<5I", raw, 12, vend, prod, rev, ser, 17)
+        raw[vend:vend + 5] = b"ACME\0"
+        raw[prod:prod + 12] = b"Fast SSD 1T\0"
+        raw[rev:rev + 6] = b"FW123\0"
+        raw[ser:ser + 6] = b"SECRT\0"
+        d = dsize.parse_device_descriptor(bytes(raw))
+        self.assertEqual(d["model"], "ACME Fast SSD 1T")
+        self.assertEqual(d["firmware"], "FW123")
+        self.assertEqual(d["bus"], "NVMe")
+        self.assertFalse(d["removable"])
+        self.assertNotIn("SECRT", repr(d))          # serial numbers are left out
+        self.assertEqual(dsize.parse_device_descriptor(b"short"), {})
+
+    def test_temperature(self):
+        raw = bytearray(40)
+        dsize._st.pack_into("<H", raw, 12, 1)
+        dsize._st.pack_into("<h", raw, 26, 38)
+        self.assertEqual(dsize.parse_temperature(bytes(raw)), 38)
+        dsize._st.pack_into("<H", raw, 12, 0)
+        self.assertIsNone(dsize.parse_temperature(bytes(raw)))
+
+
+class TestHash(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.f = write(os.path.join(self.root, "c", "win.iso"), text="hello world\n")
+        import hashlib
+        self.sha = hashlib.sha256(b"hello world\n").hexdigest()
+        self.md5 = hashlib.md5(b"hello world\n").hexdigest()
+
+    def test_hash_file_multi(self):
+        got = dsize.hash_file(self.f, ("md5", "sha1", "sha256"))
+        self.assertEqual(got["sha256"], self.sha)
+        self.assertEqual(got["md5"], self.md5)
+        self.assertEqual(dsize.full_hash(self.f), self.sha)
+
+    def test_show_and_expected(self):
+        b = self.browser()
+        out = self.run_cmd(b, 'hash "%s"' % self.f)
+        self.assertIn(self.sha, out)
+        out = self.run_cmd(b, 'hash "%s" md5' % self.f)
+        self.assertIn(self.md5, out)
+        self.assertNotIn(self.sha, out)
+        out = self.run_cmd(b, 'hash "%s" %s' % (self.f, self.md5.upper()))
+        self.assertIn("matches the expected value (MD5)", out)
+        out = self.run_cmd(b, 'hash "%s" %s' % (self.f, "0" * 64))
+        self.assertIn("does NOT match", out)
+
+    def test_hash_by_number(self):
+        b = self.browser()
+        self.run_cmd(b, "find *.bin")
+        out = self.run_cmd(b, "hash 1 sha1")
+        self.assertIn("SHA-1", out)
+
+    def test_sibling_files(self):
+        b = self.browser()
+        write(self.f + ".sha256", text="%s *win.iso\n" % self.sha)
+        out = self.run_cmd(b, 'hash "%s"' % self.f)
+        self.assertIn("matches win.iso.sha256", out)
+        os.remove(self.f + ".sha256")
+        write(os.path.join(self.root, "c", "SHA256SUMS"), text="%s  other.iso\n%s  win.iso\n" % ("1" * 64, "2" * 64))
+        out = self.run_cmd(b, 'hash "%s"' % self.f)
+        self.assertIn("does NOT match SHA256SUMS", out)
+
+    def test_sum_formats(self):
+        self.assertEqual(dsize._sum_lookup("SHA256 (win.iso) = %s" % self.sha, "win.iso"), self.sha)
+        self.assertEqual(dsize._sum_lookup(self.md5 + "\n", "win.iso"), self.md5)
+        self.assertIsNone(dsize._sum_lookup("%s  other.iso\n%s  more.iso" % (self.sha, self.sha), "win.iso"))
+
+    def test_folder_and_missing(self):
+        b = self.browser()
+        self.assertIn("is a folder", self.run_cmd(b, 'hash "%s"' % self.folder_b))
+        self.assertIn("not found", self.run_cmd(b, 'hash "%s"' % os.path.join(self.root, "nope.bin")))
+
+
+class TestBench(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.p = [mock.patch.dict(dsize.BENCH_SIZES, {"quick": 4 * MB, "full": 8 * MB}),
+                  mock.patch.dict(dsize.BENCH_RANDOM_SECONDS, {"quick": 0.2, "full": 0.2}),
+                  mock.patch.object(dsize, "BENCH_SPARE", 0)]
+        for p in self.p:
+            p.start()
+
+    def tearDown(self):
+        for p in self.p:
+            p.stop()
+        Base.tearDown(self)
+
+    def leftovers(self, folder):
+        return [f for f in os.listdir(folder) if f.startswith("_dsize_bench")]
+
+    def test_bench_runs_and_cleans_up(self):
+        b = self.browser()
+        before = sorted(os.listdir(self.root))
+        out = self.run_cmd(b, "bench", "y")
+        self.assertIn("bench done", out)
+        self.assertIn("4K write", out)
+        self.assertEqual(sorted(os.listdir(self.root)), before)
+        hist = dsize.load_bench_history()
+        self.assertEqual(len(hist), 1)
+        self.assertGreater(hist[0]["seq_read"], 0)
+        self.assertIn("seq read", self.run_cmd(b, "bench history"))
+
+    def test_bench_needs_yes(self):
+        b = self.browser()
+        out = self.run_cmd(b, "bench", "n")
+        self.assertIn("Not started", out)
+        self.assertEqual(self.leftovers(self.root), [])
+        self.assertEqual(dsize.load_bench_history(), [])
+
+    def test_bench_never_replaces_a_file(self):
+        mine = write(os.path.join(self.root, "_dsize_bench_00000000.tmp"), text="keep me")
+        with mock.patch("os.urandom", lambda n: b"\0" * n):
+            with self.assertRaises(FileExistsError):
+                dsize._BenchFile(self.root)
+        with open(mine) as f:
+            self.assertEqual(f.read(), "keep me")
+
+    def test_bench_refuses_cloud_folders(self):
+        b = self.browser()
+        with mock.patch.object(dsize, "cloud_service", lambda p: "OneDrive"):
+            out = self.run_cmd(b, "bench", "y")
+        self.assertIn("synced by OneDrive", out)
+        self.assertEqual(self.leftovers(self.root), [])
+
+    def test_bench_system_folder_goes_elsewhere(self):
+        if dsize.IS_WIN:
+            place, why = dsize.bench_place(r"C:\Windows\Temp")
+            self.assertEqual(place.lower(), r"c:\_dsize_bench")
+        else:
+            place, why = dsize.bench_place("/usr/lib")
+            self.assertEqual(place, os.path.join(os.sep, "_dsize_bench"))
+        self.assertIsNone(why)
+        self.assertEqual(dsize.bench_place(self.root), (os.path.abspath(self.root), None))
+
+    def test_bench_ctrl_c_removes_file(self):
+        b = self.browser()
+
+        def boom(*a, **k):
+            raise KeyboardInterrupt
+        with mock.patch.object(dsize, "run_bench", boom):
+            out = self.run_cmd(b, "bench", "y")
+        self.assertIn("bench stopped", out)
+        self.assertEqual(self.leftovers(self.root), [])
+
+    def test_not_enough_space(self):
+        b = self.browser()
+        with mock.patch.object(dsize, "disk_info", lambda p, fresh=False: {"kind": "ssd", "free": 1 * MB}):
+            out = self.run_cmd(b, "bench", "y")
+        self.assertIn("not enough free space", out)
+
+    def test_diskinfo(self):
+        b = self.browser()
+        out = self.run_cmd(b, "diskinfo")
+        self.assertIn("Bus, media", out)
+        self.assertIn("Space", out)
+
+
+class TestOpenShow(Base):
+    def test_open_and_show_any_list(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        opened, shown = [], []
+        with mock.patch.object(dsize, "launch", lambda p: opened.append(p)), \
+                mock.patch.object(dsize, "explorer_select", lambda p: shown.append(p)):
+            self.run_cmd(b, "open 1")
+            self.run_cmd(b, "show 2")
+            self.run_cmd(b, "ls")
+            out = self.run_cmd(b, "open %d" % self.ls_index(b, "b"))
+            self.assertIn("opening folder", out)
+            out = self.run_cmd(b, "show %d" % self.ls_index(b, "b"))
+            self.assertIn("showing folder", out)
+            self.run_cmd(b, "hogs")
+        self.assertEqual(os.path.normcase(opened[0]), os.path.normcase(self.big1))
+        self.assertEqual(os.path.normcase(shown[0]), os.path.normcase(self.big2))
+        self.assertEqual(os.path.normcase(opened[1]), os.path.normcase(self.folder_b))
+        self.assertEqual(os.path.normcase(shown[1]), os.path.normcase(self.folder_b))
+
+    def test_missing_file(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        os.remove(self.big1)
+        opened = []
+        with mock.patch.object(dsize, "launch", lambda p: opened.append(p)), \
+                mock.patch.object(dsize, "explorer_select", lambda p: opened.append(("sel", p))):
+            out = self.run_cmd(b, "open 1")
+            self.assertIn("item 1 is no longer there", out)
+            self.assertEqual(opened, [])
+            out = self.run_cmd(b, "show 1")
+            self.assertIn("opening the folder it was in", out)
+        self.assertEqual(os.path.normcase(opened[0]), os.path.normcase(os.path.dirname(self.big1)))
+
+    def test_open_refuses_programs_and_bad_numbers(self):
+        exe = write(os.path.join(self.root, "a", "setup.exe"), 11 * MB)
+        b = self.browser()
+        self.run_cmd(b, "find *.exe")
+        with mock.patch.object(dsize, "launch", lambda p: self.fail("must not run programs")):
+            out = self.run_cmd(b, "open 1")
+        self.assertIn("would run a program", out)
+        self.assertIn("outside", self.run_cmd(b, "open 9"))
+        self.assertTrue(os.path.exists(exe))
+
+    def test_eof_quits(self):
+        b = self.browser()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(b.onecmd("EOF"))

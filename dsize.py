@@ -35,7 +35,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.10.3"
+VERSION = "1.11"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -165,6 +165,7 @@ class Theme(object):
     GLYPHS = {   # name: (unicode, ascii)
         "clean": ("░", "-"), "dirty": ("█", "#"), "ok": ("✓", " ok"), "warn": ("!", "!"), "error": ("⚡", "!!"),
         "bullet": ("▸", ">"), "dot": ("·", "-"), "full": ("█", "#"), "empty": ("░", "-"), "refresh": ("↻", "<~"),
+        "speed": ("≡", "="), "track": ("░", "-"),
     }
 
     def __init__(self):
@@ -451,6 +452,17 @@ class Theme(object):
             return bar(frac, width)
         return clean + face + dirty
 
+    def speed_bar(self, frac, width=24, tick=0):
+        """1.11 bench: Dee at speed - speed lines behind it (brand gradient), clean track ahead (dust)."""
+        frac = max(0.0, min(1.0, frac))
+        pos = int(round(frac * width))
+        face = self.face("working", frac, tick) if self.animate else ""
+        if not face:
+            return bar(frac, width)
+        lines = "".join(self.brand(i, width, self.g("speed")) for i in range(pos)) if self.color != "none" \
+            else self.g("speed") * pos
+        return lines + face + self.c("dust", self.g("track") * (width - pos))
+
     # --- splash ---
     LETTERS = [
         "██████╗ ███████╗██╗███████╗███████╗",
@@ -653,6 +665,15 @@ class Live(object):
         now = time.time()
         if not force and now - self.last < 0.25:
             return
+        # 1.11: scan workers poke from several threads; one draws, the others carry on without waiting
+        if not self.lock.acquire(force):
+            return
+        try:
+            self._poke_line(now)
+        finally:
+            self.lock.release()
+
+    def _poke_line(self, now):
         self.last = now
         lines = self._lines()
         if lines is None:
@@ -829,7 +850,7 @@ def data_dir():
     return d
 
 
-SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt")   # chosen with anim / glyphs / plain / wt inside dsize
+SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads")   # chosen with anim / glyphs / plain / wt / threads
 
 
 def load_settings():
@@ -988,6 +1009,33 @@ def launch(p):
         return str(ex)
 
 
+def explorer_select(p):
+    """Open Explorer on p's folder with p selected. Returns None or an error text."""
+    if not IS_WIN:
+        return "Explorer is only on Windows (%s)" % p
+    try:
+        import subprocess
+        subprocess.Popen('explorer /select,"%s"' % disp(p))
+        return None
+    except OSError as ex:
+        return str(ex)
+
+
+def _rmdir_quiet(p):
+    try:
+        os.rmdir(lp(p))
+    except OSError:
+        pass
+
+
+def _bsize(n):
+    return "%d KB" % (n // 1024) if n and n >= 1024 and n % 1024 == 0 else "%d B" % (n or 0)
+
+
+def _mbs(v):
+    return "{:,.0f}".format(v) if v >= 10 else "%.1f" % v
+
+
 def log_action(action, size, path, result):
     try:
         with open(os.path.join(data_dir(), "actions.log"), "a", encoding="utf-8") as f:
@@ -1078,10 +1126,28 @@ def find_node(top, p):
 
 
 # ---------- scanner ----------
+class _Tally(object):
+    """One worker's share of a threaded scan (1.11): the same counters and lists the Scanner keeps,
+    merged into the Scanner when every worker is done, so no lock is ever taken per file."""
+    COUNTS = ("errors", "skipped_links", "scanned_bytes", "scanned_files", "scanned_dirs", "cloud_bytes",
+              "cloud_files", "readonly_files", "hardlink_bytes", "compress_saved")
+    LISTS = ("big", "media", "docs")
+
+    def __init__(self, min_bytes):
+        for k in self.COUNTS:
+            setattr(self, k, 0)
+        for k in self.LISTS:
+            setattr(self, k, [])
+        self.min_bytes = min_bytes
+        self.ext = {}
+        self.age = {label: [0, 0] for _, label in AGE_BUCKETS}
+
+
 class Scanner(object):
-    def __init__(self, root, min_mb=10, quiet=False):
+    def __init__(self, root, min_mb=10, quiet=False, threads=1):
         self.root = norm_root(root)
         self.quiet = quiet                          # no progress line (used for safety re-checks)
+        self.threads = max(1, int(threads or 1))    # 1.11: 1 = the single-thread loop of 1.10.3
         self.min_mb = min_mb
         self.min_bytes = min_mb * 1024 * 1024
         self.big = []          # list of (size, mtime, path) for files >= min_bytes
@@ -1123,22 +1189,30 @@ class Scanner(object):
         """Live lines for the scan: Dee cleaning the bar (drive scan: total known) or a spinner (folder scan)."""
         now = time.time()
         el = max(now - self.started, 0.001)
-        rate = self.scanned_files / el
+        done_b, done_f = self._totals()
+        rate = done_f / el
         dot = " %s " % T.g("dot")
         at = getattr(self, "_at", "") or ""
         if self.target:
-            frac = min(self.scanned_bytes / float(self.target), 1.0)
+            frac = min(done_b / float(self.target), 1.0)
             eta = (el / frac - el) if 0.02 < frac < 1 else 0
             # anim off (1.10.3): the word "scanning" instead of a bar, so nothing moves and screen readers say words
             lead = T.dee_bar(frac, 24, tick) if T.animate else "scanning"
             line1 = "  %s  %s  %s  %s" % (lead, T.c("eyes", "%3.0f%%" % (frac * 100)),
-                                          T.c("value", "%s / %s" % (hs(self.scanned_bytes), hs(self.target))),
+                                          T.c("value", "%s / %s" % (hs(done_b), hs(self.target))),
                                           T.c("meta", "ETA %s" % (hms(eta) if eta else "--:--")))
-            return [line1, "  " + T.c("meta", "%s files%s%s/s%s%s" % ("{:,}".format(self.scanned_files), dot,
+            return [line1, "  " + T.c("meta", "%s files%s%s/s%s%s" % ("{:,}".format(done_f), dot,
                                                                       "{:,.0f}".format(rate), dot, at))]
         face = T.face("thinking", None, tick // 2) if T.animate else ""
-        return ["  " + (face + " " if face else "") + "scanning" + dot + T.c("value", hs(self.scanned_bytes)) + dot
-                + "%s files" % "{:,}".format(self.scanned_files) + dot + T.c("meta", at)]
+        return ["  " + (face + " " if face else "") + "scanning" + dot + T.c("value", hs(done_b)) + dot
+                + "%s files" % "{:,}".format(done_f) + dot + T.c("meta", at)]
+
+    def _totals(self):
+        """(bytes, files) so far; during a threaded scan the workers' tallies are added up (approximate)."""
+        tallies = getattr(self, "_tallies", None)
+        if not tallies:
+            return self.scanned_bytes, self.scanned_files
+        return sum(t.scanned_bytes for t in tallies), sum(t.scanned_files for t in tallies)
 
     @staticmethod
     def is_link(e, attrs, tag):
@@ -1171,17 +1245,20 @@ class Scanner(object):
             lv.close()
         self.__dict__.pop("_at", None)
         self.__dict__.pop("_live", None)      # never pickled with the scan
+        self.__dict__.pop("_tallies", None)
+        self.__dict__.pop("_stop", None)
 
-    def _entries(self, it):
+    def _entries(self, it, acc=None):
         """Folder entries; a folder that fails half-way through listing counts as one unreadable item
         instead of ending the scan (seen on Linux /proc; can happen on a dropped network drive)."""
+        acc = self if acc is None else acc
         while True:
             try:
                 e = next(it)
             except StopIteration:
                 return
             except OSError:
-                self.errors += 1
+                acc.errors += 1
                 return
             yield e
 
@@ -1189,82 +1266,170 @@ class Scanner(object):
         name = self.root.rstrip("\\/") or self.root
         root = Node(name)
         winsxs = os.path.normcase(os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "WinSxS")) if IS_WIN else None
-        stack = [(lp(self.root), root, False)]
-        min_b, big, ext, age, media, docs = self.min_bytes, self.big, self.ext, self.age, self.media, self.docs
-        while stack:
-            path, node, hardlinks = stack.pop()
-            self.scanned_dirs += 1
-            try:
-                it = os.scandir(path)
-            except OSError:
-                self.errors += 1
-                continue
-            with it:
-                for e in self._entries(it):
-                    try:
-                        st = e.stat(follow_symlinks=False)
-                        attrs = getattr(st, "st_file_attributes", 0)
-                        tag = getattr(st, "st_reparse_tag", None)
-                        if self.is_link(e, attrs, tag):
-                            self.skipped_links += 1
-                            continue
-                        if e.is_dir(follow_symlinks=False):
-                            child = Node(e.name, node)
-                            node.children[e.name] = child
-                            hl = hardlinks or (winsxs is not None and os.path.normcase(disp(e.path)) == winsxs)
-                            stack.append((e.path, child, hl))
-                            continue
-                        sz, mt = st.st_size, st.st_mtime
-                        if attrs & CLOUD_ATTRS:
-                            self.cloud_bytes += sz
-                            self.cloud_files += 1
-                            continue
-                        if attrs & (ATTR_SPARSE | ATTR_COMPRESSED) or tag == TAG_WOF:
-                            real = disk_size(e.path, sz)
-                            if real < sz:
-                                self.compress_saved += sz - real
-                                sz = real
-                        if hardlinks:
-                            # WinSxS: files hard-linked into System32 are counted once, there
-                            try:
-                                if os.lstat(e.path).st_nlink > 1:
-                                    self.hardlink_bytes += sz
-                                    continue
-                            except OSError:
-                                pass
-                        node.own += sz
-                        node.files += 1
-                        if is_read_only(st):
-                            self.readonly_files += 1
-                        if mt > node.newest:
-                            node.newest = mt
-                        self.scanned_bytes += sz
-                        self.scanned_files += 1
-                        x = os.path.splitext(e.name)[1].lower() or "(none)"
-                        rec = ext.get(x)
-                        if rec is None:
-                            ext[x] = [sz, 1]
-                        else:
-                            rec[0] += sz
-                            rec[1] += 1
-                        a = age[age_label(mt)]
-                        a[0] += sz
-                        a[1] += 1
-                        if sz >= min_b:
-                            big.append((sz, mt, disp(e.path)))
-                            if x in MEDIA_EXT:
-                                media.append(big[-1])
-                        elif x in MEDIA_EXT and sz >= MEDIA_MIN:
-                            media.append((sz, mt, disp(e.path)))
-                        if x in DOC_EXT and sz > 0:
-                            docs.append((sz, mt, disp(e.path)))
-                    except OSError:
-                        self.errors += 1
-            self.progress(disp(path))
+        if self.threads > 1:
+            self._scan_threaded(root, winsxs)
+        else:
+            # 1 thread: the loop of 1.10.3 (depth first, one stack)
+            stack = [(lp(self.root), root, False)]
+            while stack:
+                path, node, hardlinks = stack.pop()
+                stack.extend(self._scan_dir(self, path, node, hardlinks, winsxs))
+                self.progress(disp(path))
         self.progress("finalising...", final=True)
         self._rollup(root)
         self.elapsed = time.time() - self.started
         return root
+
+    def _scan_dir(self, acc, path, node, hardlinks, winsxs):
+        """Read one folder: fill its Node and add to acc (the Scanner itself, or one worker's _Tally).
+        Returns the subfolders still to read as [(path, Node, hardlinks)]."""
+        subdirs = []
+        acc.scanned_dirs += 1
+        try:
+            it = os.scandir(path)
+        except OSError:
+            acc.errors += 1
+            return subdirs
+        min_b, big, ext, age, media, docs = acc.min_bytes, acc.big, acc.ext, acc.age, acc.media, acc.docs
+        with it:
+            for e in self._entries(it, acc):
+                try:
+                    st = e.stat(follow_symlinks=False)
+                    attrs = getattr(st, "st_file_attributes", 0)
+                    tag = getattr(st, "st_reparse_tag", None)
+                    if self.is_link(e, attrs, tag):
+                        acc.skipped_links += 1
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        child = Node(e.name, node)
+                        node.children[e.name] = child
+                        hl = hardlinks or (winsxs is not None and os.path.normcase(disp(e.path)) == winsxs)
+                        subdirs.append((e.path, child, hl))
+                        continue
+                    sz, mt = st.st_size, st.st_mtime
+                    if attrs & CLOUD_ATTRS:
+                        acc.cloud_bytes += sz
+                        acc.cloud_files += 1
+                        continue
+                    if attrs & (ATTR_SPARSE | ATTR_COMPRESSED) or tag == TAG_WOF:
+                        real = disk_size(e.path, sz)
+                        if real < sz:
+                            acc.compress_saved += sz - real
+                            sz = real
+                    if hardlinks:
+                        # WinSxS: files hard-linked into System32 are counted once, there
+                        try:
+                            if os.lstat(e.path).st_nlink > 1:
+                                acc.hardlink_bytes += sz
+                                continue
+                        except OSError:
+                            pass
+                    node.own += sz
+                    node.files += 1
+                    if is_read_only(st):
+                        acc.readonly_files += 1
+                    if mt > node.newest:
+                        node.newest = mt
+                    acc.scanned_bytes += sz
+                    acc.scanned_files += 1
+                    x = os.path.splitext(e.name)[1].lower() or "(none)"
+                    rec = ext.get(x)
+                    if rec is None:
+                        ext[x] = [sz, 1]
+                    else:
+                        rec[0] += sz
+                        rec[1] += 1
+                    a = age[age_label(mt)]
+                    a[0] += sz
+                    a[1] += 1
+                    if sz >= min_b:
+                        big.append((sz, mt, disp(e.path)))
+                        if x in MEDIA_EXT:
+                            media.append(big[-1])
+                    elif x in MEDIA_EXT and sz >= MEDIA_MIN:
+                        media.append((sz, mt, disp(e.path)))
+                    if x in DOC_EXT and sz > 0:
+                        docs.append((sz, mt, disp(e.path)))
+                except OSError:
+                    acc.errors += 1
+        return subdirs
+
+    def _scan_threaded(self, root, winsxs):
+        """1.11: several workers read folders at once. os.scandir and stat let go of Python's lock while
+        Windows reads the disk, so folders on an SSD or network share are listed in parallel.
+        Each folder's Node is filled only by the worker that reads it, so the tree needs no locks;
+        counters go into one _Tally per worker and are added up at the end."""
+        import queue
+        n = self.threads
+        work = queue.LifoQueue()           # last in, first out: depth first, like the 1-thread loop
+        lock = threading.Lock()
+        done = threading.Event()
+        self._stop = stop = threading.Event()
+        tallies = self._tallies = [_Tally(self.min_bytes) for _ in range(n)]
+        state = {"pending": 1, "fail": None}
+        work.put((lp(self.root), root, False))
+
+        def worker(acc):
+            while not stop.is_set():
+                try:
+                    item = work.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    return
+                path, node, hardlinks = item
+                try:
+                    subs = self._scan_dir(acc, path, node, hardlinks, winsxs)
+                except BaseException as ex:       # never leave the main thread waiting forever
+                    state["fail"] = ex
+                    stop.set()
+                    done.set()
+                    return
+                for sub in subs:
+                    work.put(sub)
+                with lock:
+                    state["pending"] += len(subs) - 1
+                    finished = state["pending"] == 0
+                self.progress(disp(path))
+                if finished:
+                    done.set()
+
+        ths = [threading.Thread(target=worker, args=(t,), name="dsize-scan-%d" % i) for i, t in enumerate(tallies)]
+        for th in ths:
+            th.daemon = True
+            th.start()
+        try:
+            while not done.wait(0.2):      # a timed wait, so Ctrl+C reaches the main thread on Windows
+                pass
+        finally:
+            stop.set()                     # Ctrl+C or an error: every worker stops after its current folder
+            for _ in ths:
+                work.put(None)
+            for th in ths:
+                th.join(5.0)
+        if state["fail"] is not None:
+            raise state["fail"]
+        self._merge(tallies)
+
+    def _merge(self, tallies):
+        for t in tallies:
+            for k in _Tally.COUNTS:
+                setattr(self, k, getattr(self, k) + getattr(t, k))
+            for x, (b, c) in t.ext.items():
+                rec = self.ext.get(x)
+                if rec is None:
+                    self.ext[x] = [b, c]
+                else:
+                    rec[0] += b
+                    rec[1] += c
+            for label, (b, c) in t.age.items():
+                self.age[label][0] += b
+                self.age[label][1] += c
+            for k in _Tally.LISTS:
+                getattr(self, k).extend(getattr(t, k))
+        for k in _Tally.LISTS:       # workers finish in any order: sort by path so every run lists the same way
+            getattr(self, k).sort(key=lambda r: r[2])
+        self._tallies = None
 
     def done_line(self):
         """Dee's last word on a scan: spotless, done with problems, or couldn't read it."""
@@ -1580,11 +1745,78 @@ def quick_hash(path, size):
 
 
 def full_hash(path, size=None):
-    h = hashlib.sha256()
+    return hash_file(path, ("sha256",))["sha256"]
+
+
+HASH_ALGOS = ("md5", "sha1", "sha256")
+HASH_NAMES = {"md5": "MD5", "sha1": "SHA-1", "sha256": "SHA-256"}
+HASH_BY_LEN = {32: "md5", 40: "sha1", 64: "sha256"}
+HASH_BAR_MIN = 64 * 1024 * 1024          # files from this size get Dee's progress bar
+HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+def hash_file(path, algos=("sha256",), progress=None):
+    """{algo: hex} for one or more algorithms in a single read. progress(done_bytes) after each MB."""
+    hs_ = {a: hashlib.new(a) for a in algos}
+    done = 0
     with open(lp(path), "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+            for h in hs_.values():
+                h.update(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done)
+    return {a: h.hexdigest() for a, h in hs_.items()}
+
+
+SUM_FILES = ("SHA256SUMS", "SHA256SUMS.txt", "sha256sums.txt", "sha256sum.txt", "SHA1SUMS", "SHA1SUMS.txt",
+             "sha1sums.txt", "MD5SUMS", "MD5SUMS.txt", "md5sums.txt", "md5sum.txt", "CHECKSUMS", "CHECKSUMS.txt",
+             "checksums.txt")
+_SUM_LINE = re.compile(r"^\s*([0-9a-fA-F]{32,64})\s+[* ]?(.+?)\s*$")
+_SUM_BSD = re.compile(r"^\s*(MD5|SHA1|SHA256|SHA-256|SHA-1)\s*\((.+)\)\s*=\s*([0-9a-fA-F]{32,64})\s*$", re.I)
+
+
+def _sum_lookup(text, name):
+    """Expected hex for file name in checksum-file text ('<hex>  name', '<hex> *name', 'SHA256 (name) = <hex>',
+    or a bare '<hex>' when the file holds a single value), else None."""
+    same = (lambda a, b: a.lower() == b.lower()) if IS_WIN else (lambda a, b: a == b)
+    lines = [l for l in text.splitlines() if l.strip() and not l.lstrip().startswith(("#", ";"))]
+    for line in lines:
+        m = _SUM_BSD.match(line)
+        if m and same(os.path.basename(m.group(2).replace("\\", "/")), name):
+            return m.group(3).lower()
+        m = _SUM_LINE.match(line)
+        if m and len(m.group(1)) in HASH_BY_LEN and same(os.path.basename(m.group(2).replace("\\", "/")), name):
+            return m.group(1).lower()
+    if len(lines) == 1:
+        tok = lines[0].split()[0] if lines[0].split() else ""
+        if len(tok) in HASH_BY_LEN and HEX_RE.match(tok):
+            return tok.lower()
+    return None
+
+
+def sibling_checksum(path):
+    """(expected hex, checksum file) from file.iso.sha256 / .sha1 / .md5 (and .sha256sum etc.) or a SHA256SUMS-style
+    file in the same folder; (None, None) when there is none."""
+    folder, name = os.path.split(path)
+    cands = [path + ext for ext in (".sha256", ".sha256sum", ".sha256.txt", ".sha1", ".sha1sum", ".md5", ".md5sum")]
+    cands += [os.path.join(folder, x) for x in SUM_FILES]
+    seen = set()
+    for c in cands:
+        key = os.path.normcase(c)
+        if key in seen or not os.path.isfile(lp(c)):
+            continue
+        seen.add(key)
+        try:
+            if os.path.getsize(lp(c)) > 4 * 1024 * 1024:
+                continue
+            with open(lp(c), encoding="utf-8", errors="replace") as f:
+                hit = _sum_lookup(f.read(), name)
+        except OSError:
+            continue
+        if hit:
+            return hit, c
+    return None, None
 
 
 # ---------- documents ----------
@@ -3869,8 +4101,16 @@ class Browser(cmd.Cmd):
             n = node_at(rel)
             if n and n.size > 50 * 1024 * 1024:
                 found.append((n.size, rel, why))
-        for sz, rel, why in sorted(found, reverse=True):
-            print("  %s%-10s%s %-60s %s%s%s" % (C["y"], hs(sz), C["x"], rel, C["d"], why, C["x"]))
+        found.sort(key=lambda f: f[0], reverse=True)
+        rows = []
+        for i, (sz, rel, why) in enumerate(found, 1):
+            n = node_at(rel)
+            rows.append(("folder", sz, n.newest, n.path()))
+            print("%3d  %s%-10s%s %-60s %s%s%s" % (i, C["y"], hs(sz), C["x"], rel, C["d"], why, C["x"]))
+        self.remember("hogs in %s" % top_path, rows)
+        if found:
+            print("%s  show <#> opens Explorer there. Follow the advice next to each one before deleting anything.%s"
+                  % (C["d"], C["x"]))
         if not found:
             print("  Nothing over 50 MB in the usual places%s." % ("" if users else " (scan a whole drive for this check)"))
 
@@ -3886,6 +4126,10 @@ class Browser(cmd.Cmd):
             print("  %sUnaccounted: %s%s (hidden system files, restore points, or folders we couldn't read"
                   " - run as Administrator to reduce)" % (C["y"], hs(sc.target - sc.scanned_bytes), C["x"]))
         print("  Unreadable items: %s, junctions/links skipped: %s" % ("{:,}".format(sc.errors), "{:,}".format(sc.skipped_links)))
+        n = getattr(sc, "threads", 1)
+        print("  Read with %d thread%s%s" % (n, "" if n == 1 else "s", {"auto": " (auto for this drive type)",
+                                                                       "chosen": " (your choice)"}.get(
+                                                                           getattr(sc, "threads_how", ""), "")))
         if getattr(sc, "cloud_files", 0):
             print("  Online-only cloud files (OneDrive etc., not using local space): %s in %s files"
                   % (hs(sc.cloud_bytes), "{:,}".format(sc.cloud_files)))
@@ -5083,36 +5327,411 @@ class Browser(cmd.Cmd):
             print("  %s no longer exists" % r[3])
         return [r for r in rows if r not in missing]
 
+    # --- open / show (1.11: any numbered list, or a path) ---
+    SEL_RE = re.compile(r"^(\d+(-\d+)?|all)([\s,]+(\d+(-\d+)?|all))*$", re.I)
+
+    def _targets(self, arg, verb):
+        """[(number or None, type, path)] from numbers in the last list, or one path typed in. None = nothing."""
+        text = arg.strip().strip('"')
+        if self.SEL_RE.match(text) and not os.path.exists(text):
+            desc, rows = self.last_rows
+            if not rows:
+                print("No list yet. List items first (ls, top, old, find, hogs, media, docs, match, diff...),"
+                      " then e.g.  %s 3   - or give a path:  %s \"D:\\x\\file.pdf\"" % (verb, verb))
+                return None
+            try:
+                idx = parse_sel(text, len(rows))
+            except ValueError as ex:
+                print("%s (the last list is %s, %d items)." % (str(ex).capitalize(), desc, len(rows)))
+                return None
+            return [(i + 1, rows[i][0], rows[i][3]) for i in idx]
+        p = norm_root(text if os.path.isabs(text) or text[1:2] == ":" else os.path.join(self.cur.path(), text))
+        return [(None, "folder" if os.path.isdir(lp(p)) else "file", p)]
+
+    @staticmethod
+    def _gone(num, p):
+        if num:
+            print("  %s item %d is no longer there: %s%s  (moved or deleted since the list was made)%s"
+                  % (T.mark("warn"), num, p, C["d"], C["x"]))
+        else:
+            print("  %s not found: %s" % (T.mark("warn"), p))
+
     def do_open(self, arg):
-        """open [#]      open item # from the last list with its default app (video plays, photo opens);
-                 no number: open the current folder in Explorer"""
+        """open [#s|path]  open item # from the last list (top, find, old, hogs, media, docs, match, ls...):
+                 a file opens in its default app, a folder opens in Explorer.
+                 No number: open the current folder in Explorer.  See also: show"""
         if not arg.strip():
+            print("  opening %s in Explorer" % self.cur.path())
             err = launch(self.cur.path())
             if err:
-                print(err)
+                print("  " + err)
             return
-        rows = self._items(arg, "open")
-        if not rows:
+        items = self._targets(arg, "open")
+        if not items:
             return
-        if len(rows) > 5:
-            print("That would open %d windows - pick up to 5, or use 'play' for a playlist." % len(rows))
+        if len(items) > 5:
+            print("That would open %d windows - pick up to 5, or use 'play' for a playlist." % len(items))
             return
-        for t, sz, mt, p in rows:
-            if t == "file" and os.path.splitext(p)[1].lower() in RUNNABLE:
-                print("  Not opening %s - it would run a program. Use  show  to see it in Explorer." % p)
+        for num, t, p in items:
+            if not os.path.exists(lp(p)):
+                self._gone(num, p)
+                parent = os.path.dirname(p.rstrip("\\/"))
+                if num and parent and os.path.isdir(lp(parent)):
+                    print("     Its folder is still there:  show %d  opens it." % num)
+                continue
+            if os.path.isdir(lp(p)):
+                print("  opening folder %s in Explorer" % p)
+                err = launch(p)
+                if err:
+                    print("  " + err)
+                continue
+            if os.path.splitext(p)[1].lower() in RUNNABLE:
+                print("  Not opening %s - it would run a program. Use  show %s  to see it in Explorer."
+                      % (p, num or '"%s"' % p))
                 continue
             self._launch(p)
 
     def do_show(self, arg):
-        """show <#>     show item # from the last list selected in Explorer (no number: current folder)"""
+        """show [#s|path]  open Explorer on the folder of item # from the last list, with the item selected.
+                 Works for files and folders from any numbered list. No number: the current folder."""
         if not arg.strip():
             return self.do_open("")
-        rows = self._items(arg, "show")
-        for t, sz, mt, p in (rows or [])[:5]:
-            print("  %s" % p)
-            if IS_WIN:
-                import subprocess
-                subprocess.Popen('explorer /select,"%s"' % p)
+        items = self._targets(arg, "show")
+        if not items:
+            return
+        if len(items) > 5:
+            print("That would open %d Explorer windows - pick up to 5." % len(items))
+            return
+        for num, t, p in items:
+            if not os.path.exists(lp(p)):
+                self._gone(num, p)
+                parent = os.path.dirname(p.rstrip("\\/"))
+                if parent and os.path.isdir(lp(parent)):
+                    print("     opening the folder it was in: %s" % parent)
+                    err = launch(parent)
+                    if err:
+                        print("  " + err)
+                else:
+                    print("     Its folder is gone too.")
+                continue
+            if os.path.isdir(lp(p)):
+                print("  showing folder %s (selected in the folder above it; open %s goes inside)"
+                      % (p, num or '"%s"' % p))
+            else:
+                print("  showing %s" % p)
+            err = explorer_select(p)
+            if err:
+                print("  " + err)
+
+    # --- 1.11: threads, hash, diskinfo, bench ---
+    def do_threads(self, arg):
+        """threads [n|auto]  how many folders a scan reads at once. auto = by drive type
+                 (network shares 8, local drives 1 for now); 1 = the one-at-a-time scan of 1.10.
+                 Used from the next scan (rescan, drive); remembered between sessions."""
+        global SCAN_THREADS
+        a = arg.strip().lower()
+        if a in ("auto", "default", "reset"):
+            SCAN_THREADS = None
+            saved = save_setting("threads", None)
+        elif a.isdigit() and 1 <= int(a) <= 64:
+            SCAN_THREADS = int(a)
+            saved = save_setting("threads", SCAN_THREADS)
+        elif a:
+            print("Use  threads 1  to  threads 64, or  threads auto.")
+            return
+        else:
+            saved = None
+        n, how = pick_threads(self.cur.path(), SCAN_THREADS)
+        last = getattr(self.sc, "threads", 1)
+        print("  threads: %s  %s  here that means %d %s; the scan you are looking at used %d."
+              % ("auto" if SCAN_THREADS is None else SCAN_THREADS, T.g("dot"), n,
+                 "(%s)" % media_label(disk_info(self.cur.path())) if how == "auto" else "(your choice)", last))
+        if a:
+            print("  Applies from the next scan (rescan, drive)%s." % ("" if saved else " - could not save the setting"))
+
+    def do_hash(self, arg):
+        """hash <#s|file> [md5|sha1|sha256|all]   show a file's hash (SHA-256 by default)
+hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 or SHA-256 (picked by length)
+       With no expected value, dsize also checks a .sha256 / .sha1 / .md5 or SHA256SUMS file next to it."""
+        text = arg.strip()
+        algos, expected = [], None
+        while True:
+            m = re.search(r"(?:^|\s)(\S+)\s*$", text)
+            if not m:
+                break
+            tok = m.group(1).lower().replace("-", "")
+            if tok in HASH_ALGOS or tok == "all":
+                algos = list(HASH_ALGOS) if tok == "all" else [tok] + algos
+            elif len(tok) in HASH_BY_LEN and HEX_RE.match(tok) and expected is None and m.start(1) > 0:
+                expected = tok
+            else:
+                break
+            text = text[:m.start(1)].rstrip()
+        if not text:
+            print("Say which file: e.g.  hash 3   hash 3 sha1   hash 3 <expected hash>   hash \"D:\\x\\win.iso\"")
+            return
+        paths = self._file_arg(text)
+        if not paths:
+            return
+        if expected and len(paths) > 1:
+            print("Check one file at a time against an expected value.")
+            return
+        for p in paths[:20]:
+            if not self._hash_one(p, algos, expected) and len(paths) > 1:
+                continue
+        if len(paths) > 20:
+            print("  (hashed the first 20 of %d)" % len(paths))
+
+    def _hash_one(self, p, algos, expected):
+        dot = " %s " % T.g("dot")
+        if os.path.isdir(lp(p)):
+            print("  %s is a folder - hash works on files." % p)
+            return False
+        try:
+            st = os.lstat(lp(p))
+        except OSError:
+            print("  %s not found: %s" % (T.mark("warn"), p))
+            return False
+        if getattr(st, "st_file_attributes", 0) & CLOUD_ATTRS:
+            print("  %s %s is online-only (cloud) - reading it would download it. Make it 'Always keep on this"
+                  " device' first." % (T.mark("warn"), p))
+            return False
+        source = None
+        if expected:
+            check_algo = HASH_BY_LEN[len(expected)]
+        else:
+            expected, source = sibling_checksum(p)
+            check_algo = HASH_BY_LEN.get(len(expected or ""))
+        want = list(dict.fromkeys(algos or ["sha256"]))
+        if check_algo and check_algo not in want:
+            want.append(check_algo)
+        size = st.st_size
+        print("  %s  %s" % (T.c("eyes", p), T.c("meta", hs(size))))
+        live = None
+        if size >= HASH_BAR_MIN:
+            state = {"n": 0}
+            name = os.path.basename(p)
+
+            def render(tick):
+                frac = state["n"] / float(size or 1)
+                return ["  %s  %s  %s  %s" % (T.dee_bar(frac, 24, tick), T.c("eyes", "%3.0f%%" % (frac * 100)),
+                                              T.c("value", "%s / %s" % (hs(state["n"]), hs(size))), T.c("meta", name))]
+            live = Live(render).start()
+
+            def progress(n):
+                state["n"] = n
+                live.poke()
+        else:
+            progress = None
+        try:
+            got = hash_file(p, want, progress)
+        except KeyboardInterrupt:
+            if live:
+                live.close()
+            print("  %s hash stopped" % T.mark("warn"))
+            return False
+        except OSError as ex:
+            if live:
+                live.close()
+            print("  %s can't read it%s%s" % (T.mark("error"), dot, ex))
+            return False
+        if live:
+            live.close()
+        for a in want:
+            print("  %-8s %s" % (HASH_NAMES[a], T.c("eyes", got[a])))
+        if expected:
+            where = os.path.basename(source) if source else "the expected value"
+            if got[check_algo] == expected.lower():
+                print("  %s matches %s (%s)" % (T.mark("done"), where, HASH_NAMES[check_algo]))
+            else:
+                print("  %s does NOT match %s" % (T.mark("warn"), where))
+                print("  %-8s %s" % ("expected", T.c("warn", expected.lower())))
+        return True
+
+    def do_diskinfo(self, arg):
+        """diskinfo [folder]   drive details for the current folder (or one you name): model, bus, SSD or HDD,
+                 TRIM, file system, cluster and sector size, space, temperature when Windows reports it.
+                 Only reads. Serial numbers are left out."""
+        p = arg.strip().strip('"') or self.cur.path()
+        if arg.strip() and not (os.path.isabs(p) or p[1:2] == ":"):
+            p = os.path.join(self.cur.path(), p)
+        if not os.path.exists(lp(p)):
+            print("  %s not found: %s" % (T.mark("warn"), p))
+            return
+        info = disk_info(p, fresh=True)
+        dot = " %s " % T.g("dot")
+
+        def row(label, *vals):
+            vals = [v for v in vals if v]
+            print("  %s %s" % (T.c("meta", "%-11s" % label), T.c("eyes", dot.join(vals) if vals else "unknown")))
+        print("  %sdiskinfo %s" % (T.mark("idle") + " " if T.mark("idle") else "", T.c("eyes", p)))
+        row("Device", info.get("model"), "firmware %s" % info["firmware"] if info.get("firmware") else "")
+        kind = info.get("kind")
+        media = {"ssd": "SSD (no seek penalty)", "hdd": "HDD (seek penalty)", "network": "network share",
+                 "removable": "removable (USB stick or card)"}.get(kind, "type unknown")
+        trim = "TRIM on" if info.get("trim") else "TRIM off" if info.get("trim") is False and kind == "ssd" else ""
+        row("Bus, media", info.get("bus"), media, trim)
+        ls_, ps_ = info.get("logical_sector"), info.get("physical_sector")
+        sectors = ("%s / %s sectors" % (_bsize(ls_), _bsize(ps_)) if ps_ and ps_ != ls_ else
+                   "%s sectors" % _bsize(ls_) if ls_ else "")
+        row("Volume", '"%s"' % info["label"] if info.get("label") else "", info.get("fs"),
+            "%s clusters" % _bsize(info["cluster"]) if info.get("cluster") else "", sectors)
+        row("Space", hs(info["total"]) if "total" in info else "", "%s free" % hs(info["free"]) if "free" in info else "")
+        if info.get("temp") is not None:
+            row("Temperature", u"%d °C" % info["temp"] if T.unicode else "%d C" % info["temp"])
+        elif IS_WIN and kind in ("ssd", "hdd"):
+            print("  %s %s" % (T.c("meta", "%-11s" % "Temperature"),
+                               T.c("meta", "not reported (this drive or Windows doesn't share it%s)"
+                                   % ("" if is_elevated() else " - try as Administrator"))))
+        n, how = pick_threads(p, SCAN_THREADS)
+        row("Scan", "%d threads (%s)" % (n, "auto for this drive type" if how == "auto" else "your choice"))
+        if info.get("root"):
+            row("Volume root", info["root"])
+
+    def do_bench(self, arg):
+        """bench [quick|full]   disk speed test where you are: sequential write and read, random 4 KB read and write.
+                 quick = 256 MB test file (default), full = 1 GB. Asks first; never touches your files: it writes
+                 only a new _dsize_bench_<random>.tmp and deletes it. bench history = past results side by side."""
+        a = arg.strip().lower()
+        if a in ("history", "hist", "list"):
+            return self._bench_history()
+        if a and a not in BENCH_SIZES:
+            print("Use  bench  (quick, 256 MB),  bench full  (1 GB)  or  bench history.")
+            return
+        mode = a or "quick"
+        size = BENCH_SIZES[mode]
+        dot = " %s " % T.g("dot")
+        folder = self.cur.path()
+        if not os.path.isdir(lp(folder)):
+            print("  %s this folder is no longer there: %s" % (T.mark("error"), folder))
+            return
+        place, why = bench_place(folder)
+        if why:
+            print("  %s %s" % (T.mark("error"), why))
+            return
+        info = disk_info(folder, fresh=True)
+        free = info.get("free")
+        if free is not None and free < size * 1.1 + BENCH_SPARE:
+            print("  %s not enough free space here: the test needs %s plus %s spare, %s is free. Try  bench quick  or"
+                  " another drive." % (T.mark("error"), hs(size * 1.1), hs(BENCH_SPARE), hs(free)))
+            return
+        dev = dot.join(x for x in (info.get("model"), media_label(info), info.get("fs")) if x)
+        print("%s %s %s%s" % (T.c("brand.1", T.g("bullet")), "bench", T.c("eyes", folder), T.c("meta", dot + dev)))
+        if os.path.normcase(place) != os.path.normcase(folder):
+            print("  %s" % T.c("meta", "This is a system folder, so the test file goes in %s (removed afterwards)."
+                                % place))
+        if info.get("kind") == "network":
+            print("  %s" % T.c("meta", "Network share: the result depends on the network as much as on the disk."))
+        if mode == "full" and info.get("kind") == "removable":
+            print("  %s" % T.c("meta", "Note: 1 GB of writes is a little wear on SD cards and cheap USB sticks."))
+        try:
+            ans = input("  Writes a %s temporary file here and deletes it afterwards. Start? [y/N] " % hs(size))
+        except (EOFError, KeyboardInterrupt):
+            print()
+            ans = ""
+        if ans.strip().lower() not in ("y", "yes"):
+            print("  Not started.")
+            return
+        made_dir = False
+        bf = None
+        try:
+            if not os.path.isdir(lp(place)):
+                os.makedirs(lp(place))
+                made_dir = True
+            try:
+                bf = _BenchFile(place)
+            except PermissionError:
+                if os.path.normcase(place) != os.path.normcase(folder):
+                    raise
+                alt = os.path.join(os.path.splitdrive(folder)[0] + os.sep, "_dsize_bench")
+                print("  %s" % T.c("meta", "Can't write in this folder - using %s instead." % alt))
+                place = alt
+                if not os.path.isdir(lp(place)):
+                    os.makedirs(lp(place))
+                    made_dir = True
+                bf = _BenchFile(place)
+        except OSError as ex:
+            print("  %s can't create the test file in %s%s%s" % (T.mark("error"), place, dot, ex))
+            if made_dir:
+                _rmdir_quiet(place)
+            return
+        names = dict(BENCH_TESTS)
+        state = {"test": "seq_write", "frac": 0.0, "mbs": 0.0}
+
+        def render(tick):
+            return ["  %-10s %s  %s  %s" % (names[state["test"]], T.speed_bar(state["frac"], 24, tick),
+                                            T.c("meta", "%3.0f%%" % (state["frac"] * 100)),
+                                            T.c("eyes", "%7s MB/s" % "{:,.0f}".format(state["mbs"])))]
+
+        def progress(test, frac, mbs):
+            state.update(test=test, frac=min(frac, 1.0), mbs=mbs)
+            live.poke()
+        live = Live(render).start()
+        res, err, stopped = None, None, False
+        try:
+            res = run_bench(bf, size, BENCH_RANDOM_SECONDS[mode], progress)
+        except KeyboardInterrupt:
+            stopped = True
+        except OSError as ex:
+            err = ex
+        finally:
+            live.close()
+            gone = bf.close()
+            if made_dir:
+                _rmdir_quiet(place)
+        if not gone:
+            print("  %s couldn't remove %s%sdelete it by hand" % (T.mark("error"), bf.path, dot))
+        if stopped:
+            print("  %s bench stopped%s%s" % (T.mark("warn"), dot, "temporary file removed" if gone else ""))
+            return
+        if err is not None:
+            print("  %s the test failed%s%s" % (T.mark("error"), dot, err))
+            return
+        if gone:
+            print("  %s bench done%stemporary file removed" % (T.mark("done"), dot))
+        top = max(r["mbs"] for r in res.values()) or 1.0
+        for key, label in BENCH_TESTS:
+            r = res[key]
+            w = max(1, int(round(22 * r["mbs"] / top)))
+            barcells = "".join(T.brand(i, 22, T.g("full")) for i in range(w)) if T.color != "none" else T.g("full") * w
+            extra = ("  %s  %s" % ("{:>7,.0f} IOPS".format(r["iops"]), "%.2f ms" % r["ms"])) if "iops" in r else ""
+            print("  %-10s %s%s  %s%s" % (label, barcells, " " * (22 - w), T.c("eyes", "%7s MB/s" % _mbs(r["mbs"])),
+                                          T.c("meta", extra)))
+        notes = ["4K tests at queue depth 1, %g s each" % BENCH_RANDOM_SECONDS[mode], "%s test file" % hs(size)]
+        print("  %s" % T.c("meta", dot.join(notes)))
+        if bf.cached:
+            print("  %s" % T.c("warn", "cached, may read high: this drive refused unbuffered access, so Windows' memory"
+                                       " cache may have helped"))
+        save_bench_result({"date": time.strftime("%Y-%m-%d %H:%M"), "location": folder, "mode": mode,
+                           "device": " ".join(x for x in (media_label(info), info.get("model")) if x),
+                           "kind": info.get("kind"), "cached": bf.cached,
+                           "seq_write": round(res["seq_write"]["mbs"], 1), "seq_read": round(res["seq_read"]["mbs"], 1),
+                           "rnd_read": round(res["rnd_read"]["mbs"], 2), "rnd_write": round(res["rnd_write"]["mbs"], 2),
+                           "rnd_read_iops": round(res["rnd_read"]["iops"]), "rnd_write_iops": round(res["rnd_write"]["iops"])})
+        print("  %s" % T.c("meta", "Saved. Compare drives with:  bench history"))
+
+    def _bench_history(self):
+        hist = load_bench_history()
+        if not hist:
+            print("No speed tests yet. cd to a drive or folder and type  bench.")
+            return
+        cols = (("seq_read", "seq read"), ("seq_write", "seq write"), ("rnd_read", "4K read"), ("rnd_write", "4K write"))
+        best = {k: max((h.get(k) or 0) for h in hist) for k, _ in cols}
+        print("%s   #  %-16s  %-18s  %-24s %9s %9s %8s %8s%s" % (C["b"], "date", "location", "device",
+                                                               *[c[1] for c in cols], C["x"]))
+        for i, h in enumerate(hist[-30:], max(1, len(hist) - 29)):
+            vals = []
+            for k, _ in cols:
+                v = h.get(k)
+                w = 9 if k.startswith("seq") else 8
+                txt = ("%" + str(w) + "s") % (_mbs(v) if v is not None else "-")
+                vals.append(T.c("ok", txt) if v and v == best[k] and len(hist) > 1 else txt)
+            loc = h.get("location", "")
+            loc = loc if len(loc) <= 18 else "..." + loc[-15:]
+            print("  %2d  %-16s  %-18s  %-24s %s%s" % (i, h.get("date", ""), loc, (h.get("device") or "")[:24],
+                                                     " ".join(vals), T.c("warn", "  cached") if h.get("cached") else ""))
+        print("  %s" % T.c("meta", "All speeds in MB/s. Fastest in each column in green. Kept in %s"
+                            % bench_history_path()))
 
     def do_play(self, arg):
         """play <#s|all>  play items from the last list: one file opens in its player;
@@ -5148,6 +5767,11 @@ class Browser(cmd.Cmd):
         """quit         exit"""
         return True
 
+    def do_EOF(self, arg):
+        """End of input (Ctrl+Z then Enter, or the end of piped commands): quit instead of repeating forever."""
+        print()
+        return True
+
     do_exit = do_q = do_quit
 
     def do_help(self, arg):
@@ -5165,7 +5789,13 @@ class Browser(cmd.Cmd):
               % (C["b"], C["x"]))
         print("%sDocs    %s  docs [pdf|word|excel|ppt|text] [n] [size] [name] [Ny] [new|old|name] [all] [contains <keywords>]"
               % (C["b"], C["x"]))
-        print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s> | open <#> | show <#>"
+        print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s>"
+              % (C["b"], C["x"]))
+        print("%sOpen    %s  open <#|path> (default app / folder) | show <#|path> (Explorer, item selected)"
+              "   - from any numbered list" % (C["b"], C["x"]))
+        print("%sHash    %s  hash <#|file> [md5|sha1|sha256|all] | hash <#|file> <expected>   (.sha256 next to it is checked)"
+              % (C["b"], C["x"]))
+        print("%sDisk    %s  diskinfo [folder] | bench [quick|full] | bench history | threads [n|auto]"
               % (C["b"], C["x"]))
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
         print("%sLook    %s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"
@@ -5352,7 +5982,9 @@ def open_scan(path, load, min_mb):
         return root, sc, cp
     if load:
         print("No saved scan of %s yet - scanning now." % norm_root(path))
-    sc = Scanner(path, 10 if min_mb is None else min_mb)
+    threads, how = pick_threads(path, SCAN_THREADS)
+    sc = Scanner(path, 10 if min_mb is None else min_mb, threads=threads)
+    sc.threads_how = how
     print(scan_header(sc))
     root = sc.scan()
     print(sc.done_line())
@@ -5374,12 +6006,533 @@ def drive_kind(path):
         return ""
 
 
+# ---------- drive details, thread choice, disk speed test (1.11) ----------
+BUS_TYPES = {1: "SCSI", 2: "ATAPI", 3: "ATA", 4: "FireWire", 5: "SSA", 6: "Fibre Channel", 7: "USB", 8: "RAID",
+             9: "iSCSI", 10: "SAS", 11: "SATA", 12: "SD", 13: "MMC", 14: "virtual", 15: "virtual disk file",
+             16: "Storage Spaces", 17: "NVMe", 18: "SCM", 19: "UFS"}
+# Threads per drive type when the user hasn't chosen. Measured 2026-12-05 (tools/bench_scan.py, Linux): with a
+# folder listing that waits on the network (2 ms per folder) 8 threads were 3.7x faster; on a local disk whose
+# listings come back at once, 4+ threads were up to 5x SLOWER (the workers queue for Python's interpreter lock).
+# So local drives stay at 1 until Windows measurements say otherwise; 'threads 8' or --threads 8 tries more.
+AUTO_THREADS = {"ssd": 1, "hdd": 1, "network": 8, "removable": 1, "unknown": 1}
+NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "sshfs", "fuse.sshfs", "9p", "afs", "ceph", "glusterfs",
+              "fuse.rclone", "davfs", "fuse.s3fs"}
+IOCTL_STORAGE_QUERY_PROPERTY = 0x2D1400
+IOCTL_STORAGE_GET_DEVICE_NUMBER = 0x2D1080
+_media_cache = {}
+
+
+def _cstr(raw, off):
+    """Zero-terminated ASCII text at off in a descriptor ('' for offset 0)."""
+    if not off or off >= len(raw):
+        return ""
+    end = raw.find(b"\0", off)
+    return raw[off:end if end >= 0 else len(raw)].decode("ascii", "replace").strip()
+
+
+def parse_device_descriptor(raw):
+    """STORAGE_DEVICE_DESCRIPTOR -> {'model', 'firmware', 'bus', 'removable'}; the serial number is left out."""
+    if len(raw) < 36:
+        return {}
+    removable = raw[10]
+    vend, prod, rev, _serial, bus = _st.unpack_from("<5I", raw, 12)
+    model = " ".join(x for x in (_cstr(raw, vend), _cstr(raw, prod)) if x)
+    return {"model": " ".join(model.split()), "firmware": _cstr(raw, rev), "bus": BUS_TYPES.get(bus, ""),
+            "removable": bool(removable)}
+
+
+def parse_temperature(raw):
+    """STORAGE_TEMPERATURE_DATA_DESCRIPTOR -> degrees C of the first sensor, or None."""
+    if len(raw) < 28:
+        return None
+    count = _st.unpack_from("<H", raw, 12)[0]
+    if not count:
+        return None
+    t = _st.unpack_from("<h", raw, 26)[0]
+    return t if -40 < t < 150 else None
+
+
+def _win_query(h, prop, size=1024):
+    """IOCTL_STORAGE_QUERY_PROPERTY (standard query) on an open handle -> raw bytes or None."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    k.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                  ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    k.DeviceIoControl.restype = wintypes.BOOL
+    q = (ctypes.c_ubyte * 12)()
+    _st.pack_into("<II", q, 0, prop, 0)         # PropertyId, PropertyStandardQuery
+    out = (ctypes.c_ubyte * size)()
+    got = wintypes.DWORD(0)
+    if not k.DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, q, 12, out, size, ctypes.byref(got), None):
+        return None
+    return bytes(out[:got.value])
+
+
+def _win_open_device(name):
+    """Handle with no access rights (enough for property queries, no Administrator needed), or None."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                              wintypes.DWORD, wintypes.HANDLE]
+    k.CreateFileW.restype = wintypes.HANDLE
+    h = k.CreateFileW(name, 0, 3, None, 3, 0, None)          # share read+write, OPEN_EXISTING
+    if not h or h == wintypes.HANDLE(-1).value:
+        return None
+    return h
+
+
+def _win_close(h):
+    import ctypes
+    from ctypes import wintypes
+    ctypes.windll.kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    ctypes.windll.kernel32.CloseHandle(h)
+
+
+def _win_volume(path):
+    """(volume root like 'D:\\' or '\\\\server\\share\\', device name for CreateFileW or None)."""
+    import ctypes
+    k = ctypes.windll.kernel32
+    buf = ctypes.create_unicode_buffer(1024)
+    p = disp(os.path.abspath(disp(path)))
+    if not k.GetVolumePathNameW(p, buf, 1024):
+        d = os.path.splitdrive(p)[0]
+        return (d + "\\" if d else p), None
+    root = buf.value if buf.value.endswith("\\") else buf.value + "\\"
+    if root.startswith("\\\\") and not root.startswith("\\\\?\\"):
+        return root, None                                        # UNC share
+    if len(root) == 3 and root[1] == ":":
+        return root, "\\\\.\\" + root[:2]
+    vol = ctypes.create_unicode_buffer(100)
+    if k.GetVolumeNameForVolumeMountPointW(root, vol, 100):
+        return root, vol.value.rstrip("\\")                     # folder mount point
+    return root, None
+
+
+def _disk_info_windows(path, info):
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    k.SetErrorMode(1)
+    root, dev = _win_volume(path)
+    info["root"] = root
+    t = k.GetDriveTypeW(root)
+    info["drive_type"] = DRIVE_KINDS.get(t, "")
+    label, fs = ctypes.create_unicode_buffer(261), ctypes.create_unicode_buffer(261)
+    if k.GetVolumeInformationW(root, label, 261, None, None, None, fs, 261):
+        info["label"], info["fs"] = label.value, fs.value
+    spc, bps, fr, tot = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+    if k.GetDiskFreeSpaceW(root, ctypes.byref(spc), ctypes.byref(bps), ctypes.byref(fr), ctypes.byref(tot)):
+        info["cluster"] = spc.value * bps.value
+        info["logical_sector"] = bps.value
+    if t == 4 or root.startswith("\\\\") and not root.startswith("\\\\?\\"):
+        info["kind"] = "network"
+        return info
+    if t == 5:
+        info["kind"] = "unknown"
+        info["bus"] = "CD/DVD"
+        return info
+    if t == 6:
+        info["kind"] = "ssd"
+        info["bus"] = "RAM disk"
+        return info
+    if dev is None:
+        return info
+    h = _win_open_device(dev)
+    if h is None:
+        return info
+    try:
+        raw = _win_query(h, 0)                       # StorageDeviceProperty
+        if raw:
+            info.update(parse_device_descriptor(raw))
+        raw = _win_query(h, 7)                       # StorageDeviceSeekPenaltyProperty
+        if raw and len(raw) >= 9:
+            info["seek_penalty"] = bool(raw[8])
+        raw = _win_query(h, 8)                       # StorageDeviceTrimProperty
+        if raw and len(raw) >= 9:
+            info["trim"] = bool(raw[8])
+        raw = _win_query(h, 6)                       # StorageAccessAlignmentProperty
+        if raw and len(raw) >= 24:
+            info["logical_sector"], info["physical_sector"] = _st.unpack_from("<II", raw, 16)
+        raw = _win_query(h, 52)                      # StorageDeviceTemperatureProperty (Windows 10+)
+        temp = parse_temperature(raw) if raw else None
+        if temp is None:
+            # the volume may not pass it on: ask the physical disk the volume lives on
+            num = (ctypes.c_ubyte * 12)()
+            got = wintypes.DWORD(0)
+            if k.DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, None, 0, num, 12, ctypes.byref(got), None):
+                h2 = _win_open_device("\\\\.\\PhysicalDrive%d" % _st.unpack_from("<I", num, 4)[0])
+                if h2 is not None:
+                    try:
+                        raw = _win_query(h2, 52)
+                        temp = parse_temperature(raw) if raw else None
+                    finally:
+                        _win_close(h2)
+        if temp is not None:
+            info["temp"] = temp
+    finally:
+        _win_close(h)
+    if t == 2 and info.get("seek_penalty") is None:
+        info["kind"] = "removable"
+    elif info.get("seek_penalty") is True:
+        info["kind"] = "hdd"
+    elif info.get("seek_penalty") is False:
+        info["kind"] = "ssd"
+    elif t == 2:
+        info["kind"] = "removable"
+    if t == 2 and info.get("bus") in ("USB", "SD", "MMC") and info["kind"] == "ssd":
+        info["kind"] = "removable"        # USB sticks and SD cards have no seek penalty but are slow
+    return info
+
+
+def _disk_info_linux(path, info):
+    p = os.path.realpath(path)
+    best = ("", "")
+    try:
+        with open("/proc/mounts") as f:
+            for line in f:
+                bits = line.split()
+                if len(bits) < 3:
+                    continue
+                mnt = bits[1].replace("\\040", " ")
+                if (p == mnt or p.startswith(mnt.rstrip("/") + "/")) and len(mnt) >= len(best[0]):
+                    best = (mnt, bits[2])
+    except OSError:
+        pass
+    info["root"], info["fs"] = best[0] or "/", best[1]
+    try:
+        sv = os.statvfs(p)
+        info["cluster"] = sv.f_bsize
+    except (OSError, AttributeError):
+        pass
+    if best[1] in NETWORK_FS:
+        info["kind"] = "network"
+        return info
+    try:
+        st = os.stat(p)
+        sys_dev = os.path.realpath("/sys/dev/block/%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev)))
+        if not os.path.isdir(sys_dev):
+            return info
+        if os.path.exists(os.path.join(sys_dev, "partition")):
+            sys_dev = os.path.dirname(sys_dev)
+
+        def rd(*rel):
+            try:
+                with open(os.path.join(sys_dev, *rel)) as f:
+                    return f.read().strip()
+            except OSError:
+                return ""
+        rot = rd("queue", "rotational")
+        name = os.path.basename(sys_dev)
+        info["model"] = " ".join(x for x in (rd("device", "vendor"), rd("device", "model")) if x and not x.startswith("0x"))
+        info["firmware"] = rd("device", "rev") or rd("device", "firmware_rev")
+        info["bus"] = "NVMe" if name.startswith("nvme") else "USB" if "/usb" in sys_dev else \
+            "SD/MMC" if name.startswith("mmcblk") else "virtual" if name.startswith(("vd", "xvd", "loop")) else ""
+        info["removable"] = rd("removable") == "1"
+        if rd("queue", "logical_block_size"):
+            info["logical_sector"] = int(rd("queue", "logical_block_size"))
+            info["physical_sector"] = int(rd("queue", "physical_block_size") or 0) or None
+        dg = rd("queue", "discard_granularity")
+        info["trim"] = bool(dg and dg != "0")
+        if rot in ("0", "1"):
+            info["seek_penalty"] = rot == "1"
+            info["kind"] = "hdd" if rot == "1" else "ssd"
+        if info["removable"] or info["bus"] in ("USB", "SD/MMC") and info.get("kind") == "ssd":
+            info["kind"] = "removable"
+    except (OSError, ValueError, AttributeError):
+        pass
+    return info
+
+
+def disk_info(path, fresh=False):
+    """What dsize can tell about the drive holding path, without Administrator rights. Keys (all optional):
+    kind ssd|hdd|network|removable|unknown, bus, model, firmware, removable, seek_penalty, trim, root, label,
+    fs, cluster, logical_sector, physical_sector, temp, total, free. Never raises."""
+    key = os.path.normcase(os.path.abspath(disp(path)))
+    if not fresh and key in _media_cache:
+        return dict(_media_cache[key])
+    info = {"kind": "unknown"}
+    try:
+        if IS_WIN:
+            _disk_info_windows(path, info)
+        elif sys.platform.startswith("linux"):
+            _disk_info_linux(path, info)
+    except Exception:
+        pass
+    try:
+        du = shutil.disk_usage(disp(path))
+        info["total"], info["free"] = du.total, du.free
+    except OSError:
+        pass
+    _media_cache[key] = dict(info)
+    return info
+
+
+def media_label(info):
+    """'SSD (NVMe)', 'HDD (SATA)', 'network', 'USB/removable', 'drive type unknown'."""
+    kind, bus = info.get("kind", "unknown"), info.get("bus", "")
+    if kind in ("ssd", "hdd"):
+        return "%s (%s)" % (kind.upper(), bus) if bus else kind.upper()
+    if kind == "network":
+        return "network"
+    if kind == "removable":
+        return "%s removable" % bus if bus else "USB/removable"
+    return "drive type unknown"
+
+
+def pick_threads(path, wanted=None):
+    """(threads, how): a number the user chose, else the default for the drive type
+    (AUTO_THREADS: network shares 8, local drives 1 until Windows measurements say otherwise)."""
+    if wanted:
+        return max(1, min(64, int(wanted))), "chosen"
+    return AUTO_THREADS.get(disk_info(path).get("kind", "unknown"), 1), "auto"
+
+
+# --- disk speed test (bench) ---
+BENCH_SIZES = {"quick": 256 * 1024 * 1024, "full": 1024 * 1024 * 1024}
+BENCH_RANDOM_SECONDS = {"quick": 3.0, "full": 8.0}
+BENCH_SPARE = 2 * 1024 * 1024 * 1024        # always leave this much free on top of the test file
+BENCH_TESTS = (("seq_write", "seq write"), ("seq_read", "seq read"), ("rnd_read", "4K read"), ("rnd_write", "4K write"))
+BENCH_OK_REASONS = ("drive root", "user profile folder", "a main user folder - pick items inside it instead",
+                    "dsize's own folder")
+
+
+def bench_place(folder):
+    """Where the test file may go: (folder, None) or (None, why not). The current folder, unless it is a system
+    folder (then <drive>:\\_dsize_bench\\). Cloud-synced folders are refused: the file would be uploaded."""
+    folder = os.path.abspath(disp(folder))
+    svc = cloud_service(folder)
+    if svc:
+        return None, "%s is synced by %s - the test file would be uploaded. cd to a folder outside it." % (folder, svc)
+    p = folder
+    while True:
+        why = protected_reason(p)
+        if why == "system or home folder" and os.path.normcase(p).split(os.sep)[1:2] == ["home"]:
+            why = None                       # Linux/macOS home folders are fine for a test file
+        if why and why not in BENCH_OK_REASONS:
+            drive = os.path.splitdrive(folder)[0]
+            return os.path.join(drive + os.sep if drive else os.sep, "_dsize_bench"), None
+        up = os.path.dirname(p)
+        if up == p:
+            break
+        p = up
+    return folder, None
+
+
+class _BenchFile(object):
+    """The speed-test file. Created new (never replaces anything) and deleted when closed.
+    Windows: CreateFileW with CREATE_NEW, FILE_FLAG_NO_BUFFERING | WRITE_THROUGH (disk speed, not memory speed)
+    and DELETE_ON_CLOSE (Windows removes it even after a crash); page-aligned buffers from VirtualAlloc.
+    Elsewhere, or where unbuffered I/O is refused (some network shares): normal I/O with fsync, and on Linux the
+    cache is dropped with posix_fadvise before reading; otherwise results are marked 'cached'."""
+    def __init__(self, folder, block=1 << 20, small=4096):
+        self.path = os.path.join(folder, "_dsize_bench_%s.tmp" % os.urandom(4).hex())
+        self.block, self.small = block, small
+        self.cached = False
+        self.h = self.fd = None
+        self.win = False
+        if IS_WIN:
+            try:
+                self._open_win()
+                self.win = True
+            except OSError as ex:
+                if getattr(ex, "winerror", None) in (5, 80, 183):     # access denied / file exists: not a cache issue
+                    raise
+                self.h = None
+        if not self.win:
+            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_TEMPORARY", 0)
+            self.fd = os.open(self.path, flags, 0o600)
+            self.cached = not hasattr(os, "posix_fadvise")
+            self.data = os.urandom(block)
+            self.sdata = os.urandom(small)
+
+    def _open_win(self):
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.windll.kernel32
+        k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                  wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k.CreateFileW.restype = wintypes.HANDLE
+        k.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
+        k.VirtualAlloc.restype = ctypes.c_void_p
+        k.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+        k.ReadFile.argtypes = k.WriteFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                                                      ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        k.SetFilePointerEx.argtypes = [wintypes.HANDLE, ctypes.c_longlong, ctypes.c_void_p, wintypes.DWORD]
+        k.FlushFileBuffers.argtypes = k.CloseHandle.argtypes = [wintypes.HANDLE]
+        GENERIC_RW = 0x80000000 | 0x40000000
+        CREATE_NEW = 1
+        flags = 0x20000000 | 0x80000000 | 0x04000000 | 0x80    # NO_BUFFERING, WRITE_THROUGH, DELETE_ON_CLOSE, NORMAL
+        h = k.CreateFileW(lp(self.path), GENERIC_RW, 0, None, CREATE_NEW, flags, None)
+        if not h or h == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError()
+        self.h, self.k = h, k
+        self.buf = k.VirtualAlloc(None, self.block, 0x3000, 4)    # MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE
+        self.sbuf = k.VirtualAlloc(None, max(self.small, 4096), 0x3000, 4)
+        if not self.buf or not self.sbuf:
+            self.close()
+            raise MemoryError("no memory for the test buffers")
+        ctypes.memmove(self.buf, os.urandom(self.block), self.block)
+        ctypes.memmove(self.sbuf, os.urandom(self.small), self.small)
+        self._n = wintypes.DWORD(0)
+
+    def seek(self, off):
+        if self.win:
+            if not self.k.SetFilePointerEx(self.h, off, None, 0):
+                import ctypes
+                raise ctypes.WinError()
+        else:
+            os.lseek(self.fd, off, 0)
+
+    def _io(self, fn, buf, n):
+        import ctypes
+        if not fn(self.h, buf, n, ctypes.byref(self._n), None) or self._n.value != n:
+            raise ctypes.WinError()
+
+    def write(self, small=False):
+        if self.win:
+            self._io(self.k.WriteFile, self.sbuf if small else self.buf, self.small if small else self.block)
+        else:
+            os.write(self.fd, self.sdata if small else self.data)
+            if small:
+                os.fsync(self.fd)       # each 4K write must reach the disk, as with WRITE_THROUGH
+
+    def read(self, small=False):
+        if self.win:
+            self._io(self.k.ReadFile, self.sbuf if small else self.buf, self.small if small else self.block)
+        else:
+            os.read(self.fd, self.small if small else self.block)
+
+    def sync(self):
+        if self.win:
+            self.k.FlushFileBuffers(self.h)
+        else:
+            os.fsync(self.fd)
+
+    def drop_cache(self, size):
+        """Make the next reads come from the disk (unbuffered handles never cache)."""
+        if not self.win and hasattr(os, "posix_fadvise"):
+            try:
+                os.fsync(self.fd)
+                os.posix_fadvise(self.fd, 0, size, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                self.cached = True
+
+    def close(self):
+        """Close and delete. Returns True when the file is gone."""
+        if self.win and self.h is not None:
+            self.k.CloseHandle(self.h)              # DELETE_ON_CLOSE removes it here
+            self.h = None
+            for b in ("buf", "sbuf"):
+                if getattr(self, b, None):
+                    self.k.VirtualFree(getattr(self, b), 0, 0x8000)
+                    setattr(self, b, None)
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+        for _ in range(5):
+            if not os.path.exists(lp(self.path)):
+                return True
+            try:
+                os.remove(lp(self.path))
+            except OSError:
+                time.sleep(0.2)
+        return not os.path.exists(lp(self.path))
+
+
+def run_bench(bf, size, rnd_seconds, on_progress=None, stop=None):
+    """Run the four tests on an open _BenchFile. Returns {test: {'mbs', 'iops', 'ms'}}.
+    on_progress(test, frac, mbs) is called often; KeyboardInterrupt passes through (the caller closes bf)."""
+    import random
+    res = {}
+    blocks = max(1, size // bf.block)
+    size = blocks * bf.block
+
+    def seq(test, op):
+        bf.seek(0)
+        t0 = last = time.perf_counter()
+        for i in range(blocks):
+            op()
+            now = time.perf_counter()
+            if on_progress and now - last > 0.05:
+                last = now
+                on_progress(test, (i + 1) / float(blocks), (i + 1) * bf.block / max(now - t0, 1e-6) / 1e6)
+        if test == "seq_write":
+            bf.sync()
+        el = max(time.perf_counter() - t0, 1e-6)
+        res[test] = {"mbs": size / el / 1e6, "secs": el}
+
+    def rnd(test, op):
+        slots = size // bf.small
+        rng = random.Random(1)
+        n = 0
+        t0 = last = time.perf_counter()
+        while True:
+            bf.seek(rng.randrange(slots) * bf.small)
+            op()
+            n += 1
+            now = time.perf_counter()
+            el = now - t0
+            if el >= rnd_seconds or n >= slots:
+                break
+            if on_progress and now - last > 0.05:
+                last = now
+                on_progress(test, el / rnd_seconds, n * bf.small / el / 1e6)
+        el = max(time.perf_counter() - t0, 1e-6)
+        res[test] = {"mbs": n * bf.small / el / 1e6, "iops": n / el, "ms": el * 1000.0 / n}
+
+    seq("seq_write", lambda: bf.write())
+    bf.drop_cache(size)
+    seq("seq_read", lambda: bf.read())
+    bf.drop_cache(size)
+    rnd("rnd_read", lambda: bf.read(True))
+    rnd("rnd_write", lambda: bf.write(True))
+    return res
+
+
+def bench_history_path():
+    return os.path.join(data_dir(), "bench.json")
+
+
+def load_bench_history():
+    try:
+        with open(bench_history_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def save_bench_result(rec):
+    hist = load_bench_history()
+    hist.append(rec)
+    try:
+        p = bench_history_path()
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(hist[-200:], f, indent=1)
+        os.replace(p + ".tmp", p)
+    except OSError:
+        pass
+
+
+SCAN_THREADS = None       # 1.11: threads the user chose (--threads, or 'threads' inside dsize); None = by drive type
+
+
 def scan_header(sc):
-    """Header line: ▸ C:  local disk · 238.4 GB used  (read-only, Ctrl+C to stop)"""
+    """Header line: ▸ C:\\  local disk · SSD (NVMe) · 8 threads · 238.4 GB used  (read-only, Ctrl+C to stop)"""
     dot = " %s " % T.g("dot")
-    bits = [x for x in (drive_kind(sc.root), "%s used" % hs(sc.target) if sc.target else "") if x]
-    return "%s %s  %s%s" % (T.c("brand.1", T.g("bullet")), T.c("eyes", sc.root), T.c("meta", dot.join(bits) + "  ")
-                            if bits else "", T.c("meta", "(read-only, Ctrl+C to stop)"))
+    n = getattr(sc, "threads", 1)
+    thr = "1 thread" if n == 1 else "%d threads" % n
+    head = [x for x in (drive_kind(sc.root),) if x]
+    tail = [thr] + (["%s used" % hs(sc.target)] if sc.target else [])
+    return "%s %s  %s%s%s  %s" % (T.c("brand.1", T.g("bullet")), T.c("eyes", sc.root),
+                                  T.c("meta", dot.join(head) + dot) if head else "",
+                                  T.c("eyes", media_label(disk_info(sc.root))), T.c("meta", dot + dot.join(tail)),
+                                  T.c("meta", "(read-only, Ctrl+C to stop)"))
 
 
 def main():
@@ -5388,6 +6541,9 @@ def main():
     ap.add_argument("--load", action="store_true", help="reuse the last saved scan instead of rescanning")
     ap.add_argument("--min", type=float, default=None, help="index files >= this many MB (default 10)")
     ap.add_argument("--version", "-v", "-V", action="store_true", help="show the version and exit")
+    ap.add_argument("--threads", metavar="N|auto", default=None,
+                    help="folders read at once while scanning: 1 = one at a time (as in 1.10), "
+                         "auto = by drive type: network share 8, local drive 1 (default; inside: threads)")
     look = ap.add_argument_group("look and feel")
     look.add_argument("--plain", action="store_true", help="no colour, no animation, no splash, plain ASCII text")
     look.add_argument("--no-splash", action="store_true", help="skip the start-up animation")
@@ -5416,6 +6572,15 @@ def main():
     if a.version:
         print(version_text())
         return
+    global SCAN_THREADS
+    th = (a.threads or "").strip().lower()
+    if th and th != "auto":
+        if not th.isdigit() or not 1 <= int(th) <= 64:
+            print("--threads takes 1 to 64, or auto.")
+            return
+        SCAN_THREADS = int(th)
+    elif not th and isinstance(saved.get("threads"), int) and 1 <= saved["threads"] <= 64:
+        SCAN_THREADS = saved["threads"]
     if a.theme_test:
         T.test_screen()
         return

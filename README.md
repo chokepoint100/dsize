@@ -35,7 +35,10 @@ Run as Administrator for a complete scan (`admin` inside dsize, or `dsize-admin.
 | Analyse | `top [n]`, `old [years] [n]`, `find <pattern>`, `ext`, `age`, `hogs`, `info`, `diff [n]` |
 | Documents | `docs [pdf\|word\|excel\|ppt\|text] [n] [size] [name] [Ny] [new\|old\|name] [all] [contains <keywords>]` |
 | Metadata | `meta <#s>`; `media`/`docs ... with artist=x camera=y author=z year>=2019 duration>10m`; `details` |
-| Media | `media [video\|audio\|image] [n] [size] [*name*] [Ny] [new\|old\|name] [all]`, `play <#s\|all>`, `open <#>`, `show <#>` |
+| Media | `media [video\|audio\|image] [n] [size] [*name*] [Ny] [new\|old\|name] [all]`, `play <#s\|all>` |
+| Open | `open <#\|path>` (file in its default app, folder in Explorer), `show <#\|path>` (Explorer with the item selected), from any numbered list |
+| Hash | `hash <#\|file> [md5\|sha1\|sha256\|all]`, `hash <#\|file> <expected>`; a sibling `.sha256`/`.md5`/`SHA256SUMS` is checked automatically |
+| Disk | `diskinfo [folder]`, `bench [quick\|full]`, `bench history`, `threads [n\|auto]` (also `--threads N`) |
 | Compare | `match <#\|file> [in <#\|folder\|here\|all>]`: exact copies of a file by SHA-256 |
 | Memory | `mem`, `mem add <#s\|path>`, `mem check [in <#\|folder\|here\|all>]`, `mem remove <#s>`, `mem clear` |
 | Reports | `print [name]`, `ticked [file]`, `export [file.csv]` |
@@ -84,6 +87,7 @@ Tab completes commands, folder names, paths and drive letters. On Windows it nee
 | `dsize.py` | the tool |
 | `packaging/windows/` | launchers (`dsize.cmd`, `dsize-admin.cmd`) and the README shipped in the portable zip |
 | `tools/build_portable.py` | builds `dist/dsize-portable-<version>.zip` (downloads and checksum-verifies Python 3.11.9 from NuGet and pyreadline3 from PyPI) |
+| `tools/bench_scan.py` | times a scan with 1, 2, 4, 8 and 16 threads and checks the totals are identical (also in the portable zip: `python\python.exe tools\bench_scan.py C:\Users`) |
 | `tests/test_dsize.py` | automated tests: `python -m unittest discover -s tests -v` |
 | `.github/workflows/tests.yml` | runs the tests on Windows and Linux and builds the portable zip |
 | `docs/windows-test-checklist.md` | manual checks to run on a Windows PC before a release |
