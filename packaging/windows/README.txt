@@ -1,4 +1,4 @@
-dsize 1.10.2 - portable disk auditor for Windows
+dsize 1.10.3 - portable disk auditor for Windows
 ================================================
 
 No install needed. Python 3.11 is included in the "python" folder.
@@ -7,6 +7,11 @@ Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder togeth
 START
   Double-click dsize-admin.cmd   run as Administrator (most complete scan)
   Double-click dsize.cmd         run without admin rights
+  Both open in Windows Terminal when it is installed (otherwise in a normal
+  console window). Type  wt off  inside dsize to keep the normal window.
+  No administrator rights on this PC? Windows asks for an administrator's
+  name and password. Without one, choose No and use dsize.cmd: it works the
+  same, but folders it can't read are counted as unreadable.
   Both show every connected drive (size, used, free, last scan) and ask which to scan:
     1         drive number 1
     C E       drives C: and E: (letters or numbers, several allowed)
@@ -30,15 +35,22 @@ LOOK AND FEEL (new in 1.10)
   dsize starts with a short DSIZE animation (any key skips it), and Dee the
   robot vacuum cleans the progress bar while a scan runs. It adapts itself:
     Default: full colour, Unicode Dee (◕‿◕), animation.
+    In a classic console window whose font has no round eyes (Consolas,
+    Lucida Console), Dee looks like (o_o) instead of showing boxes.
   Inside dsize (remembered for next time):
-    anim off / anim on / anim        animation off, on, or switch
+    anim off / anim on / anim        animation off (nothing moves, one plain
+                                     progress line), on, or switch
     glyphs ascii / glyphs unicode    Dee as (o_o) or (◕‿◕)
+    glyphs auto                      let dsize choose again
     plain on / plain off / plain     plain text: no colour, no animation
+    wt off / wt on                   double-click opens the normal window /
+                                     Windows Terminal
   Options (add after dsize, or keep them in DSIZE_OPTIONS, see below):
     --plain        no colour, no animation, plain text
     --no-splash    skip the start-up animation
     --glyphs ascii / --glyphs unicode
     --no-anim      no animation (anim on inside dsize brings it back)
+    --no-wt        stay in the normal console window (no Windows Terminal)
     --tab / --no-tab   Tab completion on/off
   To keep an option for double-click starts, run once in Command Prompt:
     setx DSIZE_OPTIONS "--no-splash"       (setx DSIZE_OPTIONS "" to clear)

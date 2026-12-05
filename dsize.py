@@ -35,7 +35,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.10.2"
+VERSION = "1.10.3"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -170,6 +170,7 @@ class Theme(object):
     def __init__(self):
         self.color, self.unicode, self.animate, self.faces, self.plain = "none", False, False, False, False
         self.splash, self.tab, self.reader, self.vt, self.tty = False, False, False, False, False
+        self.font, self.wt = None, False
         self.why = {}
 
     # --- detection ---
@@ -209,6 +210,59 @@ class Theme(object):
             return buf.value == "PseudoConsoleWindow"
         except Exception:
             return False
+
+    EYE_TEST = "◔◑◕‿"     # the characters classic console fonts (Consolas, Lucida Console, raster) usually lack
+
+    @staticmethod
+    def _console_font(chars=EYE_TEST):
+        """(font name, True if that font can draw every character in `chars`) for the classic Windows console,
+        or None when it can't be told. The classic console has no font fallback: a missing glyph is a box."""
+        if not IS_WIN:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class FontInfo(ctypes.Structure):      # CONSOLE_FONT_INFOEX
+                _fields_ = [("cbSize", wintypes.ULONG), ("nFont", wintypes.DWORD), ("X", wintypes.SHORT),
+                            ("Y", wintypes.SHORT), ("FontFamily", wintypes.UINT), ("FontWeight", wintypes.UINT),
+                            ("FaceName", wintypes.WCHAR * 32)]
+            k = ctypes.windll.kernel32
+            k.GetStdHandle.restype = ctypes.c_void_p
+            h = ctypes.c_void_p(k.GetStdHandle(-11))
+            info = FontInfo()
+            info.cbSize = ctypes.sizeof(FontInfo)
+            if not k.GetCurrentConsoleFontEx(h, False, ctypes.byref(info)):
+                return None
+            face = info.FaceName or "?"
+            if not info.FontFamily & 0x4:           # TMPF_TRUETYPE clear: raster font, only the OEM code page
+                return face, False
+            u, g = ctypes.windll.user32, ctypes.windll.gdi32
+            u.GetDC.restype = ctypes.c_void_p
+            g.CreateFontW.restype = ctypes.c_void_p
+            g.SelectObject.restype = ctypes.c_void_p
+            g.GetGlyphIndicesW.restype = ctypes.c_uint32
+            hdc = u.GetDC(None)
+            if not hdc:
+                return None
+            try:
+                hf = g.CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, ctypes.c_wchar_p(face))
+                if not hf:
+                    return None
+                old = g.SelectObject(ctypes.c_void_p(hdc), ctypes.c_void_p(hf))
+                try:
+                    idx = (ctypes.c_ushort * len(chars))()
+                    n = g.GetGlyphIndicesW(ctypes.c_void_p(hdc), ctypes.c_wchar_p(chars), len(chars), idx, 1)
+                    if n == 0xFFFFFFFF or n != len(chars):          # GDI_ERROR
+                        return None
+                    return face, all(i != 0xFFFF for i in idx)       # 0xFFFF: glyph not in the font
+                finally:
+                    g.SelectObject(ctypes.c_void_p(hdc), ctypes.c_void_p(old))
+                    g.DeleteObject(ctypes.c_void_p(hf))
+            finally:
+                u.ReleaseDC(None, ctypes.c_void_p(hdc))
+        except Exception:
+            return None
 
     @staticmethod
     def screen_reader():
@@ -254,6 +308,9 @@ class Theme(object):
             can_encode = True
         except (LookupError, UnicodeError):
             can_encode = False
+        # classic console only: (font name, can draw Dee's round eyes) or None
+        fnt = self._console_font() if (IS_WIN and self.tty and not wt and not plain) else None
+        self.font, self.wt = fnt, wt
         if plain:
             self.unicode, why["glyphs"] = False, "plain mode"
         elif glyphs in ("unicode", "ascii"):
@@ -263,8 +320,14 @@ class Theme(object):
         elif not can_encode:
             self.unicode, why["glyphs"] = False, "output encoding %s has no room for them" % enc
         else:
-            # 1.10.1: Unicode is the default everywhere (Chokepoint Labs' choice); 'glyphs ascii' if a font shows boxes
-            self.unicode, why["glyphs"] = True, "default (type  glyphs ascii  in dsize if you see boxes)"
+            # 1.10.1: Unicode is the default wherever it can be drawn (Chokepoint Labs' choice).
+            # 1.10.3: the classic console (cmd/PowerShell window without Windows Terminal) has no font fallback, so
+            # when its font lacks Dee's eyes they show as boxes: ASCII there unless 'glyphs unicode' was chosen.
+            if fnt and not fnt[1]:
+                self.unicode, why["glyphs"] = False, ("classic console font %s has no round eyes "
+                                                      "(Windows Terminal shows them; glyphs unicode forces them)" % fnt[0])
+            else:
+                self.unicode, why["glyphs"] = True, "default (type  glyphs ascii  in dsize if you see boxes)"
         # 1.10.1: animation, faces and Tab are on by default, also when a screen reader runs (Chokepoint Labs' choice).
         self.plain = bool(plain)
         self.motion_ok = self.tty and self.vt and not plain and not no_color
@@ -383,8 +446,8 @@ class Theme(object):
         clean = "".join(self.brand(i, width, self.g("clean")) for i in range(pos)) if self.color != "none" \
             else self.g("clean") * pos
         dirty = self.c("dust", self.g("dirty") * (width - pos))
-        face = self.face("working", frac, tick)
-        if not face:
+        face = self.face("working", frac, tick) if self.animate else ""
+        if not face:          # faces off, or animation off (1.10.3: Dee stays still, a plain bar fills instead)
             return bar(frac, width)
         return clean + face + dirty
 
@@ -649,12 +712,15 @@ class Job(Live):
 
     def _render(self, tick):
         dot = " %s " % T.g("dot")
+        still = not T.animate          # 1.10.3: anim off = no moving Dee or spinner, only words and numbers
         if self.total:
             frac = self.n / float(self.total)
-            face = T.face("working", frac, tick)
+            face = "" if still else T.face("working", frac, tick)
             count = "%s/%s" % ("{:,}".format(self.n), "{:,}".format(self.total))
+            if still:
+                count += " (%.0f%%)" % (frac * 100)
         else:
-            face = T.face("thinking", None, tick // 2)
+            face = "" if still else T.face("thinking", None, tick // 2)
             count = "{:,}".format(self.n) if self.n else ""
         head = " ".join(x for x in (face, self.label, count) if x)
         parts = [head] + [x for x in (self.extra, T.c("meta", self.text) if self.text else "") if x]
@@ -763,7 +829,7 @@ def data_dir():
     return d
 
 
-SETTINGS_KEYS = ("anim", "glyphs", "plain")      # the look chosen with anim / glyphs / plain inside dsize
+SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt")   # chosen with anim / glyphs / plain / wt inside dsize
 
 
 def load_settings():
@@ -778,7 +844,10 @@ def load_settings():
 
 def save_setting(key, value):
     d = load_settings()
-    d[key] = value
+    if value is None:
+        d.pop(key, None)            # back to automatic
+    else:
+        d[key] = value
     try:
         p = os.path.join(data_dir(), "settings.json")
         with open(p + ".tmp", "w", encoding="utf-8") as f:
@@ -795,9 +864,10 @@ def admin_command(paths):
     import subprocess
     here = os.path.dirname(os.path.abspath(__file__))
     launcher = os.path.join(here, "dsize.cmd")
+    paths = list(paths) + ["--from-admin"]          # the new window checks it really got Administrator rights
     if os.path.isfile(launcher):
-        return launcher, subprocess.list2cmdline(list(paths)), here
-    args = (["-I"] if sys.flags.isolated else []) + [os.path.abspath(__file__)] + list(paths)
+        return launcher, subprocess.list2cmdline(paths), here
+    args = (["-I"] if sys.flags.isolated else []) + [os.path.abspath(__file__)] + paths
     return sys.executable, subprocess.list2cmdline(args), here
 
 
@@ -816,9 +886,73 @@ def run_as_admin(paths):
     r = r or 0
     if r > 32:
         return True, "An Administrator window is opening (Windows asks for permission first)."
-    if r == 5:
-        return False, "Windows did not give permission (the request was cancelled). Nothing changed."
+    if r == 5:      # SE_ERR_ACCESSDENIED: No was chosen, no administrator password was given, or policy refused
+        return False, NO_ADMIN_TEXT
     return False, "Could not start the Administrator window (Windows error %d)." % r
+
+
+NO_ADMIN_TEXT = ("Windows did not give Administrator permission (the request was cancelled, or no administrator "
+                 "password was given). Nothing changed: this window keeps running without Administrator rights, and "
+                 "folders it can't read stay counted as unreadable.")
+
+
+def elevation_type():
+    """Windows token: 'full' (running as Administrator), 'limited' (an administrator account, not elevated: UAC
+    asks Yes/No), 'standard' (not an administrator, or UAC is off: Windows asks for an administrator's
+    password) or '' when unknown / not Windows."""
+    if not IS_WIN:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        a = ctypes.windll.advapi32
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        tok = wintypes.HANDLE()
+        if not a.OpenProcessToken(k.GetCurrentProcess(), 0x0008, ctypes.byref(tok)):     # TOKEN_QUERY
+            return ""
+        try:
+            t, n = wintypes.DWORD(), wintypes.DWORD()
+            if not a.GetTokenInformation(tok, 18, ctypes.byref(t), 4, ctypes.byref(n)):   # TokenElevationType
+                return ""
+        finally:
+            k.CloseHandle(tok)
+        return {1: "standard", 2: "full", 3: "limited"}.get(t.value, "")
+    except Exception:
+        return ""
+
+
+def wt_command(argv, wt="wt.exe", cwd=None):
+    """Command line that opens dsize (same Python, same arguments) in a new Windows Terminal window."""
+    import subprocess
+    inner = [sys.executable] + (["-I"] if sys.flags.isolated else []) + [os.path.abspath(__file__)] + list(argv)
+    inner.append("--no-wt")             # never bounce again, whatever Windows Terminal reports
+    # Windows Terminal reads ; as "new tab": escape it in the dsize part
+    return subprocess.list2cmdline([wt, "-w", "new", "--title", "dsize", "-d", cwd or os.getcwd()]) + " " + \
+        subprocess.list2cmdline(inner).replace(";", "\\;")
+
+
+def open_in_terminal(argv, no_wt=False):
+    """1.10.3: a double-clicked dsize.cmd / dsize-admin.cmd opens dsize in Windows Terminal (round eyes, smooth
+    colour) when it is installed. True when that window was started and this one can close. Anything else - typed
+    in an open cmd/PowerShell window, already in Windows Terminal, no wt.exe, 'wt off', --no-wt - runs right here."""
+    if not IS_WIN or no_wt or os.environ.get("DSIZE_CLICK") != "1" or os.environ.get("WT_SESSION"):
+        return False
+    if load_settings().get("wt") is False or Theme._conpty():
+        return False
+    try:
+        import ctypes
+        import subprocess
+        n = ctypes.windll.kernel32.GetConsoleProcessList((ctypes.c_uint32 * 8)(), 8)
+        if not 0 < n <= 2:              # only cmd.exe + python.exe: a console made just for this double-click
+            return False
+        wt = shutil.which("wt.exe")
+        if not wt:
+            return False
+        subprocess.Popen(wt_command(argv, wt), close_fds=True)
+        return True
+    except Exception:
+        return False
 
 
 _elevated = None
@@ -995,12 +1129,14 @@ class Scanner(object):
         if self.target:
             frac = min(self.scanned_bytes / float(self.target), 1.0)
             eta = (el / frac - el) if 0.02 < frac < 1 else 0
-            line1 = "  %s  %s  %s  %s" % (T.dee_bar(frac, 24, tick), T.c("eyes", "%3.0f%%" % (frac * 100)),
+            # anim off (1.10.3): the word "scanning" instead of a bar, so nothing moves and screen readers say words
+            lead = T.dee_bar(frac, 24, tick) if T.animate else "scanning"
+            line1 = "  %s  %s  %s  %s" % (lead, T.c("eyes", "%3.0f%%" % (frac * 100)),
                                           T.c("value", "%s / %s" % (hs(self.scanned_bytes), hs(self.target))),
                                           T.c("meta", "ETA %s" % (hms(eta) if eta else "--:--")))
             return [line1, "  " + T.c("meta", "%s files%s%s/s%s%s" % ("{:,}".format(self.scanned_files), dot,
                                                                       "{:,.0f}".format(rate), dot, at))]
-        face = T.face("thinking", None, tick // 2)
+        face = T.face("thinking", None, tick // 2) if T.animate else ""
         return ["  " + (face + " " if face else "") + "scanning" + dot + T.c("value", hs(self.scanned_bytes)) + dot
                 + "%s files" % "{:,}".format(self.scanned_files) + dot + T.c("meta", at)]
 
@@ -3424,18 +3560,30 @@ class Browser(cmd.Cmd):
             print("  Animation off: progress is one plain line, results still show Dee's verdict.")
 
     def do_glyphs(self, arg):
-        """glyphs [unicode|ascii]   Dee's look: round eyes (◕‿◕) or ASCII (o_o). Remembered for next time."""
+        """glyphs [unicode|ascii|auto]   Dee's look: round eyes (◕‿◕) or ASCII (o_o). Remembered for next time.
+                 auto: let dsize choose (ASCII only in a classic console whose font lacks the round eyes)."""
         a = arg.strip().lower()
-        if a not in ("unicode", "ascii"):
-            print("Now: %s.  Use:  glyphs unicode   or   glyphs ascii" % ("unicode" if T.unicode else "ascii"))
+        if a not in ("unicode", "ascii", "auto"):
+            print("Now: %s (%s).  Use:  glyphs unicode   glyphs ascii   or   glyphs auto"
+                  % ("unicode" if T.unicode else "ascii", T.why.get("glyphs", "")))
             return
         if T.plain:
             print("Plain mode is on. Type  plain off  first.")
             return
+        if a == "auto":
+            save_setting("glyphs", None)
+            T.setup(glyphs=None, anim=T.animate, tab=T.tab, splash=False, stream=getattr(T, "stream", None))
+            self.set_prompt()
+            print("  %s Automatic: %s look (%s)." % (T.face("done"), "Unicode" if T.unicode else "ASCII",
+                                                     T.why.get("glyphs", "")))
+            return
         T.unicode = a == "unicode"
         T.why["glyphs"] = "glyphs %s" % a
         save_setting("glyphs", a)
-        if T.unicode:
+        if T.unicode and T.font and not T.font[1]:
+            print("  %s Unicode look, as you asked. This window's font (%s) has no round eyes, so they may show as"
+                  " boxes: Windows Terminal shows them, or type  glyphs ascii" % (T.face("done"), T.font[0]))
+        elif T.unicode:
             print("  %s Unicode look. If you see boxes instead of ◔ ◑ ◕, type  glyphs ascii" % T.face("done"))
         else:
             print("  %s ASCII look.  glyphs unicode  brings the round eyes back." % T.face("done"))
@@ -3464,10 +3612,32 @@ class Browser(cmd.Cmd):
         if is_elevated():
             print("  %s This window already runs as Administrator." % T.face("done"))
             return
+        if elevation_type() == "standard":
+            print("  This Windows account is not an administrator. Windows will ask for the name and password of an"
+                  " administrator account. If you have none, choose No: dsize keeps running as now.")
         ok, msg = run_as_admin([self.sc.root])
         print("  %s %s" % (T.mark("done" if ok else "warn"), msg))
         if ok:
             print("  This window stays open. Type  quit  here when you have switched.")
+
+    def do_wt(self, arg):
+        """wt [on|off]   double-click starts (dsize.cmd, dsize-admin.cmd) open in Windows Terminal when it is
+                 installed (on), or stay in the classic console window (off). Remembered for next time."""
+        a = arg.strip().lower()
+        if a in ("on", "yes", "1"):
+            want = True
+        elif a in ("off", "no", "0"):
+            want = False
+        else:
+            now = load_settings().get("wt", True)
+            print("Windows Terminal for double-click starts: %s. This window: %s.  Use:  wt on   or   wt off"
+                  % ("on" if now else "off", "Windows Terminal" if T.wt else "classic console" if IS_WIN else "terminal"))
+            return
+        save_setting("wt", want)
+        if want:
+            print("  Double-click starts open in Windows Terminal when it is installed (from the next start).")
+        else:
+            print("  Double-click starts stay in the classic console window (from the next start).")
 
     def do_theme(self, arg):
         """theme        show the colours, glyphs and Dee faces this console gets (same as dsize --theme-test)"""
@@ -4998,9 +5168,10 @@ class Browser(cmd.Cmd):
         print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s> | open <#> | show <#>"
               % (C["b"], C["x"]))
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
-        print("%sLook    %s  anim [on|off] | glyphs [unicode|ascii] | plain [on|off] | theme   (remembered between sessions)"
+        print("%sLook    %s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"
               % (C["b"], C["x"]))
-        print("          admin (reopen as Administrator) | version | quit       (help <command> for details%s)"
+        print("          wt [on|off] (double-click opens Windows Terminal) | admin (reopen as Administrator)")
+        print("          version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
         print("%sScanning is read-only. delete/move always show the list and need a typed confirmation.%s" % (C["d"], C["x"]))
 
@@ -5220,7 +5391,7 @@ def main():
     look = ap.add_argument_group("look and feel")
     look.add_argument("--plain", action="store_true", help="no colour, no animation, no splash, plain ASCII text")
     look.add_argument("--no-splash", action="store_true", help="skip the start-up animation")
-    look.add_argument("--glyphs", choices=("unicode", "ascii"), help="force Dee's Unicode or ASCII look")
+    look.add_argument("--glyphs", choices=("unicode", "ascii", "auto"), help="force Dee's Unicode or ASCII look")
     look.add_argument("--anim", dest="anim", action="store_true", default=None,
                       help="animate Dee and the splash (the default in a console)")
     look.add_argument("--no-anim", dest="anim", action="store_false",
@@ -5228,13 +5399,19 @@ def main():
     look.add_argument("--fancy", action="store_true", help=argparse.SUPPRESS)     # 1.10 name for --anim
     look.add_argument("--tab", dest="tab", action="store_true", default=None, help="turn Tab completion on")
     look.add_argument("--no-tab", dest="tab", action="store_false", help="turn Tab completion off")
+    look.add_argument("--no-wt", action="store_true",
+                      help="double-click starts stay in this window instead of Windows Terminal (inside: wt off)")
+    ap.add_argument("--from-admin", action="store_true", help=argparse.SUPPRESS)   # started by the admin command
     look.add_argument("--theme-test", action="store_true", help="show colours, glyphs and every Dee state, then exit")
     # DSIZE_OPTIONS keeps look-and-feel flags for double-click starts, e.g.  setx DSIZE_OPTIONS "--plain"
     extra = os.environ.get("DSIZE_OPTIONS", "").split()
     a = ap.parse_args(extra + sys.argv[1:])
+    if open_in_terminal(sys.argv[1:], a.no_wt):
+        return
     saved = load_settings()        # anim / glyphs / plain chosen inside dsize earlier; flags on the command line win
     anim = a.anim if a.anim is not None else True if a.fancy else saved.get("anim")
-    T.setup(plain=a.plain or bool(saved.get("plain")), glyphs=a.glyphs or saved.get("glyphs"),
+    T.setup(plain=a.plain or bool(saved.get("plain")),
+            glyphs=None if a.glyphs == "auto" else a.glyphs or saved.get("glyphs"),
             splash=not a.no_splash, tab=a.tab, anim=anim)
     if a.version:
         print(version_text())
@@ -5248,7 +5425,10 @@ def main():
     if IS_WIN:
         try:
             import ctypes
-            if not ctypes.windll.shell32.IsUserAnAdmin():
+            if not ctypes.windll.shell32.IsUserAnAdmin() and a.from_admin:
+                print("%sWindows started this window WITHOUT Administrator rights (this account can't get them, or"
+                      " UAC is off). Folders it can't read are counted as unreadable.%s" % (C["y"], C["x"]))
+            elif not ctypes.windll.shell32.IsUserAnAdmin():
                 print("%sTip: run as Administrator for a complete scan: type  admin  inside dsize, or use dsize-admin.cmd.%s"
                       % (C["y"], C["x"]))
         except Exception:
