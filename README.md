@@ -30,9 +30,13 @@ Run as Administrator for a complete scan (`admin` inside dsize, or `dsize-admin.
 
 | Area | Commands |
 |---|---|
-| Drives | `drives`, `drive <#\|letter\|path> [--rescan]`, `rescan`, `admin` (reopen as Administrator) |
-| Navigate | `ls [n]`, `cd <#\|#,#,#\|name\|path\|..\|home>`, `up [n]`, `home`, `tree [depth] [minGB]`, `open` |
-| Analyse | `top [n]`, `old [years] [n]`, `find <pattern>`, `ext`, `age`, `hogs`, `info`, `diff [n]` |
+| Drives | `drives`, `drive <#\|letter\|path> [--rescan]`, or a drive or folder typed on its own (`f:\`, `D:\Photos`), `admin` (reopen as Administrator) |
+| Rescan | `rescan` (1.12: the folder you are in and everything under it; alias `refresh`), `rescan all` (the whole scan), `rescan drive` |
+| Navigate | `ls [n]`, `ls files [n] [name\|new\|old]`, `cd <#\|#,#,#\|name\|path\|..\|home>`, a number or `..` on its own, `up [n]`, `home`, `open` |
+| Tree | `tree` (the branch you are in, numbered; a number goes in, `..` goes up), `tree all`, `tree deep [depth] [minGB]` |
+| Analyse | `top [n]`, `old [6m\|2y] [n]`, `find <pattern>`, `ext`, `age`, `hogs`, `offenders` (alias `big`), `info`, `diff [n]` |
+| Find | `scour <words> [exact] [n] [in here\|#\|folder]` (folders by name), `inactive <12m\|2y> [here\|all]` (also `old folders 2y`) |
+| Clean | `empty [here\|all] [near] [apps]`, `dupes [here\|all] [min <size>]`, `dupes keep <#>`, `dupes clean [groups]`, `dupes move [groups] [to <folder>]`, `similar [here\|all] [min <size>]` |
 | Documents | `docs [pdf\|word\|excel\|ppt\|text] [n] [size] [name] [Ny] [new\|old\|name] [all] [contains <keywords>]` |
 | Metadata | `meta <#s>`; `media`/`docs ... with artist=x camera=y author=z year>=2019 duration>10m`; `details` |
 | Media | `media [video\|audio\|image] [n] [size] [*name*] [Ny] [new\|old\|name] [all]`, `play <#s\|all>` |
@@ -87,7 +91,7 @@ Tab completes commands, folder names, paths and drive letters. On Windows it nee
 | `dsize.py` | the tool |
 | `packaging/windows/` | launchers (`dsize.cmd`, `dsize-admin.cmd`) and the README shipped in the portable zip |
 | `tools/build_portable.py` | builds `dist/dsize-portable-<version>.zip` (downloads and checksum-verifies Python 3.11.9 from NuGet and pyreadline3 from PyPI) |
-| `tools/bench_scan.py` | times a scan with 1, 2, 4, 8 and 16 threads and checks the totals are identical (also in the portable zip: `python\python.exe tools\bench_scan.py C:\Users`) |
+| `tools/bench_scan.py` | times a scan with 1, 2, 4, 8 and 16 threads and compares the totals; if a folder in use changes between runs it says so instead of reporting a fault. `--selfcheck` builds a test folder nothing else touches, checks every thread count gives identical totals, and removes it (also in the portable zip: `python\python.exe tools\bench_scan.py C:\Users`) |
 | `tests/test_dsize.py` | automated tests: `python -m unittest discover -s tests -v` |
 | `.github/workflows/tests.yml` | runs the tests on Windows and Linux and builds the portable zip |
 | `docs/windows-test-checklist.md` | manual checks to run on a Windows PC before a release |
