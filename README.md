@@ -48,9 +48,10 @@ Run as Administrator for a complete scan (`admin` inside dsize, or `dsize-admin.
 | Hash | `hash <#\|file> [md5\|sha1\|sha256\|all]`, `hash <#\|file> <expected>`; a sibling `.sha256`/`.md5`/`SHA256SUMS` is checked automatically |
 | Disk | `diskinfo [folder]`, `bench [quick\|full]`, `bench history`, `threads [n\|auto]` (also `--threads N`) |
 | Compare | `match <#\|file> [in <#\|folder\|here\|all>]`: exact copies of a file by SHA-256 |
-| Memory | `mem`, `mem add <#s\|path>`, `mem check [in <#\|folder\|here\|all>]`, `mem remove <#s>`, `mem clear` |
+| Memory | `mem`, `mem add <#s\|path>`, `mem cd <#>`, `mem check [in <#\|folder\|here\|all>]`, `mem remove <#s>`, `mem clear`; basket (1.13, kept on disk until cleared): `mem paste` (copy here), `mem copy <#s> to <folder>`, `mem move`, `mem delete <#s>`, `mem trace`; `mem` is also the input of any command: `hash mem`, `open mem 2`, `collect mem` |
 | Reports | `print [name]`, `ticked [file]`, `export [file.csv]` |
-| Change | `delete <#s\|all> [--permanent]`, `move <#s\|all> [to <folder>]`, `restore [batch]` |
+| Change | `delete <#s\|all> [--permanent]`, `move <#s\|all> [to <folder>]`, `restore [batch]`, `mkdir <name>`, `rename <#> <new name>` (1.13) |
+| Gather | 1.13: `collect <mem\|#s> [to <folder>] [move] [tree] [fast]` (verified copy or move into one folder), `bridge <mem\|#s> [to <folder>] [symlink\|hardlink\|junction\|shortcut]` (links to the originals, no extra space), `unbridge <batch>` |
 
 Type `help <command>` inside dsize for details.
 
@@ -86,6 +87,8 @@ Tab completes commands, folder names, paths and drive letters. On Windows it nee
   - files and folders changed since the scan (folders are measured again before each delete or move)
 - In OneDrive, Dropbox, Google Drive, iCloud Drive and Box folders, dsize warns that deleting also deletes the cloud copy, and the phrase ends in `EVERYWHERE`.
 - USB sticks and network drives have no Recycle Bin, so dsize asks for the `PERMANENTLY DELETE` phrase there.
+- `collect` never overwrites anything at the destination (same content is skipped, other files arrive as `name (2)`), checks every copy by SHA-256, and only removes an original after its copy checked out. `bridge` only makes links; `unbridge` only removes links it made.
+- `rename` and `mkdir` refuse names Windows can't use and never replace an existing item.
 - Every action is logged to `%LOCALAPPDATA%\dsize\actions.log`.
 
 ## Files

@@ -1,9 +1,17 @@
-# dsize – project handover (v1.12.9, 2026-12-06)
+# dsize – project handover (v1.13, 2026-12-06)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.12.9.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.13.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.13 (gather: mem basket, collect, bridge, mkdir, rename)
+- Module level: `name_problem` (Windows name rules), `is_link`/`link_target` (symlink or junction), `unique_path` ('name (2).ext', never an existing path), `free_space`, `fs_name` (GetVolumeInformationW), `same_volume` (st_dev), `new_stamp` (batch names unique per kind), `copy_verified` (open 'xb' = never overwrite; hash while reading, read back + compare; `expect` = mem fingerprint; removes its own half copy on any exception incl. Ctrl+C), `copy_folder_verified` (links inside skipped), `make_link` (symlink stores a plain path, hardlink, junction via `_winapi.CreateJunction`), `can_symlink` (probe), `make_shortcuts` (one PowerShell WScript.Shell call, paths in a temp JSON), `Carry` / `Planks` (Live subclasses, Dee animations). `remove_path` on a link removes only the link.
+- Browser: `_mem_word`/`_mem_rows` make `mem [#s]` the input of `_pick` (delete/move/collect/bridge), `_targets` (open/show) and `_file_arg` (hash/match). `self.pick_mem` is reset in onecmd. `_mem_follow(old, new)` after move/collect move/rename; `_mem_drop` after `mem delete`. `_mem_trace` uses `_find_copies` over the whole scan. mem entries now carry `origin`.
+- `do_collect` -> `_gather_args` (source / `to` dest / options; quotes for names with spaces) -> `_collect` (checks, `_confirm(question=...)` for copy, typed phrase for move) -> `_collect_run` (collect_<stamp>.csv; moves also in moves_<stamp>.csv so `restore` works; `_tree_add` counts arrivals inside the scan).
+- `do_bridge` -> `_link_plan` (auto order) -> `_bridge_run` (bridges_<stamp>.csv: link, target, type, file_id). `_link_state` decides what `unbridge` may remove.
+- `do_mkdir` / `do_rename` (`_repath` fixes sc.big/media/docs, the list on screen and mem; folder Node renamed in place).
+- Not done: hard links counted once per file ID in scans (would need a stat per file).
 
 ## New in 1.12.9 (usage colours)
 - `bar(frac, width, col)`: with a colour code the bar takes it (ls share colour). `drive_colour(frac)` (DRIVE_AMBER 0.75 / DRIVE_RED 0.90, by the rounded % shown) colours the WHOLE drive line in `show_drives`. error token 16-colour form = 91. `parse_colour_file` skips `current` lines.
@@ -158,7 +166,8 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 - 1.12.4 built 2026-12-06: view-code badge (prompt code was too dark and differed from the goto list on Chokepoint Labs' Windows Terminal), counts orange, `colours` legend. Windows test: `docs/windows-retest-1.12.4.md`.
 - 1.12.3 built 2026-12-06: mem list as the current list + `mem cd` (Chokepoint Labs, found during the 1.12.2 retest). Windows test: `docs/windows-retest-1.12.3.md` (with the 1.12.2 sheet).
 - 1.12.2 built 2026-12-06: Chokepoint Labs' three notes from that test (code colour, xtree, dupes group/row colours). Windows test: `docs/windows-retest-1.12.2.md`.
-- Next per the plan: 1.13 gather (`collect`, `bridge`), then reports.
+- 1.13 built 2026-12-06: mem basket (paste/copy/move/delete/trace, mem as input everywhere), collect, bridge/unbridge, mkdir, rename. Windows test: `docs/windows-retest-1.13.md`.
+- Next: 1.14 Recycle Bin viewer (view, restore, flush), then reports.
 
 ## Backlog
-- Next releases per the 2.0 plan: 1.13 gather (collect, bridge), 1.14 reports, 1.15 seal, 1.16 Hunter.
+- Next releases: 1.14 Recycle Bin viewer, then reports, seal, Hunter (numbers to be re-decided).
