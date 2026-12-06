@@ -33,7 +33,7 @@ Run as Administrator for a complete scan (`admin` inside dsize, or `dsize-admin.
 | Drives | `drives`, `drive <#\|letter\|path> [--rescan]`, or a drive or folder typed on its own (`f:\`, `D:\Photos`), `admin` (reopen as Administrator) |
 | Rescan | `rescan` (1.12: the folder you are in and everything under it; alias `refresh`), `rescan all` (the whole scan), `rescan drive` |
 | Navigate | `ls [n]`, `ls files [n] [name\|new\|old]`, `cd <#\|#,#,#\|name\|path\|..\|home>`, a number or `..` on its own, `up [n]`, `home`, `open` |
-| Tree | `tree` (1.12.1: 3 levels below the folder you are in, every folder numbered; a number goes in, `..` goes up), `tree levels <1-6>`, `tree all`, `tree deep [depth] [minGB]` |
+| Tree | `tree` (1.12.1: 3 levels below the folder you are in, every folder numbered; a number goes in, `..` goes up), `tree levels <1-6>`, `xtree` (1.12.2: back to the ls view), `tree all`, `tree deep [depth] [minGB]` |
 | Go back | `goto <code>` (1.12.1: every list gets a 3-character code for the run, shown in the prompt as `(f7b)`; goto brings that list back with its numbers), `goto` lists recent codes |
 | Analyse | `top [n]`, `old [6m\|2y] [n]`, `find <pattern>`, `ext`, `age`, `hogs`, `offenders` (alias `big`), `info`, `diff [n]` |
 | Find | `scour <words> [exact] [n] [in here\|#\|folder]` (folders by name), `inactive <12m\|2y> [here\|all]` (also `old folders 2y`) |

@@ -6,6 +6,34 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.12.2] - 2026-12-06
+
+Chokepoint Labs' three notes from the 1.12.1 Windows test, plus his follow-up asking for number colours across the whole app (every 1.12.1 line was OK, results in `docs/windows-retest-1.12.1-results.md`). Built on 1.12.1.
+
+### Added
+- **`xtree`** leaves the tree view and shows the normal size list (`ls`) for the folder you are in; after it `cd`, `up`, `home` and numbers show the size list again. ("there's no apparent way to exit tree view": `ls` did this already, but nothing said so.) The tree's hint line now ends in "xtree leaves the tree (back to the size list)", and `help` and `help tree` name it.
+
+### Changed
+- **View codes have their own colour** (violet, bold) in the prompt (`C:\dsize-test [113.6 MB] (ngq) >`), in the `goto` list and in the line goto prints. In Windows Terminal with Tab completion (pyreadline3) the prompt uses the basic magenta, because pyreadline3 only understands the 8 basic colours.
+- **Dupes: group numbers and row numbers have different colours**: `Group 2` in yellow, row numbers (and `rows 4-6` in the group header) in sky blue. The guide under the list uses the same colours: it starts with "Numbers: group, row" in those colours, and in `dupes keep 3 (row) | keep group 2 copy 3 | keep new 2-4 (groups)` and `dupes clean [groups]` each number has the colour of what it refers to. `dupes keep` messages colour the group too.
+- **Every kind of number has its own colour, everywhere in dsize** (Chokepoint Labs: "distinct color profiles for any numbers should remain throughout the app, unless using --plain"). The scheme is one table in the theme (`Theme.TOKENS`, helpers `T.num`, `T.size`, `T.count`, `T.date`, `T.hint`):
+  | Number | Colour | Where |
+  |---|---|---|
+  | list row numbers | sky blue, bold | ls, tree, ls files, top, old, find, hogs, ticked, media, docs, match, mem, mem check, scour, empty, inactive, offenders, dupes, similar, drives, bench history, delete/move confirmations |
+  | group numbers | yellow, bold | dupes `Group 2`, similar `Possible group 2` |
+  | view codes | violet, bold | prompt `(ngq)`, goto list, goto line, help |
+  | sizes | mint | the size column of every list |
+  | file/folder counts | pink | ls, scour, inactive |
+  | dates | periwinkle | the date column of every list |
+- **Guides use the same colours**: every "Next: open 1 \| show 1 \| delete 1-5" line under a list and the `help` screen show their example list numbers in the row-number colour, so you can see that they mean the numbers in the list. The dupes guide also uses the group colour for group numbers.
+- In `ls`, the red/yellow warning colour for folders that take more than 25% / 5% now covers the share, the bar and the name; the number, size, count and date keep their own colours.
+- Without colour (`--plain` / `plain on`, and also `NO_COLOR` and piped output, so files and screen readers get clean text) everything is plain text exactly as before, with the same columns. The words ("Group 2", "rows 4-6", "(row)", "(groups)") still say which number is which.
+
+### Notes
+- The empty-folder delete stays as it is (typed `DELETE n` phrase like every delete); the question from the 1.12.1 sheet was skipped.
+- Tested on Linux with Python 3.9, 3.11, 3.12 and 3.13: 117 tests pass (4 skipped: 3 Windows-only, 1 needs a non-root user). New tests: `xtree` returns to the ls view and stays there after `cd`, the tree hint and `help` name it; the code, group, row, count and date colours differ from each other and from the existing colours; the prompt carries the code colour; `ls` shows row, size, count and date colours; guide lines colour list numbers but not digits inside paths or percentages; `help` colours its numbers; no colour means plain text with the same padding. Checked in a pseudo-terminal with 256 colours (prompt, ls, drives, goto list, dupes and its guide, help) and with `NO_COLOR` (no escape codes at all).
+- To check on Windows (`docs/windows-retest-1.12.2.md`): the colours in Windows Terminal and the classic console, and the prompt with Tab completion on.
+
 ## [1.12.1] - 2026-12-06
 
 Chokepoint Labs' requests from the 1.12 Windows test (every line of that test was OK, results in `docs/windows-retest-1.12-results.md`): view codes with `goto`, a 3-level tree, more control over which duplicate is kept, and the elapsed time on every progress line. Built on 1.12.
