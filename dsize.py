@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.12.7"
+VERSION = "1.12.8"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -275,24 +275,33 @@ class Theme(object):
     TOKENS = {
         "dee": ((0x2D, 0xD4, 0xBF), 43, "36", False),
         "eyes": ((0xF1, 0xF5, 0xF9), 255, "97", True),
-        "value": ((0x99, 0xF6, 0xE4), 122, "36", False),
+        "value": ((0x22, 0xD3, 0xEE), 45, "96", False),       # cyan: sizes (1.12.8; was mint 99F6E4)
         "dust": ((0x3A, 0x42, 0x50), 238, "90", False),
         "meta": ((0x8B, 0x95, 0xA5), 245, "90", False),
         "ok": ((0x4A, 0xDE, 0x80), 78, "32", False),
         "warn": ((0xFB, 0xBF, 0x24), 214, "33", False),
         "error": ((0xF8, 0x71, 0x71), 203, "31", False),
-        # 1.12.2 (Chokepoint Labs): goto codes, dupes group numbers and row numbers each get their own colour
+        # 1.12.2 (Chokepoint Labs): goto codes, dupes group numbers and row numbers each get their own colour.
+        # 1.12.8: Chokepoint Labs' own picks from dsize-colours.html (the 1.12.7 values are the 'classic' palette).
         "code": ((0xC0, 0x84, 0xFC), 177, "95", True),       # not used as text colour since 1.12.4: see CODE_BADGE
-        "group": ((0xFA, 0xCC, 0x15), 220, "93", True),      # yellow: Group 2
-        "row": ((0x7D, 0xD3, 0xFC), 117, "96", True),        # sky blue: row 5 (every numbered list)
-        "count": ((0xFD, 0xBA, 0x74), 216, "33", False),     # orange: how many files / folders (1.12.4: was pink,
-                                                             # whose 16-colour form was too dark on black)
-        "date": ((0xA5, 0xB4, 0xFC), 147, "94", False),      # periwinkle: dates
+        "group": ((0xF4, 0x72, 0xB6), 205, "91", True),      # hot pink: Group 2
+        "row": ((0xC0, 0x84, 0xFC), 141, "37", True),        # violet: row 5 (every numbered list)
+        "count": ((0xFD, 0xE0, 0x47), 221, "93", False),     # lemon: how many files / folders
+        "date": ((0xFD, 0xA4, 0xAF), 217, "37", False),      # rose: dates
+        "head": ((0x9C, 0xA3, 0xAF), 248, "37", True),       # grey bold: column headers, help section names
+        "bar": ((0xA5, 0xB4, 0xFC), 147, "37", False),       # periwinkle: the share bars in ls / top
+        # command families (help section names), 1.12.8, Chokepoint Labs
+        "look": ((0x3B, 0x78, 0xFF), 69, "94", True),
+        "clean": ((0x16, 0xC6, 0x0C), 40, "92", True),
+        "change": ((0xF4, 0x72, 0xB6), 205, "91", True),
+        "tools": ((0xFB, 0x92, 0x3C), 209, "33", True),
+        "settings": ((0x81, 0x8C, 0xF8), 105, "94", True),
     }
     # Number colours (1.12.2, Chokepoint Labs: "distinct color profiles for any numbers ... throughout the app"):
-    #   row numbers  row (sky blue)     group numbers  group (yellow)   view codes  CODE_BADGE (white on purple)
-    #   sizes        value (mint)       counts         count (orange)   dates       date (periwinkle)
-    # All of them are plain text with --plain, NO_COLOR or piped output. Every one reads at 8:1 or better on black.
+    #   1.12.8 defaults (Chokepoint Labs' picks): row numbers violet, group numbers hot pink, view codes CODE_BADGE (white
+    #   on purple), sizes cyan, counts lemon, dates rose, headings grey, bars periwinkle, help sections in five
+    #   command-family colours. 'colours set / load / preview' change them (Theme.apply_colours, settings 'colours').
+    # All of them are plain text with --plain, NO_COLOR or piped output.
     # 1.12.4: view codes are a badge - bright white on a purple background - written with the basic 16-colour
     # codes, because pyreadline3 (Tab completion on Windows) draws the prompt and only knows those; a violet *text*
     # colour in 16 colours is too dark on black (3.4:1). The same badge is used in the prompt, goto list and help,
@@ -312,6 +321,7 @@ class Theme(object):
         self.splash, self.tab, self.reader, self.vt, self.tty = False, False, False, False, False
         self.font, self.wt = None, False
         self.why = {}
+        self.tokens, self.badge, self.families, self.custom = dict(self.TOKENS), self.CODE_BADGE, True, {}
 
     # --- detection ---
     @staticmethod
@@ -509,9 +519,36 @@ class Theme(object):
         for k, tok in keys.items():
             C[k] = self.code(tok)
         on = self.color != "none"
-        C["b"] = "\033[1m" if on else ""
+        C["b"] = self.code("head") if on else ""     # 1.12.8: headings in Chokepoint Labs' grey (was plain bold)
         C["x"] = "\033[0m" if on else ""
         C["danger"] = "\033[1;31m" if on else ""      # confirmations: plain bold red at every colour level
+
+    def apply_colours(self, over=None):
+        """1.12.8: your own colours on top of the defaults (settings 'colours', or a preview). Bad values are
+        skipped. NO_COLOR / --plain still turn every colour off."""
+        over = dict(over or {})
+        self.tokens, self.badge, self.families, self.custom = dict(self.TOKENS), self.CODE_BADGE, True, {}
+        for k, v in over.items():
+            try:
+                if k == "families":
+                    self.families = bool(v)
+                elif k == "code":
+                    if v in BADGE_COLOURS.values():
+                        self.badge = "\033[%s;%sm" % ("30" if v in ("43", "46", "47") else "1;37", v)
+                    else:
+                        continue
+                elif k in self.TOKENS:
+                    h, n, s = str(v).split("/")
+                    if not re.match(r"^[0-9A-Fa-f]{6}$", h) or s not in CAMPBELL16 or not 16 <= int(n) <= 255:
+                        continue
+                    self.tokens[k] = spec_token(v, self.TOKENS[k][3])
+                else:
+                    continue
+                self.custom[k] = v
+            except (ValueError, TypeError):
+                continue
+        self._fill_c()
+        return self.custom
 
     # --- colour ---
     def _sgr(self, rgb, n256, s16, bold=False):
@@ -526,11 +563,11 @@ class Theme(object):
 
     def code(self, token):
         if token == "code":
-            return self.CODE_BADGE if self.color != "none" else ""
+            return self.badge if self.color != "none" else ""
         if token.startswith("brand."):
             rgb, n, s = self.BRAND[max(1, min(6, int(token[6:]))) - 1]
             return self._sgr(rgb, n, s)
-        rgb, n, s, bold = self.TOKENS[token]
+        rgb, n, s, bold = self.tokens[token]
         return self._sgr(rgb, n, s, bold)
 
     def c(self, token, text):
@@ -970,7 +1007,7 @@ def clock(started, frac=None):
 def bar(frac, width=20):
     frac = max(0.0, min(1.0, frac))
     full = int(frac * width)
-    return T.g("full") * full + T.g("empty") * (width - full)
+    return T.c("bar", T.g("full") * full + T.g("empty") * (width - full))
 
 
 def age_label(mtime):
@@ -1035,7 +1072,7 @@ def data_dir():
     return d
 
 
-SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console")   # chosen with anim / glyphs / plain / wt / threads
+SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours")   # chosen with anim / glyphs / plain / wt / threads
 
 
 def load_settings():
@@ -1261,6 +1298,221 @@ def open_in_terminal(argv, no_wt=False):
         WT_START.update(reason="Windows Terminal did not start", error=err)
         return False
     return True
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 1.12.8: your own colours (Chokepoint Labs). colours set / preview / load / save / reset; kept in settings.json as
+# {"colours": {"row": "C084FC/141/37", "code": "45", "families": true, ...}} - only what differs from the defaults.
+# The file format is what dsize-colours.html copies (one 'element = ... #RRGGBB / 256:n / 16:n' line each).
+
+CAMPBELL16 = {"31": "C50F1F", "32": "13A10E", "33": "C19C00", "34": "0037DA", "35": "881798", "36": "3A96DD",
+              "37": "CCCCCC", "90": "767676", "91": "E74856", "92": "16C60C", "93": "F9F1A5", "94": "3B78FF",
+              "95": "B4009E", "96": "61D6D6", "97": "F2F2F2"}      # how cmd / Windows Terminal draw SGR 31-37, 90-97
+COLOUR_NAMES = collections.OrderedDict([      # the palette of dsize-colours.html (all 4.5:1 or better on black)
+    ("sky blue", "7DD3FC"), ("light blue", "93C5FD"), ("cyan", "22D3EE"), ("bright cyan", "67E8F9"),
+    ("teal", "2DD4BF"), ("mint", "99F6E4"), ("aqua green", "5EEAD4"), ("green", "4ADE80"), ("lime", "A3E635"),
+    ("pale green", "BBF7D0"), ("yellow", "FACC15"), ("lemon", "FDE047"), ("amber", "FBBF24"), ("orange", "FDBA74"),
+    ("deep orange", "FB923C"), ("coral", "FB7185"), ("red", "F87171"), ("rose", "FDA4AF"), ("pink", "F9A8D4"),
+    ("hot pink", "F472B6"), ("violet", "C084FC"), ("lavender", "D8B4FE"), ("periwinkle", "A5B4FC"),
+    ("indigo light", "818CF8"), ("silver", "CBD5E1"), ("grey", "9CA3AF"), ("slate grey", "8B95A5"),
+    ("white", "F1F5F9"), ("sand", "FDE68A"), ("peach", "FED7AA"),
+    ("console bright cyan", "61D6D6"), ("console bright green", "16C60C"), ("console bright yellow", "F9F1A5"),
+    ("console bright red", "E74856"), ("console bright blue", "3B78FF"), ("console bright magenta", "B4009E"),
+    ("console yellow", "C19C00"), ("console cyan", "3A96DD"), ("console white", "CCCCCC"),
+    ("console bright white", "F2F2F2"), ("console grey", "767676"),
+])
+BADGE_COLOURS = collections.OrderedDict([("purple", "45"), ("blue", "44"), ("green", "42"), ("red", "41"),
+                                         ("cyan", "46"), ("yellow", "43"), ("white", "47")])
+FAMILIES = ("look", "clean", "change", "tools", "settings")
+COLOUR_ELEMENTS = collections.OrderedDict([     # element: (what it colours, sample)
+    ("row", ("list row numbers", "  7")), ("group", ("group numbers (dupes, similar)", "Group 2")),
+    ("code", ("view code badge (prompt, goto)", "f7b")), ("value", ("sizes", "1.4 GB")),
+    ("count", ("file / folder counts", "7,753")), ("date", ("dates", "2026-12-06")),
+    ("head", ("headings, column titles", "Size  Files  Name")), ("bar", ("share bars in ls / top", "██████░░░░")),
+    ("dee", ("Dee, prompt folder", "(◕‿◕)")), ("eyes", ("Dee's eyes", "◕‿◕")), ("meta", ("hints and notes", "Next: show 3")),
+    ("ok", ("done, [mem 1]", "✓ done")), ("warn", ("warnings, 5-25% share", "! 19.5%")),
+    ("error", ("errors, over 25% share", "(x_x) 41.3%")), ("dust", ("Dee's unswept bar", "████")),
+    ("look", ("help: Look commands", "Navigate")), ("clean", ("help: Clean up commands", "Clean")),
+    ("change", ("help: Change files commands", "Change")), ("tools", ("help: Tools commands", "Hash")),
+    ("settings", ("help: Settings commands", "Settings")),
+])
+COLOUR_PALETTES = collections.OrderedDict([
+    ("default", ({}, "dsize 1.12.8: Chokepoint Labs' picks, command families on")),
+    ("classic", ({"row": "7DD3FC/117/96", "group": "FACC15/220/93", "value": "99F6E4/122/36",
+                  "count": "FDBA74/216/33", "date": "A5B4FC/147/94", "head": "F2F2F2/255/97", "bar": "CCCCCC/252/37",
+                  "families": False}, "the 1.12.7 colours: sky-blue rows, yellow groups, mint sizes, plain help")),
+    ("bright", ({"row": "61D6D6/80/96", "group": "F9F1A5/229/93", "value": "16C60C/40/92", "count": "F2F2F2/255/97",
+                 "date": "E74856/167/91", "head": "F2F2F2/255/97", "bar": "CCCCCC/252/37", "meta": "CCCCCC/252/37",
+                 "error": "E74856/167/91"},
+                "only the bright console colours: looks the same in every console, 16 colours included")),
+])
+
+
+def _hrgb(h):
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def contrast_on_black(h):
+    """WCAG contrast ratio of colour 'RRGGBB' against black (4.5 = easy to read, 7 = very easy)."""
+    def lin(v):
+        v /= 255.0
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    r, g, b = (lin(v) for v in _hrgb(h))
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05) / 0.05
+
+
+def _cdist(p, q):
+    rm = (p[0] + q[0]) / 2.0
+    return ((2 + rm / 256) * (p[0] - q[0]) ** 2 + 4 * (p[1] - q[1]) ** 2 + (2 + (255 - rm) / 256) * (p[2] - q[2]) ** 2) ** .5
+
+
+def x256_rgb(n):
+    if n >= 232:
+        v = 8 + 10 * (n - 232)
+        return v, v, v
+    lv = (0, 95, 135, 175, 215, 255)
+    n -= 16
+    return lv[n // 36], lv[(n // 6) % 6], lv[n % 6]
+
+
+def near256(h):
+    p = _hrgb(h)
+    return min(range(16, 256), key=lambda n: _cdist(p, x256_rgb(n)))
+
+
+def near16(h):
+    p = _hrgb(h)
+    return min(CAMPBELL16, key=lambda k: _cdist(p, _hrgb(CAMPBELL16[k])))
+
+
+def colour_value(text):
+    """'#C084FC', 'c084fc' or a palette name ('violet', 'Hot pink') -> 'C084FC', else None."""
+    t = text.strip().lower()
+    m = re.match(r"^#?([0-9a-f]{6})$", t)
+    if m:
+        return m.group(1).upper()
+    t = re.sub(r"[\s_\-]+", " ", t)
+    return COLOUR_NAMES.get(t)
+
+
+def colour_spec(h, n256=None, s16=None):
+    """'RRGGBB/n256/s16' with the 256 / 16-colour forms worked out when not given."""
+    n256 = n256 if n256 is not None and 16 <= int(n256) <= 255 else near256(h)
+    s16 = s16 if s16 in CAMPBELL16 else near16(h)
+    return "%s/%d/%s" % (h.upper(), int(n256), s16)
+
+
+def spec_token(spec, bold):
+    h, n, s = spec.split("/")
+    return (_hrgb(h), int(n), s, bold)
+
+
+def token_spec(tok):
+    (r, g, b), n, s, _ = tok
+    return "%02X%02X%02X/%d/%s" % (r, g, b, n, s)
+
+
+def colour_warnings(spec):
+    """Readability warnings for a colour on black ([] when fine)."""
+    h, n, s = spec.split("/")
+    out = []
+    c = contrast_on_black(h)
+    if c < 4.5:
+        out.append("hard to read on black (%.1f:1, 4.5 or more is easy)" % c)
+    c16 = contrast_on_black(CAMPBELL16[s])
+    if c16 < 4.5:
+        out.append("in 16-colour consoles (and the Tab prompt) it shows as console colour %s, hard to read (%.1f:1)"
+                   % (s, c16))
+    return out
+
+
+def parse_colour_file(text):
+    """Colours from a palette file / the text dsize-colours.html copies. Returns (overrides, notes): overrides
+    hold only what differs from the built-in defaults."""
+    over, notes, seen = {}, [], False
+    for raw in text.splitlines():
+        line = raw.strip().lstrip("*").strip()
+        if not line or line.startswith(("#", "(", "dsize colours")):
+            continue
+        m = re.match(r"^command\s+families\s*=\s*(on|off)\s*(?::\s*(.*))?$", line, re.I)
+        if m:
+            seen = True
+            over["families"] = m.group(1).lower() == "on"
+            for fam, h in re.findall(r"([a-z]+)\s+#?([0-9A-Fa-f]{6})", m.group(2) or ""):
+                if fam.lower() in FAMILIES:
+                    over[fam.lower()] = colour_spec(h)
+                else:
+                    notes.append("unknown command family: %s" % fam)
+            continue
+        m = re.match(r"^([a-z]+)\s*=\s*(.+)$", line, re.I)
+        if not m:
+            notes.append("not understood: %s" % line[:60])
+            continue
+        key, val = m.group(1).lower(), m.group(2)
+        if key == "danger":
+            if "current" not in val.lower():
+                notes.append("danger stays bold red: delete/move confirmations never change colour")
+            continue
+        if key not in COLOUR_ELEMENTS:
+            notes.append("unknown element: %s" % key)
+            continue
+        seen = True
+        if key == "code":
+            b = re.search(r"1?;?3[07];(4[1-7])", val) or re.search(r"\bon\s+([a-z]+)", val, re.I)
+            bg = b.group(1) if b else ""
+            bg = BADGE_COLOURS.get(bg.lower(), bg)
+            if bg in BADGE_COLOURS.values():
+                over["code"] = bg
+            else:
+                notes.append("code: badge colour not understood: %s" % val[:40])
+            continue
+        hm = re.search(r"#?\b([0-9A-Fa-f]{6})\b", val)
+        if not hm:
+            if "current" not in val.lower():
+                h = colour_value(val.split("/")[0])
+                if h:
+                    over[key] = colour_spec(h)
+                else:
+                    notes.append("%s: colour not understood: %s" % (key, val[:40]))
+            continue
+        n = re.search(r"256\s*:\s*(\d{1,3})", val)
+        s16 = re.search(r"\b16\s*:\s*(\d{2})\b", val)
+        over[key] = colour_spec(hm.group(1), n and int(n.group(1)), s16 and s16.group(1))
+    if not seen:
+        notes.append("no colour lines found")
+    # keep only what differs from the defaults
+    for k in list(over):
+        if k == "families" and over[k] is True:
+            del over[k]
+        elif k == "code" and over[k] == "45":
+            del over[k]
+        elif k in Theme.TOKENS and over[k] == token_spec(Theme.TOKENS[k]):
+            del over[k]
+    return over, notes
+
+
+def colour_file_text(over):
+    """A palette file (the format dsize-colours.html copies), for colours save."""
+    lines = ["dsize colours (saved by dsize %s; colours load <file> reads it back)" % VERSION]
+    for k, (what, _) in COLOUR_ELEMENTS.items():
+        if k in FAMILIES:
+            continue
+        mark = "* " if k in over else "  "
+        if k == "code":
+            bg = over.get("code", "45")
+            name = next(n for n, v in BADGE_COLOURS.items() if v == bg)
+            lines.append("%scode = %s on %s (16-col %s;%s)" % (mark, "Black" if bg in ("43", "46", "47") else "White",
+                                                               name, "30" if bg in ("43", "46", "47") else "1;37", bg))
+            continue
+        h, n, s = (over.get(k) or token_spec(Theme.TOKENS[k])).split("/")
+        lines.append("%s%s = #%s / 256:%s / 16:%s" % (mark, k, h, n, s))
+    lines.append("  danger = current")
+    fam_on = over.get("families", True)
+    fams = ", ".join("%s #%s" % (f, (over.get(f) or token_spec(Theme.TOKENS[f])).split("/")[0]) for f in FAMILIES)
+    lines.append("%scommand families = %s: %s" % ("* " if any(k in over for k in FAMILIES + ("families",)) else "  ",
+                                                 "on" if fam_on else "off", fams))
+    lines.append("(* = changed from the dsize defaults)")
+    return "\n".join(lines) + "\n"
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -5540,13 +5792,194 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
     )
 
     def do_colours(self, arg):
-        """colours      what each number colour means (1.12.4). plain on (or --plain) turns colour off."""
+        """colours [set|preview|load|save|reset|families]   see and change dsize's colours (1.12.8)
+                 colours                       every element with its colour, 256 / 16-colour forms and contrast
+                 colours set <element> <#hex|name>   e.g. colours set row violet, colours set value #22D3EE
+                                               (shows before / after first; y keeps it). colours set row default
+                 colours set code <purple|blue|green|red|cyan|yellow|white>   the view-code badge
+                 colours families on|off       help section names in the 5 command-family colours
+                 colours preview <default|classic|bright>   try a built-in palette, y keeps it
+                 colours load <file>           a palette file, or the text dsize-colours.html copies (preview first)
+                 colours save [file]           write your colours to a file to keep or share
+                 colours reset                 back to the dsize defaults
+                 Kept in settings.json. --plain, plain on and NO_COLOR still turn every colour off. Delete / move
+                 confirmations always stay bold red."""
+        w = arg.split()
+        a = w[0].lower() if w else ""
+        if a in ("", "list", "show", "table"):
+            return self._colours_table()
+        if a == "set":
+            return self._colours_set(w[1:])
+        if a in ("families", "family"):
+            on = w[1].lower() in ("on", "yes", "1") if len(w) > 1 else None
+            if on is None:
+                print("Command-family colours in help: %s.  Use:  colours families on   or   off"
+                      % ("on" if T.families else "off"))
+                return
+            over = dict(T.custom)
+            over["families"] = on
+            return self._colours_try(over, "command families %s" % ("on" if on else "off"))
+        if a == "preview":
+            name = w[1].lower() if len(w) > 1 else ""
+            if name not in COLOUR_PALETTES:
+                print("Palettes: " + " | ".join("%s (%s)" % (n, d) for n, (_, d) in COLOUR_PALETTES.items()))
+                print("Use:  colours preview classic")
+                return
+            return self._colours_try(dict(COLOUR_PALETTES[name][0]), "palette " + name)
+        if a == "load":
+            path = arg.split(None, 1)[1].strip().strip('"') if len(w) > 1 else ""
+            if not path:
+                print("Use:  colours load <file>   (a file from colours save, or the text dsize-colours.html copies)")
+                return
+            if not os.path.isfile(path) and os.path.isfile(os.path.join(reports_dir(), path)):
+                path = os.path.join(reports_dir(), path)
+            try:
+                with open(path, encoding="utf-8-sig") as f:
+                    text = f.read(200000)
+            except (OSError, UnicodeError) as ex:
+                print("  %s Could not read %s (%s)" % (T.mark("warn"), path, ex))
+                return
+            over, notes = parse_colour_file(text)
+            for n in notes:
+                print("  %s %s" % (T.mark("warn"), n))
+            if not over and "no colour lines found" in notes:
+                return
+            return self._colours_try(over, os.path.basename(path))
+        if a == "save":
+            path = arg.split(None, 1)[1].strip().strip('"') if len(w) > 1 else "dsize-colours.txt"
+            if not os.path.isabs(path) and not os.path.dirname(path):
+                path = os.path.join(reports_dir(), path)
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(colour_file_text(T.custom))
+            except OSError as ex:
+                print("  %s Could not write %s (%s)" % (T.mark("warn"), path, ex))
+                return
+            print("  %s Saved to %s   (colours load %s reads it back)" % (T.mark("done"), path, path))
+            return
+        if a in ("reset", "default", "defaults"):
+            if not T.custom:
+                print("  Already the dsize default colours.")
+                return
+            if input("  Back to the dsize default colours (yours are forgotten; colours save keeps a copy)? y/n: "
+                     ).strip().lower() not in ("y", "yes"):
+                print("  Kept your colours.")
+                return
+            T.apply_colours({})
+            save_setting("colours", None)
+            print("  %s Default colours." % T.mark("done"))
+            return
+        print("Unknown: colours %s   (help colours)" % a)
+
+    def _colours_table(self):
         if T.color == "none":
-            print("Colour is off now (plain, NO_COLOR or output to a file), so every number is plain text.")
-        print("%sNumber colours%s (the same everywhere in dsize):" % (C["b"], C["x"]))
-        for tok, sample, what, where in self.COLOUR_LEGEND:
-            print("  %s%s  %-24s %s" % (" " * (10 - len(sample)), T.c(tok, sample), what, T.c("meta", where)))
-        print(T.c("meta", "  Big folders in ls: the share, bar and name turn yellow above 5% and red above 25%."))
+            print("Colour is off now (plain, NO_COLOR or output to a file): everything is plain text. Your choices are"
+                  " kept for when colour is on.")
+        print("%sColours%s (the same everywhere in dsize; * = your own, changed with  colours set)" % (C["b"], C["x"]))
+        for k, (what, sample) in COLOUR_ELEMENTS.items():
+            mark = "*" if k in T.custom else " "
+            if k == "code":
+                bg = T.custom.get("code", "45")
+                name = next(n for n, v in BADGE_COLOURS.items() if v == bg)
+                print(" %s %-9s %s  %-30s %s" % (mark, k, T.c("code", " f7b "), what,
+                                                 T.c("meta", "badge on %s (16-colour codes everywhere)" % name)))
+                continue
+            spec = token_spec(T.tokens[k])
+            h, n, s = spec.split("/")
+            warn = colour_warnings(spec)
+            print(" %s %-9s %-14s %-30s %s%s" % (mark, k, T.c(k, sample.strip()[:14].ljust(14)), what,
+                                                 T.c("meta", "#%s 256:%s 16:%s %4.1f:1" % (h, n, s, contrast_on_black(h))),
+                                                 "  " + T.c("warn", "! " + warn[0]) if warn else ""))
+        print("   danger    %s  delete / move confirmations: always bold red" % (C["danger"] + "DELETE 3" + C["x"]))
+        print(T.c("meta", "  Command-family colours in help: %s. Big folders in ls: share and name turn warn colour "
+                          "above 5%%, error colour above 25%%." % ("on" if T.families else "off")))
+        print(T.hint("Next: colours set row violet | colours preview classic | colours load <file> | colours save"))
+
+    def _colours_set(self, w):
+        if len(w) < 2:
+            print("Use:  colours set <element> <#hex|name|default>   elements: " + ", ".join(COLOUR_ELEMENTS))
+            print("Names: " + ", ".join(COLOUR_NAMES))
+            return
+        k, val = w[0].lower(), " ".join(w[1:])
+        if k == "danger":
+            print("  Delete / move confirmations always stay bold red. Nothing changed.")
+            return
+        if k not in COLOUR_ELEMENTS:
+            print("  No element called %s. Elements: %s" % (k, ", ".join(COLOUR_ELEMENTS)))
+            return
+        over = dict(T.custom)
+        if val.lower() in ("default", "reset"):
+            over.pop(k, None)
+        elif k == "code":
+            bg = BADGE_COLOURS.get(val.lower())
+            if not bg:
+                print("  The view-code badge can be: %s" % ", ".join(BADGE_COLOURS))
+                return
+            over["code"] = bg
+        else:
+            h = colour_value(val)
+            if not h:
+                print("  Not a colour: %s   (use #RRGGBB, e.g. #C084FC, or a name: %s ...)"
+                      % (val, ", ".join(list(COLOUR_NAMES)[:8])))
+                return
+            over[k] = colour_spec(h)
+            for wmsg in colour_warnings(over[k]):
+                print("  %s %s: %s" % (T.mark("warn"), k, wmsg))
+        return self._colours_try(over, "%s %s" % (k, val), focus=k)
+
+    def _colours_preview_lines(self, focus=None):
+        """A few dsize lines in the colours in force now."""
+        L = []
+        if focus and focus in COLOUR_ELEMENTS:
+            what, sample = COLOUR_ELEMENTS[focus]
+            L.append("  %s  %s" % (T.c(focus, sample.strip()), T.c("meta", what)))
+        L.append("%s  #   %-10s %6s  %-20s %10s  %-10s  %s%s" % (C["b"], "Size", "%", "", "Files", "Newest", "Name", C["x"]))
+        for i, (sz, frac, files, date, name) in enumerate(((98.6, .316, 402118, "2026-12-06", "Users"),
+                                                            (61.0, .195, 189004, "2026-12-05", "Windows"),
+                                                            (9.8, .031, 1920, "2025-06-02", "Games")), 1):
+            col = C["r"] if frac > 0.25 else C["y"] if frac > 0.05 else ""
+            L.append("%s  %s %s%5.1f%%%s  %s %s  %s  %s%s%s" % (
+                T.num(i), T.size("%.1f GB" % sz), col, frac * 100, C["x"], bar(frac), T.count(files, 10),
+                T.date(date, -10), col, name, C["x"]))
+        L.append("%s  %s copies of %s %s %s to free" % (T.c("group", "Group 2"), T.count(3), T.c("value", "1.4 GB"),
+                                                          T.g("dot"), T.c("value", "2.8 GB")))
+        L.append(T.hint("Next: 3 or cd 3 goes there | show 3 | dupes keep 2"))
+        L.append("%s [312.4 GB] %s[mem 1]%s (%s) > %s%s%s" % (T.c("dee", "C:\\"), C["g"], C["x"], T.c("code", "f7b"),
+                                                               C["danger"], "DELETE 3", C["x"]))
+        L.append("  ".join(T.c(f if T.families else "head", n) for f, n in zip(
+            FAMILIES, ("Navigate", "Clean", "Change", "Hash", "Settings"))) + T.c("meta", "   (help section names)"))
+        return L
+
+    def _colours_try(self, over, what, focus=None):
+        """Show the colours `over` on sample lines next to the ones in force, then keep them on y."""
+        before = dict(T.custom)
+        if T.color == "none":
+            print("  Colour is off now (plain / NO_COLOR), so there is nothing to preview; keeping it for when colour "
+                  "is on.")
+        else:
+            print(T.c("meta", "Now:"))
+            for ln in self._colours_preview_lines(focus):
+                print("  " + ln)
+        T.apply_colours(over)
+        if T.color != "none":
+            print(T.c("meta", "With %s:" % what))
+            for ln in self._colours_preview_lines(focus):
+                print("  " + ln)
+        if input("  Keep it? y/n: ").strip().lower() in ("y", "yes"):
+            save_setting("colours", dict(T.custom) or None)
+            print("  %s Kept (saved for next time).%s" % (T.mark("done"), "  colours reset goes back to the defaults."
+                                                          if T.custom else ""))
+            self._after_colour_change()
+        else:
+            T.apply_colours(before)
+            print("  Not kept: colours as before.")
+
+    def _after_colour_change(self):
+        try:
+            self.set_prompt()
+        except Exception:
+            pass
+
 
     do_colors = do_colours
 
@@ -8451,7 +8884,16 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
     def do_help(self, arg):
         if arg:
             return cmd.Cmd.do_help(self, arg)
+        fam = {"Drives": "look", "Rescan": "look", "Navigate": "look", "Tree": "look", "Analyse": "look",
+               "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
+               "Meta": "look", "Docs": "look", "Media": "look", "Open": "look", "Hash": "tools", "Disk": "tools",
+               "Change": "change", "Limit": "look", "Colours": "settings", "Settings": "settings"}
+
         def print(line):                   # 1.12.2: numbers in the guide have the list-number colour
+            if T.families and C["b"] and line.startswith(C["b"]):     # 1.12.8: command-family colours
+                word = line[len(C["b"]):].split()[0] if line[len(C["b"]):].split() else ""
+                if word in fam:
+                    line = T.code(fam[word]) + line[len(C["b"]):]
             builtins.print(T.hint(line, None))
         builtins.print("dsize %s - TreeSize-style disk auditor" % VERSION)
         print("%sDrives  %s  drives | drive <#|letter|path> [--rescan] | or type a path on its own:  f:\\   D:\\Photos"
@@ -8490,9 +8932,9 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
         print("%sLimit   %s  add  limit [t|b] [s|a|d|n|f] [n]  to any list: ls limit t s 10 | inactive 2y limit b a 5"
               " (help limit)" % (C["b"], C["x"]))
-        print("%sColours %s  colours (what each number colour means: list numbers, groups, view codes, sizes, counts, dates)"
+        print("%sColours %s  colours | colours set <element> <#hex|name> | colours preview <palette> | colours load/save <file>"
               % (C["b"], C["x"]))
-        print("%sLook    %s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"
+        print("%sSettings%s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"
               % (C["b"], C["x"]))
         print("          wt [on|off|test|now] (double-click opens Windows Terminal) | admin (reopen as Administrator)")
         print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
@@ -9270,6 +9712,7 @@ def main():
     T.setup(plain=a.plain or bool(saved.get("plain")),
             glyphs=None if a.glyphs == "auto" else a.glyphs or saved.get("glyphs"),
             splash=not a.no_splash, tab=a.tab, anim=anim)
+    T.apply_colours(saved.get("colours"))         # 1.12.8: your own colours (colours set / load / preview)
     if a.version:
         print(version_text())
         return

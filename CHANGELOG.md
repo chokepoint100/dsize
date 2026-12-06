@@ -6,6 +6,62 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.12.8] - 2026-12-06
+
+Chokepoint Labs' colour picks from dsize-colours.html become the defaults, and his request: "lets have colours load option in the app, with preview options". Built on 1.12.7.
+
+### Changed
+- **New default colours (Chokepoint Labs' picks)**, with the 256- and 16-colour forms he chose:
+  - row numbers violet #C084FC (256:141, 16:37)
+  - group numbers hot pink #F472B6 (205, 91)
+  - sizes cyan #22D3EE (45, 96)
+  - counts lemon #FDE047 (221, 93)
+  - dates rose #FDA4AF (217, 37)
+  - headings and column titles grey bold #9CA3AF (248, 37), where they were plain bold
+  - share bars periwinkle #A5B4FC (147, 37), where they were uncoloured
+  - The view-code badge stays white on purple, and the rest are unchanged.
+- **Command-family colours in `help`, on by default:**
+  - Look #3B78FF: drives, rescan, navigate, tree, analyse, memory, meta, docs, media, open, limit
+  - Clean up #16C60C: find, clean
+  - Change files #F472B6: change
+  - Tools #FB923C: compare, reports, hash, disk
+  - Settings #818CF8: colours, settings
+  - The `Look` section of help (anim, glyphs, plain ...) is now called `Settings`.
+- The 1.12.7 colours stay available as the `classic` palette.
+
+### Added
+- **`colours` shows every element:**
+  - a sample in its colour, what it colours, its hex, 256 and 16-colour forms, and its contrast on black
+  - a `*` on the ones you changed
+  - a warning when a colour, or its 16-colour form, is hard to read on black (under 4.5:1)
+- **`colours set <element> <#hex|name|default>`**, e.g. `colours set row violet` or `colours set value #22D3EE`:
+  - Shows a preview of a few dsize lines now and with the new colour (ls rows, a dupes group, a Next: hint, the prompt badge, the help family names), then asks `Keep it? y/n`.
+  - Names are the palette of dsize-colours.html.
+  - The 256 and 16-colour forms are worked out with the same maths as the chart.
+  - `colours set code <purple|blue|green|red|cyan|yellow|white>` sets the view-code badge.
+  - `danger` cannot be changed: delete and move confirmations always stay bold red.
+- **`colours families on|off`** turns the help section colours on or off (with preview).
+- **`colours preview <default|classic|bright>`** tries a built-in palette and asks before keeping it. `bright` uses only the bright console colours, so it looks the same in every console.
+- **`colours load <file>`** reads a palette file and shows a preview before asking:
+  - The text that dsize-colours.html copies is accepted as it is: paste it into a .txt file and load it.
+  - Lines that are not understood are listed, not silently dropped.
+  - A file name without a folder is also looked for in Documents\dsize_reports.
+- **`colours save [file]`** writes your colours in the same format, by default to Documents\dsize_reports\dsize-colours.txt, to keep or share.
+- **`colours reset`** goes back to the defaults (asks first).
+- Kept in settings.json (`colours`), only what differs from the defaults. Bad values in the file are skipped.
+- `--plain`, `plain on` and NO_COLOR still turn every colour off. Choices made then are kept for when colour is on.
+
+### Notes
+- dsize-colours.html (docs/ and project files) now shows the 1.12.8 colours as "current", with the families on. Its Copy output loads into dsize with `colours load`.
+- Tested on Linux with Python 3.11, 3.12 and 3.13: 139 tests pass (4 skipped). New tests:
+  - Chokepoint Labs' pasted picks load as "same as the defaults", and the defaults match his values.
+  - The 256/16 maths matches the chart.
+  - Bars, headings and help families use their colours.
+  - `colours set` previews in the new colour and keeps nothing on `n`; `y` saves only the change; hex and names are accepted; unreadable colours warn; bad names and elements are refused; `danger` is refused.
+  - Badge colour, and families on/off.
+  - `preview classic` with `n`/`y`; save, then load, round trip; reset; a chart file with one change loads as just that change; a missing file is refused.
+  - Bad settings values are skipped; with colour off nothing is coloured and the choice is still kept; unknown lines in a file are reported.
+
 ## [1.12.7] - 2026-12-06
 
 Chokepoint Labs' report: with `wt on`, double-clicking dsize.cmd or dsize-admin.cmd still opens the classic cmd window, not Windows Terminal. Also Chokepoint Labs' request: better fonts for the classic cmd window, set by dsize for that window only. Built on 1.12.6.

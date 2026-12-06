@@ -1,8 +1,16 @@
-dsize 1.12.7 - portable disk auditor for Windows
+dsize 1.12.8 - portable disk auditor for Windows
 ================================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
+
+COLOURS (1.12.8)
+  colours                          every colour dsize uses, with its values and readability on black
+  colours set row violet           change one (#RRGGBB or a name); shows a preview, y keeps it
+  colours preview classic          try a built-in palette (default, classic = the 1.12.7 look, bright)
+  colours load my-colours.txt      a palette file, or the text dsize-colours.html (in this folder) copies
+  colours save                     write your colours to Documents\dsize_reports\dsize-colours.txt
+  colours reset                    back to the defaults.   --plain / NO_COLOR still turn colour off.
 
 CMD WINDOW LOOK AND WINDOWS TERMINAL (1.12.7)
   console dark | reader | campbell | large   font, size and colours of the classic cmd window, for that
