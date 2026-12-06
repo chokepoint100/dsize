@@ -1,9 +1,14 @@
-# dsize – project handover (v1.12.1, 2026-12-06)
+# dsize – project handover (v1.12.2, 2026-12-06)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.12.1.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.12.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.12.2 (colours, xtree)
+- Theme tokens `code` (violet, prompt + goto list + goto header), `group` (yellow) and `row` (sky blue) for the dupes list, its hints and `dupes keep` messages. The pyreadline3 prompt uses basic magenta for the code. No colour (plain/NO_COLOR/piped): plain text, as before.
+- App-wide number colours: tokens `row`, `group`, `code`, `count`, `date` (+ `value` for sizes) in `Theme.TOKENS` (scheme comment there); helpers `T.num(n, w)`, `T.size(text, w)`, `T.count(n, w)`, `T.date(text, w)` pad first, then colour (columns stay aligned); `T.hint(text, base)` colours list numbers (not digits in paths/percentages, keeps existing escape codes) for every "Next:" line and, via a local `print` in `do_help`, the help screen.
+- `do_xtree`: `self.view = "ls"` + `_ls_view`; tree hint line and help name it.
 
 ## New in 1.12.1 (view codes and goto, 3-level tree, dupes keep rules, elapsed time)
 - View codes: `Browser.onecmd` swaps `sys.stdout` for a `_Capture` (passes everything through, keeps a copy of plain lines from the main thread; live lines with `\r`/cursor moves are not kept) and `builtins.input` for one that talks to the real stdout. After the command, `_after_cmd` gives a new code (`_new_code`: 3 chars from `CODE_ALPHABET`, never reused in the run, `codes_used`) when `last_rows` changed; delete/move/restore and `dupes clean/move` clear it. `self.views` (OrderedDict, newest `VIEWS_KEPT` = 200) stores scan, folder node + path, view mode, last_list, last_rows, nav_desc, a copy of the dupes stars, `_view_render` (`("ls", arg)` / `("tree", limit, depth)`), the captured lines and `gen`. `set_prompt` shows `(code)`.
@@ -114,12 +119,13 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
   - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 119 tests in 1.12.1). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest 2026-12-05: all OK except `anim off` during scans (fixed in 1.10.3) and boxes for the eyes in classic cmd (ASCII fallback in 1.10.3). 1.10.3 retest: `docs/windows-retest-1.10.3.md`.
+- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 121 tests in 1.12.2). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest 2026-12-05: all OK except `anim off` during scans (fixed in 1.10.3) and boxes for the eyes in classic cmd (ASCII fallback in 1.10.3). 1.10.3 retest: `docs/windows-retest-1.10.3.md`.
 - Animation stays on with a screen reader (user's choice); `--plain`/`anim off` give screen-reader-friendly output.
 - 1.11 built 2026-12-05 on top of 1.10.3 before its retest came back; 1.10.3 behaviour unchanged. Windows test: `docs/windows-retest-1.11.md` (section 2 = thread benchmark that decides the local-drive default).
 - 1.11 Windows test 2026-12-05: all OK. bench_scan "TOTALS DIFFER" on C:\Users was the profile changing between runs (fixed wording in 1.12). Threads: NVMe best 1.44x at 4, Storage Spaces SSD 0.5x, USB no change -> local default stays 1.
 - 1.12 built 2026-12-05: find & clean + tree view + rescan-here. Windows test 2026-12-06: all OK (`docs/windows-retest-1.12-results.md`).
-- 1.12.1 built 2026-12-06: view codes + goto, 3-level tree, dupes keep rules, elapsed time. Windows test: `docs/windows-retest-1.12.1.md`.
+- 1.12.1 built 2026-12-06: view codes + goto, 3-level tree, dupes keep rules, elapsed time. Windows test 2026-12-06: all OK (`docs/windows-retest-1.12.1-results.md`).
+- 1.12.2 built 2026-12-06: Chokepoint Labs' three notes from that test (code colour, xtree, dupes group/row colours). Windows test: `docs/windows-retest-1.12.2.md`.
 - Next per the plan: 1.13 gather (`collect`, `bridge`), then reports.
 
 ## Backlog

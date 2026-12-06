@@ -1,8 +1,14 @@
-dsize 1.12.1 - portable disk auditor for Windows
+dsize 1.12.2 - portable disk auditor for Windows
 ================================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
+
+COLOURS FOR NUMBERS (1.12.2)
+  List numbers sky blue, group numbers yellow, view codes violet, sizes mint,
+  file counts pink, dates periwinkle - in every list, and the same colours
+  for the numbers in the "Next:" hints and in help. plain on (or --plain)
+  turns all colour off.
 
 START
   Double-click dsize-admin.cmd   run as Administrator (most complete scan)
@@ -109,10 +115,12 @@ Inside dsize type  help . Main commands:
                          end in \... ; type a number to go in, .. to go up, ls to
                          go back to the size list. tree levels 2 = 2 levels,
                          tree all = every folder, tree deep = the old view
+  xtree                  leave the tree view: back to the normal size list
   goto f7b               every list gets a 3-character code for this run, shown
                          in the prompt:  C:\dsize-test [113.6 MB] (f7b) >
                          goto f7b brings that list back with its numbers working.
-                         goto on its own lists the recent codes.
+                         goto on its own lists the recent codes. Codes are
+                         violet so they stand out.
 
 FIND AND CLEAN (new in 1.12)
   scour tax              folders whose NAME contains "tax", in the whole scan
@@ -126,6 +134,7 @@ FIND AND CLEAN (new in 1.12)
   dupes                  identical files here (1 MB and up), by content.
                          The newest copy in each group is kept (star).
     dupes all min 50MB     whole scan, 50 MB and up
+    In the dupes list group numbers are yellow and row numbers sky blue.
     dupes keep 3           keep row 3 instead
     dupes keep group 2 copy 3    copy 3 of group 2 (or: dupes keep 2.3)
     dupes keep old         keep the oldest copy in every group (new = newest,

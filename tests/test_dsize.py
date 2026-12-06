@@ -1742,3 +1742,47 @@ class TestElapsed(unittest.TestCase):
         self.assertTrue(dsize.clock(t).startswith("elapsed 01:05"))
         self.assertRegex(dsize.clock(t, 0.5), r"^elapsed 01:0\d . ETA 01:0\d$")
         self.assertTrue(dsize.clock(t, 0.01).endswith("ETA --:--"))
+
+
+# ---------- 1.12.2: colours for codes, dupes groups and rows; xtree ----------
+class TestColours1122(Base):
+    def test_xtree_leaves_tree_view(self):
+        b = self.browser()
+        out = self.run_cmd(b, "tree")
+        self.assertIn("xtree leaves the tree", out)
+        out = self.run_cmd(b, "xtree")
+        self.assertEqual(b.view, "ls")
+        self.assertIn("Files", out)
+        self.run_cmd(b, "cd b")
+        self.assertEqual(b.view, "ls")
+        self.assertIn("xtree", self.run_cmd(b, "help"))
+
+    def test_own_colours(self):
+        t = dsize.T
+        saved = (t.color, t.vt)
+        try:
+            t.color, t.vt = "256", True
+            codes = set(t.code(k) for k in ("code", "group", "row", "value", "meta", "dee", "warn"))
+            self.assertEqual(len(codes), 7)              # all different
+            b = self.browser()
+            with mock.patch.dict(dsize.C, {"x": "\033[0m"}):
+                self.run_cmd(b, "ls")
+            self.assertIn(t.code("code") + "(" + b.view_code + ")", b.prompt)
+            for k in ("count", "date"):
+                self.assertNotIn(t.code(k), codes)
+            out = self.run_cmd(b, "ls")                   # row numbers, sizes, counts, dates each in their colour
+            for k in ("row", "value", "count", "date"):
+                self.assertIn(t.code(k), out)
+            h = t.hint("Next: show 1 | delete 1-5 | C:\\x2 | 50%")
+            self.assertIn(t.code("row") + "1\033[0m", h)
+            self.assertIn(t.code("row") + "1-5\033[0m", h)
+            self.assertNotIn(t.code("row") + "2", h)     # not inside a path
+            self.assertNotIn(t.code("row") + "50", h)    # not a percentage
+            self.assertIn(t.code("row"), self.run_cmd(b, "help"))
+            t.color = "none"
+            self.assertEqual(t.c("row", "5"), "5")       # no colour: plain text, nothing else changes
+            self.assertEqual(t.hint("Next: show 1"), "Next: show 1")
+            self.assertEqual(t.num(7), "  7")
+            self.assertEqual(t.size("1.0 MB"), "1.0 MB    ")
+        finally:
+            t.color, t.vt = saved
