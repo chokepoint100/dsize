@@ -95,7 +95,7 @@
 
 <script>
 "use strict";
-// ---- data read from dsize.py 1.12.7 (Theme.TOKENS, CODE_BADGE, C["danger"], prompt under pyreadline3) ----
+// ---- data read from dsize.py 1.12.7 (+ explain, 1.13.1) (Theme.TOKENS, CODE_BADGE, C["danger"], prompt under pyreadline3) ----
 const CURRENT = {
   row:    {label:"Row numbers", use:"the # column in every numbered list (ls, top, find, mem ...)", hex:"C084FC", n256:141, s16:"37", bold:true},
   group:  {label:"Group numbers", use:"dupes / similar: Group 2, keep group 2", hex:"F472B6", n256:205, s16:"91", bold:true},
@@ -105,7 +105,8 @@ const CURRENT = {
   date:   {label:"Dates", use:"newest / modified dates", hex:"FDA4AF", n256:217, s16:"37", bold:false},
   dee:    {label:"Dee and prompt path", use:"Dee the vacuum, the prompt's folder, splash teal", hex:"2DD4BF", n256:43, s16:"36", bold:false},
   eyes:   {label:"Dee's eyes", use:"the round eyes ◕‿◕", hex:"F1F5F9", n256:255, s16:"97", bold:true},
-  meta:   {label:"Hints and notes", use:"Next: lines, (files directly in this folder), skipped notes", hex:"8B95A5", n256:245, s16:"90", bold:false},
+  meta:   {label:"Notes", use:"(files directly in this folder), skipped notes, file lists, times", hex:"8B95A5", n256:245, s16:"90", bold:false},
+  explain:{label:"Words in hints and help (1.13.1)", use:"the plain words of Next: lines, usage lines and help; commands there take their family colour, numbers the row colour", hex:"B4BFCF", n256:250, s16:"37", bold:false},
   ok:     {label:"Done / OK", use:"✓ done marks, [mem 1] in the prompt, space freed", hex:"4ADE80", n256:78, s16:"32", bold:false},
   warn:   {label:"Warning, 5-25% share", use:"! warnings; ls rows over 5% of the folder (share, bar, name); whole drive line at 75% full or more", hex:"FBBF24", n256:214, s16:"33", bold:false},
   error:  {label:"Error, over 25% share", use:"errors; ls rows over 25% of the folder (share, bar, name); whole drive line at 90% full or more; growth in diff", hex:"F87171", n256:203, s16:"91", bold:false},
@@ -114,7 +115,7 @@ const CURRENT = {
   head:   {label:"Headings", use:"column headers, help headings", hex:"9CA3AF", n256:248, s16:"37", bold:true},
   bar:    {label:"Share bars", use:"the █░ bars in ls / top", hex:"A5B4FC", n256:147, s16:"37", bold:false},
 };
-const ORDER = ["row","group","code","value","count","date","dee","eyes","meta","ok","warn","error","dust","danger","head","bar"];
+const ORDER = ["row","group","code","value","count","date","dee","eyes","meta","explain","ok","warn","error","dust","danger","head","bar"];
 // Windows console default (Campbell) table: what SGR 30-37 / 90-97 look like in cmd and Windows Terminal
 const C16 = {"30":"0C0C0C","31":"C50F1F","32":"13A10E","33":"C19C00","34":"0037DA","35":"881798","36":"3A96DD","37":"CCCCCC",
              "90":"767676","91":"E74856","92":"16C60C","93":"F9F1A5","94":"3B78FF","95":"B4009E","96":"61D6D6","97":"F2F2F2"};
@@ -203,7 +204,8 @@ const SAMPLES = {
   date:  ()=> line(["Newest ",["date","2026-12-05"],"   oldest ",["date","2009-03-14"]]),
   dee:   ()=> line([["dee","["],["dust","████"],["dee","░░░░░░░░ ("],["eyes","◕‿◕"],["dee",")"]," ",["value","42.1 GB"]," · elapsed 0:41"]),
   eyes:  ()=> line([["dee","("],["eyes","◕‿◕"],["dee",")"],["ok","✓"]," spotless"]),
-  meta:  ()=> line([["meta","Next: "],["row","3"],["meta"," or cd "],["row","3"],["meta"," goes there | show "],["row","3"],["meta"," | print"]]),
+  meta:  ()=> line([["meta","     ... 12 more folders (ls 16 to see all)"]]),
+  explain:()=> line([["explain","Next: "]])+famSpan("look","mem cd ")+line([["row","1"],["explain"," goes to its folder | "]])+famSpan("look","show mem ")+line([["row","1"],["explain"," | "]])+famSpan("change","mem paste")+line([["explain"," copies them here"]]),
   ok:    ()=> line([["ok","✓ "],"Moved ",["count","3"]," files, ",["value","1.2 GB"]," freed"]),
   warn:  ()=> line([["warn","    2  D:\\    Data                 local disk       442.9 GB  330.0 GB  112.8 GB  ###########----  75%"]]),
   error: ()=> line([["error","    1  C:\\    Compute              local disk       476.0 GB  433.9 GB   42.1 GB  #############--  91%"]]),
@@ -227,7 +229,7 @@ function screen(){
   S.push(line([["row","  3"]," ",["value","60.0 GB   "]," ",["warn"," 19.2%"],"  ",["warn",BAR(.192)]," ",["count","    88,231"],"  ",["date","2026-11-30"],"  ",["warn","Program Files"]]));
   S.push(line([["row","  4"]," ",["value","9.8 GB    "]," ","  3.1%","  ",["bar",BAR(.031)]," ",["count","     1,920"],"  ",["date","2025-06-02"],"  ","Games"]));
   S.push(line([["meta","     ... 12 more folders (ls 16 to see all)"]]));
-  S.push(SAMPLES.meta());
+  S.push(SAMPLES.explain());
   S.push("");
   S.push(line([["dee","C:\\"]," [312.4 GB] ",["ok","[mem 1]"]," (",["code","k2m"],") > dupes"]));
   S.push(line([["group","Group 1"],"  2 copies of ",["value","4.3 GB"]," · ",["value","4.3 GB"]," to free"]));

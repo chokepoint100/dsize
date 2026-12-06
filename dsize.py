@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.13"
+VERSION = "1.13.1"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -268,6 +268,30 @@ def term_cols():
     return shutil.get_terminal_size((100, 20)).columns
 
 
+# 1.13.1: which colour family each command's words take in hints, usage lines and help (T.hint). A new command
+# goes in here; the help screen's section colours use the same five families.
+CMD_FAMILY = {}
+for _fam, _words in (
+        ("look", "drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
+                 " info diff mem meta media docs play open show limit"),
+        ("clean", "scour inactive empty dupes similar"),
+        ("change", "delete move restore mkdir md rename ren collect bridge unbridge"),
+        ("tools", "match print ticked export hash diskinfo bench threads"),
+        ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help")):
+    for _w in _words.split():
+        CMD_FAMILY[_w] = _fam
+HINT_ALIASES = ("same", "big")       # aliases that are everyday words: never coloured as commands in hints
+# words that continue a command phrase (switches and sub-commands)
+HINT_SWITCHES = set((
+    "add cd check remove clear paste copy trace in here all to fast tree flat on off keep old new short long group"
+    " groups t b s a d n f p system files deep levels last set preview load save reset families symlink hardlink"
+    " junction shortcut auto quick full history test now exact near clean apps min unicode ascii dark reader campbell"
+    " large font size fonttest md5 sha1 sha256 name video audio image pdf word excel ppt text with details contains"
+    " drive by path go folder where").split())
+CHANGE_WORDS = set("move delete paste copy clean".split())     # these make a mem/dupes phrase 'change'
+HINT_STARTERS = set("| or then next: use: now: try: e.g. e.g.: type with also basket: example: examples:".split())
+
+
 class Theme(object):
     # token: (truecolor rgb, 256-colour index, 16-colour SGR, bold)
     BRAND = [((0x2D, 0xD4, 0xBF), 43, "36"), ((0x26, 0xC6, 0xCF), 44, "36"), ((0x22, 0xB5, 0xDD), 38, "36"),
@@ -278,6 +302,8 @@ class Theme(object):
         "value": ((0x22, 0xD3, 0xEE), 45, "96", False),       # cyan: sizes (1.12.8; was mint 99F6E4)
         "dust": ((0x3A, 0x42, 0x50), 238, "90", False),
         "meta": ((0x8B, 0x95, 0xA5), 245, "90", False),
+        # 1.13.1 (Chokepoint Labs): the plain words of every hint, usage line and help text, in one fixed colour
+        "explain": ((0xB4, 0xBF, 0xCF), 250, "37", False),
         "ok": ((0x4A, 0xDE, 0x80), 78, "32", False),
         "warn": ((0xFB, 0xBF, 0x24), 214, "33", False),
         "error": ((0xF8, 0x71, 0x71), 203, "91", False),    # 1.12.9: 16-colour form bright red (31 was 3.5:1)
@@ -591,21 +617,114 @@ class Theme(object):
         return self.c("date", "%*s" % (width, text))
 
     HINT_NUM = re.compile(r"(?<![\w.:\\\-\[])(\d+(?:-\d+)?)(?![\w.%:])")
+    NUM_TOKEN = re.compile(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$")
 
-    def hint(self, text, base="meta"):
-        """A 'Next: open 1 | show 1' guide line: the words dim, every list number in the row colour, as in the list.
-        base=None leaves the words as they are (help screen); colour codes already in the text are kept."""
+    def hint(self, text, base="explain"):
+        """1.13.1 (Chokepoint Labs): THE colour rule for guidance text - 'Next:' lines, usage and error hints, help and
+        help <command>. Commands and their switches take their command-family colour (CMD_FAMILY), numbers the
+        row-number colour, every other word one fixed colour (base, the 'explain' element). Colour codes already
+        in the text are kept. base=None leaves plain words uncoloured. --plain / NO_COLOR / piped: text unchanged.
+        A command phrase starts with a command word at the start of the line, after |, 'or', 'then', a word
+        ending in ':' or 2+ spaces, and runs on across single spaces while the words are switches, numbers,
+        <placeholders>, [options], paths or other command words. A phrase with a changing word (mem paste,
+        dupes move) takes the Change colour as a whole."""
         if not self.code("row"):
             return text
-        out = []
+        items = []                    # [colour token | ('cmd', phrase#) | 'raw' | None, text]
+        st = {"fam": None, "start": True, "ph": 0, "fams": {}}
+        inraw = False
         for j, seg in enumerate(re.split(r"(\033\[[0-9;]*m)", text)):
             if j % 2:
-                out.append(seg)
+                items.append(["raw", seg])
+                inraw = seg not in ("\033[0m", "\033[m")
                 continue
-            parts = self.HINT_NUM.split(seg)
-            out.append("".join(self.c("row", x) if i % 2 else (self.c(base, x) if base and x else x)
-                               for i, x in enumerate(parts)))
-        return "".join(out)
+            if inraw:                 # text the caller already coloured keeps its colour
+                items.append(["raw", seg])
+                continue
+            pieces = [x for x in re.split(r"(\s+)", seg) if x]
+            for k, piece in enumerate(pieces):
+                if piece.isspace():
+                    if len(piece) >= 2 or "\n" in piece:
+                        # a wide gap right after a command is usually its description column ("move  moves them")
+                        st["after"] = st["fam"] is not None
+                        st["fam"], st["start"] = None, True
+                    prev = items[-1][0] if items else base
+                    items.append([prev if isinstance(prev, tuple) and st["fam"] is not None else base, piece])
+                    continue
+                nxt = pieces[k + 2] if k + 2 < len(pieces) and pieces[k + 1] == " " else None
+                items += self._hint_word(piece, st, base, nxt)
+        out = []
+        for tok, t in items:
+            if isinstance(tok, tuple):
+                tok = self._fam(st["fams"][tok[1]])
+            if out and out[-1][0] == tok and tok != "raw":
+                out[-1][1] += t
+            else:
+                out.append([tok, t])
+        return "".join(self.c(tok, t) if tok not in (None, "raw") and t.strip() else t for tok, t in out)
+
+    def _phrase_word(self, word):
+        """Would this word carry on a command phrase (switch, number, <placeholder>, [option], path ...)?"""
+        m = re.match(r"^([(\"']*)(.*?)([.,;:)\"'!?]*)$", word)
+        core = m.group(2)
+        low = core.lower()
+        parts = [x for x in low.split("/") if x]
+        return bool(core) and (self.NUM_TOKEN.match(core) or low in CMD_FAMILY or low in HINT_SWITCHES or
+                               core[0] in "-<[#*" or "\\" in core or core[1:3] in (":\\", ":/") or "|" in core or
+                               re.match(r"^\d", core) or
+                               (len(parts) > 1 and all(x in HINT_SWITCHES or x in CMD_FAMILY for x in parts)))
+
+    def _hint_word(self, word, st, base, nxt=None):
+        if st["fam"] is not None and st.get("depth", 0) > 0:      # inside <...> or [...]: part of the phrase
+            st["depth"] += word.count("<") + word.count("[") - word.count(">") - word.count("]")
+            return [[("cmd", st["ph"]), word]]
+        if word == "|":
+            st["fam"], st["start"] = None, True
+            return [[base, word]]
+        m = re.match(r"^([(\"']*)(.*?)([.,;:)\"'!?]*)$", word)
+        lead, core, trail = m.groups()
+        if not core:
+            st["start"] = True
+            st["fam"] = None
+            return [[base, word]]
+        low = core.lower()
+        res = []
+        if st["fam"] is not None and "(" in lead:      # a bracketed remark ends the command phrase
+            st["fam"] = None
+        if st["fam"] is not None:
+            ph = ("cmd", st["ph"])
+            parts = [x for x in low.split("/") if x]
+            if self.NUM_TOKEN.match(core):
+                res = [[base, lead], ["row", core], [base, trail]]
+            elif self._phrase_word(word):
+                if low in CHANGE_WORDS:
+                    st["fams"][st["ph"]] = "change"
+                st["depth"] = max(0, word.count("<") + word.count("[") - word.count(">") - word.count("]"))
+                res = [[base, lead], [ph, core], [base, trail]]
+            else:
+                st["fam"] = None
+        if st["fam"] is None and not res:
+            if (st["start"] or lead) and low in CMD_FAMILY and core == low and \
+                    (not st.get("after") or nxt is None or self._phrase_word(nxt)):
+                st["ph"] += 1
+                st["fam"] = st["fams"][st["ph"]] = CMD_FAMILY[low]
+                st["depth"] = 0
+                res = [[base, lead], [("cmd", st["ph"]), core], [base, trail]]
+            elif self.NUM_TOKEN.match(core):
+                res = [[base, lead], ["row", core], [base, trail]]
+            else:
+                res = [[base, word]]
+        if st["fam"] is not None or low in HINT_STARTERS:
+            st["after"] = False
+        if st["fam"] is None:
+            st["start"] = low in HINT_STARTERS or word.lower() in HINT_STARTERS or bool(lead) or \
+                any(ch in trail for ch in ",;:)")
+        if trail and any(ch in trail for ch in ",;:)!?") and st["fam"] is not None:
+            st["fam"], st["start"] = None, True
+        return [x for x in res if x[1]]
+
+    def _fam(self, fam):
+        return fam if self.families else "head"
 
     def brand(self, i, n, text):
         """text coloured with the brand gradient step for position i of n (left = teal, right = blue)."""
@@ -1344,7 +1463,8 @@ COLOUR_ELEMENTS = collections.OrderedDict([     # element: (what it colours, sam
     ("code", ("view code badge (prompt, goto)", "f7b")), ("value", ("sizes", "1.4 GB")),
     ("count", ("file / folder counts", "7,753")), ("date", ("dates", "2026-12-06")),
     ("head", ("headings, column titles", "Size  Files  Name")), ("bar", ("share bars in ls / top", "██████░░░░")),
-    ("dee", ("Dee, prompt folder", "(◕‿◕)")), ("eyes", ("Dee's eyes", "◕‿◕")), ("meta", ("hints and notes", "Next: show 3")),
+    ("dee", ("Dee, prompt folder", "(◕‿◕)")), ("eyes", ("Dee's eyes", "◕‿◕")), ("meta", ("notes, file lists, times", "List: actions.log")),
+    ("explain", ("words in hints, usage lines and help", "goes to its folder")),
     ("ok", ("done, [mem 1]", "✓ done")), ("warn", ("warnings, folder 5-25%, drive 75%+ full", "! 19.5%")),
     ("error", ("errors, folder 25%+, drive 90%+ full", "(x_x) 41.3%")), ("dust", ("Dee's unswept bar", "████")),
     ("look", ("help: Look commands", "Navigate")), ("clean", ("help: Clean up commands", "Clean")),
@@ -1361,6 +1481,7 @@ COLOUR_PALETTES = collections.OrderedDict([
                  "error": "E74856/167/91"},
                 "only the bright console colours: looks the same in every console, 16 colours included")),
 ])
+HINT_SWITCHES.update(list(COLOUR_ELEMENTS) + list(COLOUR_PALETTES) + ["danger"])     # colours set row ... in hints
 
 
 def _hrgb(h):
@@ -5017,8 +5138,8 @@ class Browser(cmd.Cmd):
         """drives       list connected drives with size, free space and saved scans"""
         self.drive_list = list_drives()
         show_drives(self.drive_list, self.sc.root)
-        print("%sSwitch with:  drive <#|letter|path>   e.g.  drive 2   drive D   drive E:\\Photos   (add --rescan to rescan)%s"
-              % (C["d"], C["x"]))
+        print(T.hint("Switch with:  drive <#|letter|path>   e.g.  drive 2   drive D   drive E:\\Photos   (add --rescan to"
+                     " rescan)"))
 
     def do_drive(self, arg):
         """drive <#|letter|path> [--rescan]   switch to another drive or folder (no argument: list drives)
@@ -5073,7 +5194,7 @@ rescan drive   the whole drive this folder is on
         if a in ("here", "this", "."):
             a = ""
         if a:
-            print("rescan  (this folder and everything under it)  |  rescan all  (the whole scan)  |  rescan drive")
+            print(T.hint("rescan  (this folder and everything under it)  |  rescan all  (the whole scan)  |  rescan drive"))
             return
         self._refresh()
 
@@ -5084,7 +5205,7 @@ rescan drive   the whole drive this folder is on
         node, sc = self.cur, self.sc
         here = node.path()
         if not os.path.isdir(lp(here)):
-            print("  %s %s is no longer there. Type  up , then  rescan ." % (T.mark("warn"), here))
+            print(T.hint("  %s %s is no longer there. Type  up , then  rescan ." % (T.mark("warn"), here)))
             return
         threads, how = pick_threads(here, SCAN_THREADS)
         sub = Scanner(here, getattr(sc, "min_mb", 10), threads=threads)
@@ -5297,7 +5418,7 @@ rescan drive   the whole drive this folder is on
         elif not a:
             want = not T.animate
         else:
-            print("Use:  anim on   or   anim off")
+            print(T.hint("Use:  anim on   or   anim off"))
             return
         if T.plain and want:
             print("Plain mode is on. Type  plain off  first.")
@@ -5317,8 +5438,8 @@ rescan drive   the whole drive this folder is on
                  auto: let dsize choose (ASCII only in a classic console whose font lacks the round eyes)."""
         a = arg.strip().lower()
         if a not in ("unicode", "ascii", "auto"):
-            print("Now: %s (%s).  Use:  glyphs unicode   glyphs ascii   or   glyphs auto"
-                  % ("unicode" if T.unicode else "ascii", T.why.get("glyphs", "")))
+            print(T.hint("Now: %s (%s).  Use:  glyphs unicode   glyphs ascii   or   glyphs auto"
+                  % ("unicode" if T.unicode else "ascii", T.why.get("glyphs", ""))))
             return
         if T.plain:
             print("Plain mode is on. Type  plain off  first.")
@@ -5337,7 +5458,7 @@ rescan drive   the whole drive this folder is on
             print("  %s Unicode look, as you asked. This window's font (%s) has no round eyes, so they may show as"
                   " boxes: Windows Terminal shows them, or type  glyphs ascii" % (T.face("done"), T.font[0]))
         elif T.unicode:
-            print("  %s Unicode look. If you see boxes instead of ◔ ◑ ◕, type  glyphs ascii" % T.face("done"))
+            print("  %s %s" % (T.face("done"), T.hint("Unicode look. If you see boxes instead of ◔ ◑ ◕, type  glyphs ascii")))
         else:
             print("  %s ASCII look.  glyphs unicode  brings the round eyes back." % T.face("done"))
 
@@ -5347,7 +5468,7 @@ rescan drive   the whole drive this folder is on
         a = arg.strip().lower()
         want = True if a in ("on", "yes", "1") else False if a in ("off", "no", "0") else (not T.plain) if not a else None
         if want is None:
-            print("Use:  plain on   or   plain off")
+            print(T.hint("Use:  plain on   or   plain off"))
             return
         st = load_settings()
         save_setting("plain", want)
@@ -5389,8 +5510,8 @@ rescan drive   the whole drive this folder is on
             want = False
         else:
             now = load_settings().get("wt", True)
-            print("Windows Terminal for double-click starts: %s. This window: %s.  Use:  wt on   wt off   wt test"
-                  % ("on" if now else "off", "Windows Terminal" if T.wt else "classic console" if IS_WIN else "terminal"))
+            print(T.hint("Windows Terminal for double-click starts: %s. This window: %s.  Use:  wt on   wt off   wt test"
+                  % ("on" if now else "off", "Windows Terminal" if T.wt else "classic console" if IS_WIN else "terminal")))
             return
         save_setting("wt", want)
         if want:
@@ -5457,7 +5578,7 @@ rescan drive   the whole drive this folder is on
                 saved, why or self._console_now()))
             for n, p in CONSOLE_PRESETS.items():
                 print("  %-9s %s" % (n, p["what"]))
-            print("  Use:  console dark   console off   console reset   console font Consolas 20   console fonttest")
+            print(T.hint("  Use:  console dark   console off   console reset   console font Consolas 20   console fonttest"))
             return
         if a == "off":
             save_setting("console", None)
@@ -5480,7 +5601,7 @@ rescan drive   the whole drive this folder is on
             size = next((int(x) for x in w[1:] if x.isdigit()), None)
             face = " ".join(x for x in w[1:] if not x.isdigit()) if a == "font" else None
             if (a == "font" and not face) or (a == "size" and not size) or (size and not 5 <= size <= 72):
-                print("  Use:  console font Consolas 20   or   console size 20   (size 5 to 72)")
+                print(T.hint("  Use:  console font Consolas 20   or   console size 20   (size 5 to 72)"))
                 return
             if face:
                 face = next((f for f in fixed_width_fonts() if f.lower() == face.lower()), face)
@@ -5643,8 +5764,8 @@ rescan drive   the whole drive this folder is on
                   " ls files, diff ...), not on  %s." % (line.strip() or "an empty line"))
             return None
         if verb == "tree":
-            print("tree shows the folder structure, so it isn't cut by limit. Use  tree levels 1-6  or  tree all, or"
-                  "  ls limit %s  for a flat list." % " ".join(self._spec_words(spec)))
+            print(T.hint("tree shows the folder structure, so it isn't cut by limit. Use  tree levels 1-6  or  tree all, or"
+                  "  ls limit %s  for a flat list." % " ".join(self._spec_words(spec))))
             return None
         before = self.last_rows
         self._limit = spec
@@ -5804,8 +5925,8 @@ goto            the most recent codes, newest first"""
         if not a or a in ("list", "?", "all"):
             return self._goto_list(30 if a == "all" else 12)
         if not re.match(r"^[%s]{3}$" % CODE_ALPHABET, a):
-            print("A view code has 3 characters, e.g.  goto f7b  (it is in the prompt in brackets). goto on its own"
-                  " lists the recent ones.")
+            print(T.hint("A view code has 3 characters, e.g.  goto f7b  (it is in the prompt in brackets). goto on its"
+                         " own lists the recent ones."))
             return
         snap = self.views.get(a)
         if snap is None:
@@ -5822,7 +5943,7 @@ goto            the most recent codes, newest first"""
 
     def _goto_list(self, n):
         if not self.views:
-            print("No views yet. Every list (ls, tree, top, scour, dupes ...) gets a code in the prompt, e.g. (f7b).")
+            print(T.hint("No views yet. Every list (ls, tree, top, scour, dupes ...) gets a code in the prompt, e.g. (f7b)."))
             return
         print("%sRecent views (goto <code>):%s" % (C["b"], C["x"]))
         for code, v in list(reversed(self.views.items()))[:n]:
@@ -5953,7 +6074,7 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
             elif t in ("name", "new", "old", "size"):
                 order = t
             else:
-                print("ls files takes a number and name, new, old or size, e.g.  ls files 100 name")
+                print(T.hint("ls files takes a number and name, new, old or size, e.g.  ls files 100 name"))
                 return
         here = self.cur.path()
         rows, links, unread = [], 0, 0
@@ -6103,8 +6224,8 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
                     return True
                 self.do_cd(s)
             else:
-                print("The last list is not a folder list. Use  open %s  /  show %s  for its items, or ls / tree first."
-                      % (s, s))
+                print(T.hint("The last list is not a folder list. Use  open %s  /  show %s  for its items, or ls / tree first."
+                      % (s, s)))
             return True
         p = s.strip('"')
         if IS_WIN:
@@ -6122,7 +6243,7 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
         full = norm_root(p)
         if not os.path.isdir(lp(full)):
             if os.path.isfile(lp(full)):
-                print("That is a file. Use  open \"%s\"  or  show \"%s\"." % (full, full))
+                print(T.hint("That is a file. Use  open \"%s\"  or  show \"%s\"." % (full, full)))
             else:
                 print("%s is not a folder that exists here (drives lists the drives)." % full)
             return
@@ -6162,7 +6283,7 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
             print(T.c("meta", "  tree shows %d level%s" % (self.tree_depth, "" if self.tree_depth == 1 else "s")))
             a = a[2:]
         elif a and a[0].lower() in ("levels", "level", "depth"):
-            print("tree levels takes a number from 1 to 6, e.g.  tree levels 2")
+            print(T.hint("tree levels takes a number from 1 to 6, e.g.  tree levels 2"))
             return
         limit = None
         if a and a[0].lower() in ("all", "full", "more"):
@@ -6225,8 +6346,8 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
         if a in ("families", "family"):
             on = w[1].lower() in ("on", "yes", "1") if len(w) > 1 else None
             if on is None:
-                print("Command-family colours in help: %s.  Use:  colours families on   or   off"
-                      % ("on" if T.families else "off"))
+                print(T.hint("Command-family colours in help: %s.  Use:  colours families on   or   off"
+                             % ("on" if T.families else "off")))
                 return
             over = dict(T.custom)
             over["families"] = on
@@ -6235,13 +6356,13 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
             name = w[1].lower() if len(w) > 1 else ""
             if name not in COLOUR_PALETTES:
                 print("Palettes: " + " | ".join("%s (%s)" % (n, d) for n, (_, d) in COLOUR_PALETTES.items()))
-                print("Use:  colours preview classic")
+                print(T.hint("Use:  colours preview classic"))
                 return
             return self._colours_try(dict(COLOUR_PALETTES[name][0]), "palette " + name)
         if a == "load":
             path = arg.split(None, 1)[1].strip().strip('"') if len(w) > 1 else ""
             if not path:
-                print("Use:  colours load <file>   (a file from colours save, or the text dsize-colours.html copies)")
+                print(T.hint("Use:  colours load <file>   (a file from colours save, or the text dsize-colours.html copies)"))
                 return
             if not os.path.isfile(path) and os.path.isfile(os.path.join(reports_dir(), path)):
                 path = os.path.join(reports_dir(), path)
@@ -6304,6 +6425,8 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
                                                  "  " + T.c("warn", "! " + warn[0]) if warn else ""))
         print("   danger    %s  delete / move confirmations: always bold red" % (C["danger"] + "DELETE 3" + C["x"]))
         print(T.c("meta", "  Command-family colours in help: %s." % ("on" if T.families else "off")))
+        print(T.hint("  Hints, usage lines and help (1.13.1): commands like  mem cd  take their family colour, numbers"
+                     " like 1 the row colour, and the other words the explain colour."))
         print(T.c("meta", "  Folders in ls: share, bar and name turn ") + T.c("warn", "warn colour above 5%") +
               T.c("meta", " and ") + T.c("error", "error colour above 25%") + T.c("meta", " of the folder they are in."))
         print(T.c("meta", "  Drives: the whole line turns ") + T.c("warn", "warn colour at 75% full") +
@@ -6312,7 +6435,7 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
 
     def _colours_set(self, w):
         if len(w) < 2:
-            print("Use:  colours set <element> <#hex|name|default>   elements: " + ", ".join(COLOUR_ELEMENTS))
+            print(T.hint("Use:  colours set <element> <#hex|name|default>   elements: " + ", ".join(COLOUR_ELEMENTS)))
             print("Names: " + ", ".join(COLOUR_NAMES))
             return
         k, val = w[0].lower(), " ".join(w[1:])
@@ -6399,7 +6522,7 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
     do_colors = do_colours
 
     def help_limit(self):
-        print("""limit [t|b] [s|a|d|n|f|p] [number]   on ANY list command, anywhere on the line (1.12.5)
+        for line in """limit [t|b] [s|a|d|n|f|p] [number]   on ANY list command, anywhere on the line (1.12.5)
    t = top (default)   b = bottom
    s = size            a = age (top = oldest)   d = date (top = newest)
    n = name (A-Z)      f = file count            p = path
@@ -6416,7 +6539,8 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
  The words can be in any order (limit 15 s t), and limit can be anywhere: inactive limit t s 15 2y.
  Long words work too: top, bottom, size, age, date, name, files, path.
  The picked rows are numbered 1, 2, 3 ... so 3, open 3, delete 1-5 use the new numbers.
- The line under the list says what was cut: showing 15 of 212. tree is not cut (use tree levels).""")
+ The line under the list says what was cut: showing 15 of 212. tree is not cut (use tree levels).""".splitlines():
+            print(T.hint(line))
 
     def do_xtree(self, arg):
         """xtree        leave the tree view: back to the normal size list (ls) for this folder; cd, up, home and
@@ -6552,7 +6676,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         a = [w for w in a if w.lower() not in ("system", "sys", "apps")]
         secs = parse_age(a[0]) if a else 2 * YEAR
         if secs is None:
-            print("old takes an age: 2 (years), 18m (months), 90d - e.g.  old 6m")
+            print(T.hint("old takes an age: 2 (years), 18m (months), 90d - e.g.  old 6m"))
             return
         n = self._cap(int(a[1]) if len(a) > 1 and a[1].isdigit() else 30)
         cutoff = time.time() - secs
@@ -6646,8 +6770,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("%s  %s %-60s %s%s%s" % (T.num(i), T.size(hs(sz)), rel, C["d"], why, C["x"]))
         self.remember("hogs in %s" % self.top_node.path(), rows)
         if found:
-            print("%s  show <#> opens Explorer there. Follow the advice next to each one before deleting anything.%s"
-                  % (C["d"], C["x"]))
+            print(T.hint("  show <#> opens Explorer there. Follow the advice next to each one before deleting anything."))
         if not found:
             print("  Nothing over 50 MB in the usual places%s." % ("" if self._hogs_users else
                                                                    " (scan a whole drive for this check)"))
@@ -6815,7 +6938,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         for i, (t, sz, mt, p) in enumerate(rows, 1):
             print("%s  %s %-6s %s" % (T.num(i), T.size(hs(sz)), t, p))
         self.remember("ticked %s" % os.path.basename(fn), rows)
-        print("%sNow: delete all  (Recycle Bin)   or   move all  (holding folder)%s" % (C["d"], C["x"]))
+        print(T.hint("Now: delete all  (Recycle Bin)   or   move all  (holding folder)"))
 
     # --- changes (the only commands that touch files) ---
     def _pick(self, arg, verb):
@@ -6833,7 +6956,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                   " then e.g.  %s 1 3 5-7  or  %s all" % (verb, verb))
             return None
         if not arg.strip():
-            print("Say which items from the last list (%s): e.g.  %s 1 3 5-7  or  %s all" % (desc, verb, verb))
+            print(T.hint("Say which items from the last list (%s): e.g.  %s 1 3 5-7  or  %s all" % (desc, verb, verb)))
             return None
         self.pick_desc = desc
         return [rows[i] for i in parse_sel(arg, len(rows))]
@@ -7040,7 +7163,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         permanent = "--permanent" in arg.split()
         arg = " ".join(a for a in arg.split() if a != "--permanent")
         if not permanent and not IS_WIN:
-            print("The Recycle Bin is only available on Windows. Use  delete ... --permanent  here.")
+            print(T.hint("The Recycle Bin is only available on Windows. Use  delete ... --permanent  here."))
             return
         items = self._pick(arg, "delete")
         if items is None:
@@ -7183,8 +7306,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                     print("  %sdone%s   %s" % (C["g"], C["x"], p))
                     self._forget(p, "move", sz)
                     self._mem_follow(p, target, quiet=False)
-        print("%d of %d moved to %s\nWhen you're sure, delete that folder yourself in Explorer; or undo with: restore %s"
-              % (done, len(items), dest, stamp))
+        print("%d of %d moved to %s\n" % (done, len(items), dest) + T.hint(
+            "When you're sure, delete that folder yourself in Explorer; or undo with:  restore %s" % stamp))
         self._after()
 
     def do_restore(self, arg):
@@ -7200,7 +7323,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 print("  %s  %d items, %s still in holding folder" % (os.path.basename(b)[6:-4], len(rows),
                                                                     hs(sum(int(r["size_bytes"]) for r in left))))
             if batches:
-                print("Use: restore <batch>   e.g. restore %s" % os.path.basename(batches[-1])[6:-4])
+                print(T.hint("Use: restore <batch>   e.g. restore %s" % os.path.basename(batches[-1])[6:-4]))
             return
         name = arg.strip()
         fn = os.path.join(data_dir(), "moves_%s.csv" % ("" if name == "last" else name))
@@ -7250,7 +7373,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  Then: play <#s|all>, open <#>, show <#>, print, move, delete."""
         sc = self.sc
         if not hasattr(sc, "media"):
-            print("This scan was made by an older dsize. Type  rescan  to build the media list.")
+            print(T.hint("This scan was made by an older dsize. Type  rescan  to build the media list."))
             return
         arg, mfilters, details = self._split_meta(arg)
         kinds, n, min_b, pats, yrs, order, include_app = set(), 50, 0, [], None, "size", False
@@ -7488,13 +7611,13 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  To compare several files at once, put them in memory:  mem add 1 3 5  then  mem check"""
         text, scope_txt = self._split_in(arg, "all")
         if not text:
-            print("Say which file: match <#> (from the last list) or match <full path>.")
+            print(T.hint("Say which file: match <#> (from the last list) or match <full path>."))
             return
         files = self._file_arg(text)
         if not files:
             return
         if len(files) > 1:
-            print("match takes one file. For several: mem add %s  then  mem check" % text)
+            print(T.hint("match takes one file. For several:  mem add %s  then  mem check" % text))
             return
         src = files[0]
         if not os.path.isfile(lp(src)):
@@ -7595,13 +7718,13 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return self.do_delete("mem " + rest)
         if sub in ("trace", "where", "origin", "status"):
             return self._mem_trace(rest)
-        print("Use: mem | mem add <#s|path> | mem cd <#> | mem check [in <folder>] | mem remove <#s> | mem clear\n"
-              "     mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s> | mem trace")
+        print(T.hint("Use:  mem | mem add <#s|path> | mem cd <#> | mem check [in <folder>] | mem remove <#s> | mem clear"))
+        print(T.hint("      mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s> | mem trace"))
 
     def _mem_list(self):
         items = self._mem_load()
         if not items:
-            print("Memory is empty. Add files from any list:  mem add 1 3   or by path:  mem add \"D:\\x\\file.mp4\"")
+            print(T.hint("Memory is empty. Add files from any list:  mem add 1 3   or by path:  mem add \"D:\\x\\file.mp4\""))
             return
         print("%s%d file(s) in memory, %s%s" % (C["b"], len(items), hs(sum(i["size"] for i in items)), C["x"]))
         for n, it in enumerate(items, 1):
@@ -7613,7 +7736,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         self.remember(self.MEM_DESC, [("file", it["size"], it.get("mtime"), it["path"]) for it in items])
         print(T.hint("Next: 1 or cd 1 goes to its folder | open 1 | show 1 | hash 1 | mem remove 1"))
         print(T.hint("Basket: mem paste (copy here) | mem move | mem trace | collect mem to <folder> | bridge mem"))
-        print("%sCheck them all:  mem check  (here)  |  mem check in all  |  mem check in D:\\Backup%s" % (C["d"], C["x"]))
+        print(T.hint("Check them all:  mem check  (here)  |  mem check in all  |  mem check in D:\\Backup"))
 
     MEM_DESC = "mem (remembered files)"
 
@@ -7638,7 +7761,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("Memory is empty.")
             return
         if not t.isdigit() or not 1 <= int(t) <= len(items):
-            print("Say which remembered file, e.g.  mem cd 1  (mem lists them, 1-%d)" % len(items))
+            print(T.hint("Say which remembered file, e.g.  mem cd 1  (mem lists them, 1-%d)" % len(items)))
             return
         p = items[int(t) - 1]["path"]
         folder = os.path.dirname(p.rstrip("\\/"))
@@ -7652,7 +7775,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
 
     def _mem_add(self, text):
         if not text.strip():
-            print("Say which: mem add 1 3 5-7 (from the last list), mem add all, or mem add <path>")
+            print(T.hint("Say which: mem add 1 3 5-7 (from the last list), mem add all, or mem add <path>"))
             return
         files = self._file_arg(text)
         if not files:
@@ -7685,7 +7808,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             added += 1
             print(" done")
         self._mem_save(items)
-        print("%d added - %d file(s) in memory. Go to any folder and type:  mem check" % (added, len(items)))
+        print(T.hint("%d added - %d file(s) in memory. Go to any folder and type:  mem check" % (added, len(items))))
 
     def _mem_remove(self, text):
         items = self._mem_load()
@@ -7693,7 +7816,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("Memory is already empty.")
             return
         if not text.strip():
-            print("Say which: mem remove 2  |  mem remove 1-3  |  mem clear")
+            print(T.hint("Say which: mem remove 2  |  mem remove 1-3  |  mem clear"))
             return
         drop = set(parse_sel(text, len(items)))
         keep = [it for i, it in enumerate(items) if i not in drop]
@@ -7703,7 +7826,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
     def _mem_check(self, text):
         items = self._mem_load()
         if not items:
-            print("Memory is empty - add files first:  mem add 1 3")
+            print(T.hint("Memory is empty - add files first:  mem add 1 3"))
             return
         _, scope_txt = self._split_in(text if " in " in " %s " % text.lower() else "x in " + (text or "here"), "here")
         scope = self._scope(scope_txt)
@@ -7747,7 +7870,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         items = self._mem_load()
         self.mem_idx, self.mem_sha = [], {}
         if not items:
-            print("Memory is empty. Add files from any list first:  mem add 1 3   (or a path:  mem add \"D:\\x\\a.mp4\")")
+            print(T.hint("Memory is empty. Add files from any list first:  mem add 1 3   (or a path:  mem add \"D:\\x\\a.mp4\")"))
             return None
         try:
             idx = parse_sel(sel.strip() or "all", len(items))
@@ -7788,7 +7911,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         looked for by content (size, then SHA-256) in the open scan; one exact match updates the entry."""
         items = self._mem_load()
         if not items:
-            print("Memory is empty - add files first:  mem add 1 3")
+            print(T.hint("Memory is empty - add files first:  mem add 1 3"))
             return
         try:
             idx = parse_sel(text.strip() or "all", len(items))
@@ -7868,7 +7991,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                     tail.insert(0, words.pop())
                 dest = " ".join(words)
             if not dest.strip():
-                print("Say where to:  %s mem to D:\\Trip" % verb)
+                print(T.hint("Say where to:  %s mem to D:\\Trip" % verb))
                 return None
             d = dest.strip().strip('"')
             if d.lower() in ("here", "."):
@@ -7953,7 +8076,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
 
     def _gather_source(self, src, verb):
         if not src.strip():
-            print("Say what: %s mem (the basket), or numbers from the last list:  %s 1-5,8 to D:\\Trip" % (verb, verb))
+            print(T.hint("Say what: %s mem (the basket), or numbers from the last list:  %s 1-5,8 to D:\\Trip" % (verb, verb)))
             return None
         self.mem_sha = {}
         rows = self._pick(src, verb)
@@ -7988,11 +8111,11 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         r"""collect <mem [#s] | #s> [to <folder>] [move] [tree] [fast]   gather files and folders into one folder
                  collect mem to D:\Trip      copy every file in the basket (mem) into D:\Trip (made if missing)
                  collect 1-5,8 to D:\Trip    copy items (files or folders) from the last list
-                 collect move mem to D:\Trip move instead: typed MOVE phrase, 'restore' undoes it
+                 collect move mem to D:\Trip   move instead: typed MOVE phrase, 'restore' undoes it
                  collect mem                 no folder given: <drive>\_dsize_collected\<date_time>
                  tree   keep each item's original folder path under the destination (default: flat, side by side)
                  fast   check sizes only after copying (default: every copy is read back and its SHA-256 compared;
-                        mem files are also checked against the fingerprint taken when they were added)
+                        files from mem are also checked against the fingerprint taken when they were added)
                  collect                      list past batches
                  Nothing in the destination is ever overwritten: the same content already there is skipped
                  ("already there"), a different file with the same name arrives as 'name (2).ext'.
@@ -8004,7 +8127,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return
         opts, src, dest = parsed
         if opts & set(LINK_KINDS):
-            print("Link types are for bridge, e.g.  bridge mem to D:\\View symlink")
+            print(T.hint("Link types are for bridge, e.g.  bridge mem to D:\\View symlink"))
             return
         got = self._gather_source(src, "collect")
         if got is None:
@@ -8202,7 +8325,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("  Stopped with Ctrl+C: the half-written copy was removed; everything listed above is complete.")
         print("  %s" % T.c("meta", "List: %s" % manifest))
         if moved_rows:
-            print("  %s" % T.c("meta", "Undo the move with:  restore %s" % stamp))
+            print("  " + T.hint("Undo the move with:  restore %s" % stamp))
         if move:
             self._after()
         elif added and self.cache_file:
@@ -8427,7 +8550,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("  %s" % fallback)
         if failed:
             print("  %d could not be made (listed above)." % len(failed))
-        print("  %s" % T.c("meta", "List: %s   Undo:  unbridge %s" % (manifest, stamp)))
+        print("  %s   %s" % (T.c("meta", "List: %s" % manifest), T.hint("Undo:  unbridge %s" % stamp)))
 
     def _link_state(self, r):
         """('ok' | 'broken' | 'gone' | 'other', why) for one row of a bridges csv."""
@@ -8503,7 +8626,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  the way are made too). Refuses names Windows can't use and protected places."""
         text = arg.strip().strip('"')
         if not text:
-            print("Say the name:  mkdir Trip 2024   or   mkdir \"D:\\Sorted\\Trip\"")
+            print(T.hint("Say the name:  mkdir Trip 2024   or   mkdir \"D:\\Sorted\\Trip\""))
             return
         p = norm_root(text if os.path.isabs(text) or text[1:2] == ":" else os.path.join(self.cur.path(), text))
         if os.path.lexists(lp(p)):
@@ -8560,7 +8683,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  taken (nothing is overwritten) and protected items. The scan, the list and mem follow."""
         m = re.match(r"^\s*(mem\s+)?(\d+)\s+(.+?)\s*$", arg, re.I)
         if not m:
-            print("Use:  rename <#> <new name>   e.g.  rename 3 Holiday 2024   (or  rename mem 2 new.jpg)")
+            print(T.hint("Use:  rename <#> <new name>   e.g.  rename 3 Holiday 2024   (or  rename mem 2 new.jpg)"))
             return
         num, new = int(m.group(2)), m.group(3).strip().strip('"')
         if m.group(1):
@@ -8766,7 +8889,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  Then: open <#>, show <#>, print, mem add, move, delete."""
         sc = self.sc
         if not hasattr(sc, "docs"):
-            print("This scan was made by an older dsize. Type  rescan  to build the document list.")
+            print(T.hint("This scan was made by an older dsize. Type  rescan  to build the document list."))
             return
         # split off "contains ..." (everything after it is the keyword search)
         m = re.search(r"(?:^|\s)(?:contains|has)\s+(.+)$", arg, re.I)
@@ -8958,7 +9081,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 self._gone(num, p)
                 parent = os.path.dirname(p.rstrip("\\/"))
                 if num and parent and os.path.isdir(lp(parent)):
-                    print("     Its folder is still there:  show %d  opens it." % num)
+                    print(T.hint("     Its folder is still there:  show %d  opens it." % num))
                 continue
             if os.path.isdir(lp(p)):
                 print("  opening folder %s in Explorer" % p)
@@ -8967,8 +9090,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                     print("  " + err)
                 continue
             if os.path.splitext(p)[1].lower() in RUNNABLE:
-                print("  Not opening %s - it would run a program. Use  show %s  to see it in Explorer."
-                      % (p, num or '"%s"' % p))
+                print(T.hint("  Not opening %s - it would run a program. Use  show %s  to see it in Explorer."
+                      % (p, num or '"%s"' % p)))
                 continue
             self._launch(p)
 
@@ -9022,7 +9145,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                     break
         node = self._scope(scope_txt)
         if node is None and (os.path.isabs(scope_txt.strip('"')) or scope_txt[1:2] == ":"):
-            print("  To search there, scan it first: type the path on its own (or  drive <path>).")
+            print(T.hint("  To search there, scan it first: type the path on its own (or  drive <path>)."))
         return node, rest
 
     @staticmethod
@@ -9063,7 +9186,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             i += 1
         terms = words + phrases
         if not terms:
-            print('Say what to look for, e.g.  scour tax   scour "old photos"   scour *backup*')
+            print(T.hint('Say what to look for, e.g.  scour tax   scour "old photos"   scour *backup*'))
             return
         whole = " ".join(terms)
 
@@ -9195,7 +9318,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             elif wl.isdigit():
                 limit = max(1, int(wl))
             else:
-                print("empty takes: here, all, in <#|folder>, near, apps and a number - e.g.  empty all near")
+                print(T.hint("empty takes: here, all, in <#|folder>, near, apps and a number - e.g.  empty all near"))
                 return
         cands, stack, skipped_apps = [], list(scope.children.values()), 0
         while stack:
@@ -9293,7 +9416,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                       " e.g.  inactive 12m all")
                 return
         if secs is None:
-            print("Say how long, e.g.  inactive 12m   inactive 2y   inactive 18m all")
+            print(T.hint("Say how long, e.g.  inactive 12m   inactive 2y   inactive 18m all"))
             return
         cutoff = time.time() - secs
         found, stack, skipped = [], list(scope.children.values()), 0
@@ -9439,7 +9562,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 if v is None and rest[i + 1].isdigit():
                     v = float(rest[i + 1]) * 1024 * 1024
                 if v is None:
-                    print("min takes a size, e.g.  min 50MB")
+                    print(T.hint("min takes a size, e.g.  min 50MB"))
                     return None
                 min_b = max(1, int(v))
                 i += 1
@@ -9450,7 +9573,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             elif w in ("system", "sys", "apps"):
                 self._with_system = True          # 1.12.6: include system/app files
             else:
-                print("Unknown word '%s'. Use: here, all, in <#|folder>, min <size>, system, and a number." % rest[i])
+                print(T.hint("Unknown word '%s'. Use: here, all, in <#|folder>, min <size>, system, and a number." % rest[i]))
                 return None
             i += 1
         if scope is None:
@@ -9641,15 +9764,15 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         m = lambda t: T.c("meta", t)
         print(m("%s = kept (%s). Numbers: " % (star, d.get("rule", "the newest copy"))) + T.c("group", "group") + m(", ")
               + T.c("row", "row") + m("."))
-        print(m("Change it: dupes keep ") + T.c("row", "3") + m(" (row) | keep group ") + T.c("group", "2")
-              + m(" copy 3 | keep old | keep new ") + T.c("group", "2-4") + m(" (groups) | keep in <folder>"))
-        print(m("Then: dupes clean [") + T.c("group", "groups") + m("] | dupes move [") + T.c("group", "groups")
-              + m("] | show ") + T.c("row", "2") + m(" (row)"))
+        g = lambda t: T.c("group", t)
+        print(T.hint("Change it: dupes keep 3 (row) | dupes keep group " + g("2") + " copy 3 | dupes keep old | dupes keep new "
+                     + g("2-4") + " (groups) | dupes keep in <folder>"))
+        print(T.hint("Then: dupes clean [" + g("groups") + "] | dupes move [" + g("groups") + "] | show 2 (row)"))
 
     def _dupes_action(self, verb, arg):
         d = self.dupes
         if not d:
-            print("Run dupes first (e.g.  dupes  or  dupes all), then  dupes %s." % verb)
+            print(T.hint("Run dupes first (e.g.  dupes  or  dupes all), then  dupes %s." % verb))
             return
         groups = d["groups"]
         if verb == "keep":
@@ -9751,7 +9874,7 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
             m = re.match(r"^(?:in|path|where|under)\s+(.+?)(?:\s+(?:groups?|g)\s*([\d,\s-]+|all))?$", a, re.I)
             text = (m.group(1) if m else "").strip().strip('"')
             if not text:
-                print("Say which folder or name to prefer, e.g.  dupes keep in D:\\Photos   or   dupes keep in originals")
+                print(T.hint("Say which folder or name to prefer, e.g.  dupes keep in D:\\Photos   or   dupes keep in originals"))
                 return
             try:
                 pick = groups_of(m.group(2) or "")
@@ -9960,7 +10083,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
                 break
             text = text[:m.start(1)].rstrip()
         if not text:
-            print("Say which file: e.g.  hash 3   hash 3 sha1   hash 3 <expected hash>   hash \"D:\\x\\win.iso\"")
+            print(T.hint("Say which file: e.g.  hash 3   hash 3 sha1   hash 3 <expected hash>   hash \"D:\\x\\win.iso\""))
             return
         paths = self._file_arg(text)
         if not paths:
@@ -10204,12 +10327,12 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
                            "seq_write": round(res["seq_write"]["mbs"], 1), "seq_read": round(res["seq_read"]["mbs"], 1),
                            "rnd_read": round(res["rnd_read"]["mbs"], 2), "rnd_write": round(res["rnd_write"]["mbs"], 2),
                            "rnd_read_iops": round(res["rnd_read"]["iops"]), "rnd_write_iops": round(res["rnd_write"]["iops"])})
-        print("  %s" % T.c("meta", "Saved. Compare drives with:  bench history"))
+        print("  " + T.hint("Saved. Compare drives with:  bench history"))
 
     def _bench_history(self):
         hist = load_bench_history()
         if not hist:
-            print("No speed tests yet. cd to a drive or folder and type  bench.")
+            print(T.hint("No speed tests yet. cd to a drive or folder and type  bench."))
             return
         cols = (("seq_read", "seq read"), ("seq_write", "seq write"), ("rnd_read", "4K read"), ("rnd_write", "4K write"))
         best = {k: max((h.get(k) or 0) for h in hist) for k, _ in cols}
@@ -10257,7 +10380,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("  opening %s" % p)
         err = launch(p)
         if err:
-            print("  %sCould not open it: %s%s  (Is an app set for this file type? Try: show)" % (C["y"], err, C["x"]))
+            print("  %sCould not open it: %s%s  %s" % (C["y"], err, C["x"], T.hint("(Is an app set for this file type? Try:  show)")))
 
     def do_quit(self, arg):
         """quit         exit"""
@@ -10272,18 +10395,29 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
 
     def do_help(self, arg):
         if arg:
-            return cmd.Cmd.do_help(self, arg)
+            # 1.13.1: help <command> follows the same colour rule as every hint (T.hint)
+            name = arg.strip().split()[0].lower()
+            fn = getattr(self, "help_" + name, None)
+            if fn is not None:
+                return fn()
+            doc = getattr(getattr(self, "do_" + name, None), "__doc__", None)
+            if not doc:
+                return cmd.Cmd.do_help(self, arg)
+            for line in str(doc).splitlines():
+                builtins.print(T.hint(line))
+            return
         fam = {"Drives": "look", "Rescan": "look", "Navigate": "look", "Tree": "look", "Analyse": "look",
                "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
                "Meta": "look", "Docs": "look", "Media": "look", "Open": "look", "Hash": "tools", "Disk": "tools",
-               "Change": "change", "Gather": "change", "Limit": "look", "Colours": "settings", "Settings": "settings"}
+               "Change": "change", "Gather": "change", "Limit": "look", "Go": "look", "Colours": "settings", "Settings": "settings"}
 
         def print(line):                   # 1.12.2: numbers in the guide have the list-number colour
             if T.families and C["b"] and line.startswith(C["b"]):     # 1.12.8: command-family colours
-                word = line[len(C["b"]):].split()[0] if line[len(C["b"]):].split() else ""
+                rest = _ANSI_RE.sub("", line[len(C["b"]):]).split()
+                word = rest[0] if rest else ""
                 if word in fam:
                     line = T.code(fam[word]) + line[len(C["b"]):]
-            builtins.print(T.hint(line, None))
+            builtins.print(T.hint(line))
         builtins.print("dsize %s - TreeSize-style disk auditor" % VERSION)
         print("%sDrives  %s  drives | drive <#|letter|path> [--rescan] | or type a path on its own:  f:\\   D:\\Photos"
               % (C["b"], C["x"]))
@@ -10334,7 +10468,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
         print("          version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
-        print("%sScanning is read-only. delete/move always show the list and need a typed confirmation.%s" % (C["d"], C["x"]))
+        print("Scanning is read-only. delete/move always show the list and need a typed confirmation.")
 
 
 VERSION_WORDS = ("version", "--version", "-v", "dsize --version", "dsize -v", "dsize version",
@@ -11139,8 +11273,8 @@ def main():
                 print("%sWindows started this window WITHOUT Administrator rights (this account can't get them, or"
                       " UAC is off). Folders it can't read are counted as unreadable.%s" % (C["y"], C["x"]))
             elif not ctypes.windll.shell32.IsUserAnAdmin():
-                print("%sTip: run as Administrator for a complete scan: type  admin  inside dsize, or use dsize-admin.cmd.%s"
-                      % (C["y"], C["x"]))
+                print(T.hint("Tip: run as Administrator for a complete scan: type  admin  inside dsize, or use"
+                             " dsize-admin.cmd."))
         except Exception:
             pass
     picks = [(p, a.load) for p in a.path] if a.path else pick_start(a.load)
@@ -11158,9 +11292,9 @@ def main():
     print()
     b.do_info("")
     if len(opened) > 1:
-        print("\n%sScanned: %s. Showing %s - switch with:  drive <letter>   (drives lists them all)%s"
-              % (C["g"], ", ".join(o[1].root for o in opened), opened[0][1].root, C["x"]))
-    print("\nType 'help' for commands.\n")
+        print("\n%sScanned: %s. Showing %s%s - %s" % (C["g"], ", ".join(o[1].root for o in opened), opened[0][1].root,
+                                                 C["x"], T.hint("switch with:  drive <letter>   (drives lists them all)")))
+    print("\n" + T.hint("Type  help  for commands.") + "\n")
     b.onecmd("ls")                 # 1.12.1: through onecmd, so the first list gets its view code
     try:
         b.cmdloop()

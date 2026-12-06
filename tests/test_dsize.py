@@ -785,7 +785,7 @@ class TestTheme(Base):
         self.assertTrue(dsize.T.unicode)
         self.assertIn("Lucida Console", out)
         self.assertEqual(dsize.load_settings()["glyphs"], "unicode")
-        self.assertIn("Now: unicode (glyphs unicode)", self.run_cmd(b, "glyphs"))
+        self.assertIn("Now: unicode (glyphs unicode)", dsize._ANSI_RE.sub("", self.run_cmd(b, "glyphs")))
         with mock.patch.object(dsize, "IS_WIN", True), \
                 mock.patch.object(dsize.Theme, "_enable_vt", staticmethod(lambda: True)), \
                 mock.patch.object(dsize.Theme, "_conpty", staticmethod(lambda: False)), \
@@ -2555,3 +2555,82 @@ class TestGather113(Base):
         self.assertTrue(os.path.exists(os.path.join(self.root, "a", "big1.iso")))
         self.assertIn(os.path.join(self.root, "a", "big1.iso"), [r[3] for r in b.last_rows[1]])
         self.assertIn("Can't use", self.run_cmd(b, "rename 1 a|b"))
+
+
+# ---------- 1.13.1: one colour rule for every hint, usage line and help text ----------
+class TestHintColours1131(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.t = dsize.Theme()
+        self.t.setup(stream=io.StringIO(), fancy=True)
+        self.t.color, self.t.families = "true", True
+        self.old, dsize.T = dsize.T, self.t
+
+    def tearDown(self):
+        dsize.T = self.old
+        Base.tearDown(self)
+
+    def runs(self, text):
+        """[(colour token, text)] of a hint, by the colour codes the Theme gives each token."""
+        codes = dict((self.t.code(k), k) for k in ("explain", "row", "group") + dsize.FAMILIES)
+        out, code = [], ""
+        for j, part in enumerate(re.split(r"(\033\[[0-9;]*m)", self.t.hint(text))):
+            if j % 2:
+                code = "" if part == "\033[0m" else part
+            elif part.strip():
+                out.append((codes.get(code), part.strip()))
+        return out
+
+    def test_next_line_from_the_screenshot(self):
+        r = self.runs("Next: mem cd 1 goes to its folder | show mem 1 | mem paste copies them here")
+        self.assertIn(("look", "mem cd"), r)
+        self.assertIn(("row", "1"), r)
+        self.assertIn(("explain", "goes to its folder |"), r)
+        self.assertIn(("look", "show mem"), r)
+        self.assertIn(("change", "mem paste"), r)           # a changing word makes the whole phrase Change
+        self.assertIn(("explain", "copies them here"), r)
+        self.assertEqual(r[0], ("explain", "Next:"))
+
+    def test_usage_lines_placeholders_and_families(self):
+        r = self.runs("Use:  anim on   or   anim off")
+        self.assertIn(("settings", "anim on"), r)
+        self.assertIn(("settings", "anim off"), r)
+        r = self.runs("collect <mem [#s] | #s> [to <folder>] [move]   gather files")
+        self.assertEqual(r[0], ("change", "collect <mem [#s] | #s> [to <folder>] [move]"))
+        self.assertIn(("explain", "gather files"), r)
+        r = self.runs("Run dupes first (e.g.  dupes  or  dupes all), then  dupes clean.")
+        self.assertIn(("clean", "dupes all"), r)
+        self.assertIn(("change", "dupes clean"), r)
+        r = self.runs("Say which: mem add 1 3 (from the last list), mem add all, or mem add <path>")
+        self.assertIn(("look", "mem add all"), r)
+        self.assertIn(("look", "mem add <path>"), r)
+        self.t.tokens["group"] = ((0xFD, 0xE0, 0x47), 221, "93", True)       # unlike the Change colour
+        line = "Then: dupes move [" + self.t.c("group", "groups") + "] | show 2 (row)"
+        self.assertIn(self.t.code("group") + "groups", self.t.hint(line))   # colours already in the text are kept
+        self.assertIn(("look", "show"), self.runs(line))
+
+    def test_families_off_and_plain(self):
+        self.t.families = False
+        self.assertIn((None, "mem cd"), [(None if k not in ("explain", "row") else k, t)
+                                          for k, t in self.runs("Next: mem cd 1 | show 1")])
+        p = dsize.Theme()
+        p.setup(plain=True, stream=io.StringIO())
+        self.assertEqual(p.hint("Next: mem cd 1 | show 1"), "Next: mem cd 1 | show 1")
+
+    def test_help_and_command_help_coloured(self):
+        b = self.browser()
+        out = self.run_cmd(b, "help mem")
+        self.assertIn(self.t.code("explain"), out)
+        self.assertIn(self.t.code("change") + "mem paste", out)
+        self.assertEqual(dsize._ANSI_RE.sub("", out).splitlines()[0].strip()[:3], "mem")
+        out = self.run_cmd(b, "help")
+        self.assertIn(self.t.code("change") + "collect", out)
+        out = self.run_cmd(b, "help limit")
+        self.assertIn(self.t.code("look") + "limit", out)
+        out = self.run_cmd(b, "mem")
+        self.assertIn(self.t.code("explain"), out)
+
+    def test_every_command_has_a_family(self):
+        b = self.browser()
+        cmds = [n[3:] for n in dir(b) if n.startswith("do_") and n not in ("do_EOF",)]
+        self.assertEqual([c for c in cmds if c not in dsize.CMD_FAMILY and c not in dsize.HINT_ALIASES], [])
