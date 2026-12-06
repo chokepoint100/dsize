@@ -1,5 +1,5 @@
-dsize 1.13 - portable disk auditor for Windows
-==============================================
+dsize 1.13.1 - portable disk auditor for Windows
+================================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
@@ -16,6 +16,8 @@ GATHER FILES, MEM BASKET, MKDIR, RENAME (1.13)
   mkdir Trip 2024  |  rename 3 New name
 
 COLOURS (1.12.8)
+  Hints and help (1.13.1): commands in their family colour, numbers in the row colour, other words in
+  the 'explain' colour (colours set explain <colour> changes it).
   colours                          every colour dsize uses, with its values and readability on black
   colours set row violet           change one (#RRGGBB or a name); shows a preview, y keeps it
   colours preview classic          try a built-in palette (default, classic = the 1.12.7 look, bright)

@@ -1,9 +1,12 @@
-# dsize – project handover (v1.13, 2026-12-06)
+# dsize – project handover (v1.13.1, 2026-12-06)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.13.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.13.1.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.13.1 (one colour rule for hints and help)
+- RULE (Chokepoint Labs): all guidance text goes through `T.hint(text)`: command words in their family colour (`CMD_FAMILY`; a phrase with a `CHANGE_WORDS` word is Change), numbers row colour, other words the `explain` element. New commands need a `CMD_FAMILY` entry (test enforces). `help <cmd>` prints docstrings through T.hint; help body lines too. Phrase rules in `Theme.hint` / `_hint_word` docstrings.
 
 ## New in 1.13 (gather: mem basket, collect, bridge, mkdir, rename)
 - Module level: `name_problem` (Windows name rules), `is_link`/`link_target` (symlink or junction), `unique_path` ('name (2).ext', never an existing path), `free_space`, `fs_name` (GetVolumeInformationW), `same_volume` (st_dev), `new_stamp` (batch names unique per kind), `copy_verified` (open 'xb' = never overwrite; hash while reading, read back + compare; `expect` = mem fingerprint; removes its own half copy on any exception incl. Ctrl+C), `copy_folder_verified` (links inside skipped), `make_link` (symlink stores a plain path, hardlink, junction via `_winapi.CreateJunction`), `can_symlink` (probe), `make_shortcuts` (one PowerShell WScript.Shell call, paths in a temp JSON), `Carry` / `Planks` (Live subclasses, Dee animations). `remove_path` on a link removes only the link.
@@ -167,6 +170,7 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 - 1.12.3 built 2026-12-06: mem list as the current list + `mem cd` (Chokepoint Labs, found during the 1.12.2 retest). Windows test: `docs/windows-retest-1.12.3.md` (with the 1.12.2 sheet).
 - 1.12.2 built 2026-12-06: Chokepoint Labs' three notes from that test (code colour, xtree, dupes group/row colours). Windows test: `docs/windows-retest-1.12.2.md`.
 - 1.13 built 2026-12-06: mem basket (paste/copy/move/delete/trace, mem as input everywhere), collect, bridge/unbridge, mkdir, rename. Windows test: `docs/windows-retest-1.13.md`.
+- 1.13.1 built 2026-12-06: one colour rule for hints/usage/help (`explain` element). Windows test: `docs/windows-retest-1.13.1.md` (with the 1.13 sheet).
 - Next: 1.14 Recycle Bin viewer (view, restore, flush), then reports.
 
 ## Backlog

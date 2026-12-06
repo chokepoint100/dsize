@@ -6,6 +6,42 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-06
+
+Chokepoint Labs' request during the 1.13 test: "the helping instruction should follow the color coding accordingly between switches/commands and general explanatory words ... this should be standard application throughout the app". His screenshot of `mem trace` showed the "Next:" line almost all grey, with only the numbers coloured. Built on 1.13.
+
+### Changed
+- **One colour rule for all guidance text.** It covers every "Next:" line, usage and error hints ("Use: ...", "Say which: ...", "e.g. ..."), the `help` screen, `help <command>`, `help limit`, the `colours` legend and the start-up tips.
+  - Commands and their switches take their **command-family colour**: Look, Clean up, Change files, Tools, Settings. For example, `mem cd` and `show` use the Look colour, `dupes` the Clean colour, `collect` and `delete` the Change colour, `hash` the Tools colour, and `anim off` the Settings colour.
+  - A phrase with a word that changes files takes the Change colour as a whole: `mem paste`, `mem move`, `mem delete`, `dupes clean`.
+  - Numbers keep the row-number colour. Colours already in a line stay as they are, such as group numbers in the dupes hints and the view-code badge.
+  - **Every other word uses one fixed colour, the new `explain` element** (#B4BFCF, 256: 250, 16: 37), readable on black. It can be changed with `colours set explain <colour>` and is in the colour chart.
+  - `--plain`, `plain on`, NO_COLOR and piped output still turn all colour off, and the text is unchanged.
+  - With `colours families off`, commands are shown in the heading colour.
+- **How dsize decides what is a command**, done once in `Theme.hint`, so new commands and new hints follow it automatically:
+  - A command word starts a command phrase at the start of a line, after `|`, `or`, `then`, a word ending in `:`, a bracket, or a gap of 2 or more spaces.
+  - The phrase runs on across single spaces while the words are switches, numbers, `<placeholders>`, `[options]`, paths or other command words.
+  - The phrase ends at an ordinary word, a bracketed remark, or a wide gap. In help, the wide gap is where the description column starts, so "mem move [#s]   move them here" colours only the command.
+  - Words in capitals (MOVE, DELETE) are never read as commands.
+  - The aliases `same` and `big` are left plain, because they are everyday words.
+- Command-family section names in `help` (Navigate, Go back, Settings) now take their family colour too. Their names were followed directly by a colour code, so the lookup missed them.
+- The `meta` element is now described as "notes" (file lists, skipped notes, times). Hints use `explain`.
+
+### Added
+- `CMD_FAMILY` (command -> family), `HINT_SWITCHES`, `CHANGE_WORDS` and `HINT_STARTERS` in dsize.py. **Dev rule:** a new command gets a `CMD_FAMILY` entry (a test fails if one is missing), and any guidance line is printed through `T.hint(...)`. `help <command>` prints the command's docstring through `T.hint` too.
+- dsize-colours.html: the `explain` element with a sample "Next:" line in the family colours.
+
+### Notes
+- Tested on Linux with Python 3.11, 3.12 and 3.13: 168 tests pass (4 skipped). New tests:
+  - Chokepoint Labs' exact `mem trace` "Next:" line: `mem cd` and `show mem` in Look, `mem paste` in Change, numbers in the row colour, words in explain.
+  - Usage lines with placeholders across spaces (`collect <mem [#s] | #s> ...`).
+  - `dupes` vs `dupes clean`, `anim on` / `anim off`.
+  - Colours already in the text (group numbers) are kept.
+  - Families off.
+  - Plain output is unchanged.
+  - `help`, `help mem`, `help limit` and `mem` are coloured.
+  - Every command has a family.
+
 ## [1.13] - 2026-12-06
 
 The "gather" release from the 2.0 plan (specs 15 and 16 of the 2026-12-05 addendum) plus Chokepoint Labs' 2026-12-06 requests for a real `mem` basket, `mkdir` and `rename`. Built on 1.12.9. The plan's open questions are still unanswered, so the plan's recommended defaults are used (listed under Notes).
