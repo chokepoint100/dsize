@@ -1,8 +1,22 @@
-dsize 1.12.5 - portable disk auditor for Windows
+dsize 1.12.6 - portable disk auditor for Windows
 ================================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
+
+SYSTEM AND APP FILES ARE LEFT OUT (1.12.6)
+  dupes, similar, empty, inactive and old skip files that could break
+  Windows or a program if a copy were removed:
+    folders  Windows, Program Files, ProgramData, AppData, Recycle Bin,
+             System Volume Information, Recovery, Boot, WinSxS, System32,
+             node_modules, site-packages, .git ...; any folder holding a
+             program (an .exe next to a .dll, dsize's own folder too)
+    files    .dll .sys .exe .msi .msp .msu .cab .inf .cat .mui .ocx .drv
+             .ini .config .manifest .reg .pol .dat (NTUSER.DAT) .jar .so ...
+  The summary says how many were skipped. Add the word  system  to include
+  them:  dupes all system   empty all system   inactive 2y system
+  Deleting or moving one still needs the typed phrase, and the
+  confirmation shows a red SYSTEM/APP FILE warning.
 
 LIMIT ANY LIST (1.12.5, type  help limit)
   Add  limit [t|b] [s|a|d|n|f|p] [number]  to any list command:
