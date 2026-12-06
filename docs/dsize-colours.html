@@ -50,7 +50,7 @@
 <body>
 <main>
 <h1>dsize colours</h1>
-<div class="dim">What dsize 1.12.8 uses today, read from <code>Theme.TOKENS</code> in dsize.py (your picks are now the defaults), what you could pick instead, and a box to copy your picks back. Black background, as in your terminal.</div>
+<div class="dim">What dsize 1.12.9 uses today, read from <code>Theme.TOKENS</code> in dsize.py (your picks are now the defaults), what you could pick instead, and a box to copy your picks back. Black background, as in your terminal.</div>
 
 <div class="bar">
   <label>Show samples as
@@ -107,8 +107,8 @@ const CURRENT = {
   eyes:   {label:"Dee's eyes", use:"the round eyes ◕‿◕", hex:"F1F5F9", n256:255, s16:"97", bold:true},
   meta:   {label:"Hints and notes", use:"Next: lines, (files directly in this folder), skipped notes", hex:"8B95A5", n256:245, s16:"90", bold:false},
   ok:     {label:"Done / OK", use:"✓ done marks, [mem 1] in the prompt, space freed", hex:"4ADE80", n256:78, s16:"32", bold:false},
-  warn:   {label:"Warning, 5-25% share", use:"! warnings, and ls rows that take 5-25% of the folder", hex:"FBBF24", n256:214, s16:"33", bold:false},
-  error:  {label:"Error, over 25% share", use:"errors, ls rows over 25% of the folder, growth in diff", hex:"F87171", n256:203, s16:"31", bold:false},
+  warn:   {label:"Warning, 5-25% share", use:"! warnings; ls rows over 5% of the folder (share, bar, name); whole drive line at 75% full or more", hex:"FBBF24", n256:214, s16:"33", bold:false},
+  error:  {label:"Error, over 25% share", use:"errors; ls rows over 25% of the folder (share, bar, name); whole drive line at 90% full or more; growth in diff", hex:"F87171", n256:203, s16:"91", bold:false},
   dust:   {label:"Unswept bar (Dee)", use:"the dark part Dee has not cleaned yet during a scan", hex:"3A4250", n256:238, s16:"90", bold:false},
   danger: {label:"Delete / move confirmation", use:"typed-phrase confirmations: always bold red, never animated", hex:"E74856", n256:null, s16:"1;31", bold:true, fixed16:true},
   head:   {label:"Headings", use:"column headers, help headings", hex:"9CA3AF", n256:248, s16:"37", bold:true},
@@ -195,7 +195,7 @@ function line(parts){ return parts.map(p=> typeof p==="string" ? esc(p) : span(p
 // ---- sample lines, the way dsize prints them ----
 const BAR = (f)=>"█".repeat(Math.round(f*20))+"░".repeat(20-Math.round(f*20));
 const SAMPLES = {
-  row:   ()=> line([["row","  1"]," ",["value","48.2 GB   "]," ",["error"," 41.3%"],"  ",["bar",BAR(.41)]," ",["count","    18,204"],"  ",["date","2026-11-30"],"  ",["error","Program Files"]]),
+  row:   ()=> line([["row","  1"]," ",["value","48.2 GB   "]," ",["error"," 41.3%"],"  ",["error",BAR(.41)]," ",["count","    18,204"],"  ",["date","2026-11-30"],"  ",["error","Program Files"]]),
   group: ()=> line([["group","Group 2"],"  3 copies of ",["value","1.4 GB"]," · ",["value","2.8 GB"]," to free"]),
   code:  ()=> line([["dee","C:\\dsize-test"]," [113.6 MB] ",["ok","[mem 1]"]," (",["code","f7b"],") > "]),
   value: ()=> line(["Total ",["value","312.4 GB"]," in ",["count","1,204,551"]," files"]),
@@ -205,21 +205,26 @@ const SAMPLES = {
   eyes:  ()=> line([["dee","("],["eyes","◕‿◕"],["dee",")"],["ok","✓"]," spotless"]),
   meta:  ()=> line([["meta","Next: "],["row","3"],["meta"," or cd "],["row","3"],["meta"," goes there | show "],["row","3"],["meta"," | print"]]),
   ok:    ()=> line([["ok","✓ "],"Moved ",["count","3"]," files, ",["value","1.2 GB"]," freed"]),
-  warn:  ()=> line([["row","  2"]," ",["value","6.0 GB    "]," ",["warn","  9.4%"],"  ",["warn","Users"]]),
-  error: ()=> line([["row","  1"]," ",["value","48.2 GB   "]," ",["error"," 41.3%"],"  ",["error","Windows"]]),
+  warn:  ()=> line([["warn","    2  D:\\    Data                 local disk       442.9 GB  330.0 GB  112.8 GB  ###########----  75%"]]),
+  error: ()=> line([["error","    1  C:\\    Compute              local disk       476.0 GB  433.9 GB   42.1 GB  #############--  91%"]]),
   dust:  ()=> line([["dee","["],["dust","██████████"],["dee","░░░░░░ ("],["eyes","◔_◔"],["dee",")"]]),
   danger:()=> line([["danger","Type  DELETE 3  to delete these 3 items (Recycle Bin):"]]),
   head:  ()=> line([["head","  #   Size          %                        Files  Newest      Name"]]),
-  bar:   ()=> line([["row","  1"]," ",["value","48.2 GB   "]," ",["error"," 41.3%"],"  ",["bar",BAR(.41)]]),
+  bar:   ()=> line([["row","  4"]," ",["value","9.8 GB    "]," ","  3.1%","  ",["bar",BAR(.031)]]),
 };
 
 function screen(){
   const S = [];
+  S.push(line([["head","    #  Drive  Label                Type               Size      Used      Free                    Saved scan"]]));
+  S.push(SAMPLES.error());
+  S.push(SAMPLES.warn());
+  S.push(line(["   ",["row"," 3"],"  F:\\    ESD-USB              USB/removable    ",["value"," 28.9 GB"],"  ",["value","  8.0 GB"],"  ",["value"," 20.8 GB"],"  ",["bar","####-----------"],"  28%  ",["date","2026-12-06 02:06"]]));
+  S.push("");
   S.push(line([["dee","C:\\"]," [312.4 GB] ",["ok","[mem 1]"]," (",["code","h7a"],") > ls"]));
   S.push(SAMPLES.head());
-  S.push(line([["row","  1"]," ",["value","98.6 GB   "]," ",["error"," 31.6%"],"  ",["bar",BAR(.316)]," ",["count","   402,118"],"  ",["date","2026-12-06"],"  ",["error","Users"]]));
-  S.push(line([["row","  2"]," ",["value","61.0 GB   "]," ",["warn"," 19.5%"],"  ",["bar",BAR(.195)]," ",["count","   189,004"],"  ",["date","2026-12-05"],"  ",["warn","Windows"]]));
-  S.push(line([["row","  3"]," ",["value","60.0 GB   "]," ",["warn"," 19.2%"],"  ",["bar",BAR(.192)]," ",["count","    88,231"],"  ",["date","2026-11-30"],"  ",["warn","Program Files"]]));
+  S.push(line([["row","  1"]," ",["value","98.6 GB   "]," ",["error"," 31.6%"],"  ",["error",BAR(.316)]," ",["count","   402,118"],"  ",["date","2026-12-06"],"  ",["error","Users"]]));
+  S.push(line([["row","  2"]," ",["value","61.0 GB   "]," ",["warn"," 19.5%"],"  ",["warn",BAR(.195)]," ",["count","   189,004"],"  ",["date","2026-12-05"],"  ",["warn","Windows"]]));
+  S.push(line([["row","  3"]," ",["value","60.0 GB   "]," ",["warn"," 19.2%"],"  ",["warn",BAR(.192)]," ",["count","    88,231"],"  ",["date","2026-11-30"],"  ",["warn","Program Files"]]));
   S.push(line([["row","  4"]," ",["value","9.8 GB    "]," ","  3.1%","  ",["bar",BAR(.031)]," ",["count","     1,920"],"  ",["date","2025-06-02"],"  ","Games"]));
   S.push(line([["meta","     ... 12 more folders (ls 16 to see all)"]]));
   S.push(SAMPLES.meta());
@@ -285,7 +290,7 @@ function buildFamilies(){
     s.addEventListener("change", e=>{ famPick[e.target.dataset.f]=e.target.value; refresh(); }); });
 }
 function output(){
-  const L = ["dsize colours (from dsize-colours.html, based on 1.12.8)"];
+  const L = ["dsize colours (from dsize-colours.html, based on 1.12.9)"];
   for(const k of ORDER){
     const c = CURRENT[k], p = pick[k];
     if(c.badge){ const b = BADGES.find(x=>x[1]===(p||"45")); L.push(`${p?"* ":"  "}${k} = ${b[0].replace(" (current)","")} (16-col ${["46","43","47"].includes(p)?"30":"1;37"};${p||"45"})`); continue; }

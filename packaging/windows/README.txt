@@ -1,4 +1,4 @@
-dsize 1.12.8 - portable disk auditor for Windows
+dsize 1.12.9 - portable disk auditor for Windows
 ================================================
 
 No install needed. Python 3.11 is included in the "python" folder.
@@ -11,6 +11,8 @@ COLOURS (1.12.8)
   colours load my-colours.txt      a palette file, or the text dsize-colours.html (in this folder) copies
   colours save                     write your colours to Documents\dsize_reports\dsize-colours.txt
   colours reset                    back to the defaults.   --plain / NO_COLOR still turn colour off.
+  Folders in ls: share, bar and name amber above 5% of their folder, red above 25%.
+  Drives: the whole line amber at 75% full or more, red at 90% or more (1.12.9).
 
 CMD WINDOW LOOK AND WINDOWS TERMINAL (1.12.7)
   console dark | reader | campbell | large   font, size and colours of the classic cmd window, for that

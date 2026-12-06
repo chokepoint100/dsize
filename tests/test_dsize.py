@@ -2274,3 +2274,63 @@ class TestColours1128(Base):
         self.assertNotIn("\033[", out)
         _, notes = dsize.parse_colour_file("row = whatever\nfoo = #FFFFFF\ndanger = #00FF00")
         self.assertEqual(len(notes), 3)
+
+
+class TestUsageColours1129(Base):
+    """1.12.9 (Chokepoint Labs): bars follow their % colour; drive lines amber at 75% full, red at 90%, whole line."""
+
+    def setUp(self):
+        super().setUp()
+        t = dsize.T
+        self.saved_t = (t.color, t.vt)
+        t.color, t.vt = "true", True
+        t.apply_colours({})
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        dsize.T.color, dsize.T.vt = self.saved_t
+        dsize.T.apply_colours({})
+
+    def drives(self, *fracs):
+        return [("%s:\\" % chr(67 + i), "local disk", "Disk%d" % i, dsize.DiskUsage(1000, int(f * 1000), 1000 - int(f * 1000)))
+                for i, f in enumerate(fracs)]
+
+    def test_drive_lines(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(dsize, "cache_path", lambda r: "/nope"):
+            dsize.show_drives(self.drives(0.91, 0.895, 0.746, 0.744, 0.3))
+        lines = out.getvalue().splitlines()[1:]
+        red, amber = dsize.T.code("error"), dsize.T.code("warn")
+        for ln, want in zip(lines, (red, red, amber, None, None)):
+            if want:
+                self.assertTrue(ln.startswith(want), ln)                   # the ENTIRE line in one colour
+                self.assertEqual(ln.count("\033["), 2, ln)                  # colour on ... reset, nothing between
+            else:
+                self.assertNotIn(red, ln)
+                self.assertNotIn(amber, ln)
+                self.assertIn(dsize.T.code("bar"), ln)
+        self.assertIn("C:\\", lines[0])
+        self.assertIn("91%", lines[0])
+        self.assertIn("90%", lines[1])       # 89.5% shows as 90%: red, as the line says
+        self.assertIn("75%", lines[2])
+        self.assertEqual(dsize.T.tokens["error"][2], "91")                    # readable 16-colour red
+
+    def test_bar_follows_share_colour(self):
+        self.assertEqual(dsize.bar(0.5, 10, dsize.C["r"]), dsize.C["r"] + dsize.T.g("full") * 5 + dsize.T.g("empty") * 5
+                         + dsize.C["x"])
+        big = write(os.path.join(self.root, "a", "huge.bin"), 60 * MB)
+        b = self.browser()
+        out = self.run_cmd(b, "ls")
+        row_a = next(ln for ln in out.splitlines() if ln.rstrip().endswith("a" + dsize.C["x"]))
+        self.assertIn(dsize.C["r"] + dsize.T.g("full"), row_a)                 # bar in the same red as its %
+        self.assertNotIn(dsize.T.code("bar"), row_a)
+        os.remove(big)
+
+    def test_plain(self):
+        dsize.T.color = "none"
+        dsize.T._fill_c()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(dsize, "cache_path", lambda r: "/nope"):
+            dsize.show_drives(self.drives(0.95, 0.8))
+        self.assertNotIn("\033[", out.getvalue())
+        self.assertIn("95%", out.getvalue())

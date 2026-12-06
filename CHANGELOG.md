@@ -6,6 +6,32 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.12.9] - 2026-12-06
+
+Chokepoint Labs' 1.12.8 feedback: "for C:/ and users, program files etc.. the bar color should follow their usage/% colors. for drive, anything + or above 75% must be amber, with anything with equals or above 90% disk space usage should be red (the entire line)". Built on 1.12.8.
+
+### Changed
+- **Bars follow their % colour.** In `ls`, a folder over 5% of its parent now has its share, bar and name all in the warning colour (amber), and a folder over 25% has all three in the error colour (red). Before, the bar stayed periwinkle while the % and name were coloured. Folders under 5% keep the periwinkle bar.
+- **Drive lines are coloured by how full the drive is, across the whole line.** This applies to the drive picker at start and to `drives`.
+  - At 75% full or more, the whole line is amber: number, drive, label, type, sizes, bar, % and saved-scan date.
+  - At 90% full or more, the whole line is red.
+  - Below 75%, the line keeps the normal number, size, bar and date colours.
+  - The rule goes by the % printed on the line (rounded), so a drive that says 75% is amber.
+  - Before, only the drive letter and label were coloured, and only above 75% / 90%.
+- **The error colour's 16-colour form is now bright red** (91, 5.5:1 on black). Plain red (31) was hard to read on black (3.5:1), and whole red lines need to be readable in the classic console and the Tab-completion prompt.
+- `colours` explains both rules in its legend: folders by their share of the folder they are in (5% / 25%), drives by how full they are (75% / 90%). The `warn` and `error` lines say where they are used.
+- `colours load`: lines the chart marks `current` now mean "keep dsize's own default". Loading an older chart copy therefore doesn't bring back an old value, such as the dim 16-colour red.
+
+### Notes
+- How the two rules fit together: they measure different things and use the same two colours. A folder's colour says how much of the folder above it it takes (5% amber, 25% red). A drive line's colour says how full the disk is (75% amber, 90% red). A drive at 80% full shows an amber line in the drive list, while its biggest folder can be red in `ls`. There is no conflict, because no line shows both.
+- dsize-colours.html shows the drive picker lines, the matching bars and the new 16-colour red.
+- Tested on Linux with Python 3.11, 3.12 and 3.13: 142 tests pass (4 skipped). New tests:
+  - Drive lines at 91%, 89.5% (shown as 90%) and 74.6% (shown as 75%) are one colour from start to end, red, red and amber, with nothing else in between.
+  - 74.4% and 30% keep the normal colours with the periwinkle bar.
+  - With colour off, nothing is coloured.
+  - A folder over 25% in `ls` has its bar in the same red as its %.
+  - The error colour's 16-colour form is 91.
+
 ## [1.12.8] - 2026-12-06
 
 Chokepoint Labs' colour picks from dsize-colours.html become the defaults, and his request: "lets have colours load option in the app, with preview options". Built on 1.12.7.
