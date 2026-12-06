@@ -6,6 +6,30 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.12.4] - 2026-12-06
+
+Chokepoint Labs' 1.12.2/1.12.3 retest note with a screenshot: "goto code on main lines are too dark for black background, goto code list color and main line color differs". Built on 1.12.3.
+
+### Fixed
+- **The view code in the prompt was too dark, and a different colour from the `goto` list.** Why: with Tab completion on Windows, pyreadline3 draws the prompt and only understands the 8 basic colours, so the prompt used basic magenta (Campbell #881798, 2.6:1 on black), while the goto list used the full violet (#C084FC). Even bright magenta in 16 colours is only 3.4:1. View codes are now a **badge: bright white on purple** (`ESC[1;37;45m`), made only of basic codes, so pyreadline3 can draw it and it looks identical in the prompt, the goto list, the goto line and help (about 7:1).
+- **File/folder counts are orange instead of pink.** Pink's 16-colour form (basic magenta) was too dark on black; orange is 8:1 or better at every colour level.
+
+### Added
+- **`colours`** (also `colors`) shows what each number colour means, with a sample of each; `help` has a Colours line, and README.txt lists the scheme:
+  | Number | Colour | Why |
+  |---|---|---|
+  | list row numbers | sky blue | the numbers you type (`7`, `open 7`, `delete 1-5`); also in the Next: hints and help |
+  | group numbers | yellow | dupes/similar groups (`dupes clean 2`), so a group number never looks like a row number |
+  | view codes | white on purple badge | `goto ngq`; a badge so it reads on black even in the 16 basic colours the Tab-completion prompt allows |
+  | sizes | mint | every size column |
+  | file/folder counts | orange | how many files a folder holds |
+  | dates | periwinkle | newest file / last changed |
+  In `ls` the red (over 25%) or yellow (over 5%) warning stays on the share, bar and name of big folders. Off with `--plain` / `plain on`; NO_COLOR and output to a file are plain too.
+
+### Notes
+- Contrast on black checked for every number colour at every colour level: true colour and 256 colours 8:1 to 17:1; 16 colours (Windows Campbell palette) row 12:1, group 18:1, size 6.6:1, count 8:1, date 5.3:1, code badge about 7:1.
+- Tested on Linux with Python 3.9, 3.11, 3.12 and 3.13: 118 tests pass (4 skipped). Updated test: the code badge is the same in the prompt and the goto list and uses basic codes only; no number colour uses a 16-colour form that is dark on black; `colours` shows every number colour.
+
 ## [1.12.3] - 2026-12-06
 
 Two things Chokepoint Labs found while testing 1.12.2. Built on 1.12.2.

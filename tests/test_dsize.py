@@ -1764,10 +1764,19 @@ class TestColours1122(Base):
             t.color, t.vt = "256", True
             codes = set(t.code(k) for k in ("code", "group", "row", "value", "meta", "dee", "warn"))
             self.assertEqual(len(codes), 7)              # all different
+            for k, (rgb, n, s16, bold) in dsize.Theme.TOKENS.items():
+                if k in ("row", "group", "value", "count", "date"):
+                    self.assertNotIn(s16, ("30", "31", "34", "35", "90"))   # 16-colour forms readable on black
             b = self.browser()
             with mock.patch.dict(dsize.C, {"x": "\033[0m"}):
                 self.run_cmd(b, "ls")
-            self.assertIn(t.code("code") + "(" + b.view_code + ")", b.prompt)
+            self.assertIn("(" + t.code("code") + b.view_code + "\033[0m)", b.prompt)
+            self.assertEqual(t.code("code"), "\033[1;37;45m")     # 1.12.4: one badge, basic codes only
+            out = self.run_cmd(b, "goto")
+            self.assertIn(t.code("code") + b.view_code, out)       # the same in the goto list
+            out = self.run_cmd(b, "colours")
+            for k in ("row", "group", "code", "value", "count", "date"):
+                self.assertIn(t.code(k), out)
             for k in ("count", "date"):
                 self.assertNotIn(t.code(k), codes)
             out = self.run_cmd(b, "ls")                   # row numbers, sizes, counts, dates each in their colour

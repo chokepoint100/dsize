@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.12.3"
+VERSION = "1.12.4"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -196,16 +196,22 @@ class Theme(object):
         "warn": ((0xFB, 0xBF, 0x24), 214, "33", False),
         "error": ((0xF8, 0x71, 0x71), 203, "31", False),
         # 1.12.2 (Chokepoint Labs): goto codes, dupes group numbers and row numbers each get their own colour
-        "code": ((0xC0, 0x84, 0xFC), 177, "95", True),       # violet: (ngq) in the prompt and the goto list
+        "code": ((0xC0, 0x84, 0xFC), 177, "95", True),       # not used as text colour since 1.12.4: see CODE_BADGE
         "group": ((0xFA, 0xCC, 0x15), 220, "93", True),      # yellow: Group 2
         "row": ((0x7D, 0xD3, 0xFC), 117, "96", True),        # sky blue: row 5 (every numbered list)
-        "count": ((0xF9, 0xA8, 0xD4), 218, "35", False),     # pink: how many files / folders
+        "count": ((0xFD, 0xBA, 0x74), 216, "33", False),     # orange: how many files / folders (1.12.4: was pink,
+                                                             # whose 16-colour form was too dark on black)
         "date": ((0xA5, 0xB4, 0xFC), 147, "94", False),      # periwinkle: dates
     }
     # Number colours (1.12.2, Chokepoint Labs: "distinct color profiles for any numbers ... throughout the app"):
-    #   row numbers  row (sky blue)     group numbers  group (yellow)   view codes  code (violet)
-    #   sizes        value (mint)       counts         count (pink)     dates       date (periwinkle)
-    # All of them are plain text with --plain, NO_COLOR or piped output.
+    #   row numbers  row (sky blue)     group numbers  group (yellow)   view codes  CODE_BADGE (white on purple)
+    #   sizes        value (mint)       counts         count (orange)   dates       date (periwinkle)
+    # All of them are plain text with --plain, NO_COLOR or piped output. Every one reads at 8:1 or better on black.
+    # 1.12.4: view codes are a badge - bright white on a purple background - written with the basic 16-colour
+    # codes, because pyreadline3 (Tab completion on Windows) draws the prompt and only knows those; a violet *text*
+    # colour in 16 colours is too dark on black (3.4:1). The same badge is used in the prompt, goto list and help,
+    # so the code looks identical everywhere.
+    CODE_BADGE = "\033[1;37;45m"
     EYES_U, EYES_A = "○◔◑◕●", ".oO@"
     GLYPHS = {   # name: (unicode, ascii)
         "clean": ("░", "-"), "dirty": ("█", "#"), "ok": ("✓", " ok"), "warn": ("!", "!"), "error": ("⚡", "!!"),
@@ -433,6 +439,8 @@ class Theme(object):
         return "\033[%s%sm" % (b, s16)
 
     def code(self, token):
+        if token == "code":
+            return self.CODE_BADGE if self.color != "none" else ""
         if token.startswith("brand."):
             rgb, n, s = self.BRAND[max(1, min(6, int(token[6:]))) - 1]
             return self._sgr(rgb, n, s)
@@ -4012,10 +4020,10 @@ rescan drive   the whole drive this folder is on
         if IS_WIN and self.completekey and "readline" in sys.modules and xc:
             # pyreadline3 draws the prompt itself and only understands the 8 basic colours (it would read the
             # numbers in 256/24-bit codes as background colours)
-            pc, gc, cc = "\033[36m", "\033[32m", "\033[35m"
+            pc, gc = "\033[36m", "\033[32m"           # cc: the badge already uses only basic codes
         mem = " %s[mem %d]%s" % (gc, nmem, xc) if nmem else ""
         code = getattr(self, "view_code", None)
-        mem += " %s(%s)%s" % (cc, code, xc if cc else "") if code else ""
+        mem += " (%s%s%s)" % (cc, code, xc if cc else "") if code else ""
         self.prompt = "%s%s%s [%s]%s > " % (pc, self.cur.path(), xc, hs(self.cur.size), mem)
         if not IS_WIN and self.completekey and "readline" in sys.modules:
             self.prompt = _ANSI_RE.sub(lambda m: "\001" + m.group(0) + "\002", self.prompt)   # GNU readline widths
@@ -4690,6 +4698,26 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
         ell = T.g("ell")
         dots = [ell] * hidden if hidden <= 8 else [ell, "(%d levels)" % hidden, ell]
         return root + sep.join(dots + named) + sep
+
+    COLOUR_LEGEND = (
+        ("row", "  7", "list row numbers", "the numbers you type: 7, open 7, delete 1-5 (also in Next: hints and help)"),
+        ("group", "Group 2", "group numbers", "dupes and similar groups: dupes clean 2, dupes keep new 2-4"),
+        ("code", "ngq", "view codes", "in the prompt and the goto list: goto ngq"),
+        ("value", "1.4 GB", "sizes", "every size column"),
+        ("count", "7,753", "file and folder counts", "how many files a folder holds"),
+        ("date", "2026-12-06", "dates", "newest file / last changed"),
+    )
+
+    def do_colours(self, arg):
+        """colours      what each number colour means (1.12.4). plain on (or --plain) turns colour off."""
+        if T.color == "none":
+            print("Colour is off now (plain, NO_COLOR or output to a file), so every number is plain text.")
+        print("%sNumber colours%s (the same everywhere in dsize):" % (C["b"], C["x"]))
+        for tok, sample, what, where in self.COLOUR_LEGEND:
+            print("  %s%s  %-24s %s" % (" " * (10 - len(sample)), T.c(tok, sample), what, T.c("meta", where)))
+        print(T.c("meta", "  Big folders in ls: the share, bar and name turn yellow above 5% and red above 25%."))
+
+    do_colors = do_colours
 
     def do_xtree(self, arg):
         """xtree        leave the tree view: back to the normal size list (ls) for this folder; cd, up, home and
@@ -7509,6 +7537,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sDisk    %s  diskinfo [folder] | bench [quick|full] | bench history | threads [n|auto]"
               % (C["b"], C["x"]))
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
+        print("%sColours %s  colours (what each number colour means: list numbers, groups, view codes, sizes, counts, dates)"
+              % (C["b"], C["x"]))
         print("%sLook    %s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"
               % (C["b"], C["x"]))
         print("          wt [on|off] (double-click opens Windows Terminal) | admin (reopen as Administrator)")
