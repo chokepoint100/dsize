@@ -1633,7 +1633,8 @@ class TestViewCodes(Base):
         bad = next(c for c in ("abc", "xyz", "777", "123") if c not in b.views and c != tree_code)
         self.assertIn("No view %s" % bad, self.run_cmd(b, "goto " + bad))
         self.assertIn("3 characters", self.run_cmd(b, "goto toolong"))
-        self.assertIn("goto %s" % tree_code, self.run_cmd(b, tree_code))   # a code on its own: a hint
+        if not tree_code.isdigit():        # an all-digit code typed alone is a list number (goto 476 still works)
+            self.assertIn("goto %s" % tree_code, self.run_cmd(b, tree_code))   # a code on its own: a hint
 
     def test_goto_after_delete_warns(self):
         b = self.browser()
