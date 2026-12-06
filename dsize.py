@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.12.4"
+VERSION = "1.12.5"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -3753,6 +3753,81 @@ def norm_code(text):
     return "".join(CODE_LOOKALIKE.get(ch, ch) for ch in t)
 
 
+# ---------- 1.12.5: one 'limit' switch for every list (Chokepoint Labs) ----------
+LIMIT_SIDE = {"t": "top", "top": "top", "first": "top", "b": "bottom", "bottom": "bottom", "bot": "bottom",
+              "last": "bottom"}
+LIMIT_KEY = {"s": "size", "size": "size", "big": "size", "a": "age", "age": "age", "old": "age", "oldest": "age",
+             "d": "date", "date": "date", "new": "date", "newest": "date", "n": "name", "name": "name",
+             "f": "files", "files": "files", "count": "files", "p": "path", "path": "path"}
+LIMIT_WORDS = ("limit", "lim", "--limit")
+
+
+def parse_limit(line):
+    """'inactive 2y limit t s 15' -> ('inactive 2y', {'side': 'top', 'key': 'size', 'n': 15}, None).
+    The limit word and the words after it that belong to it (t/b, a sort key, a number) come out, in any order;
+    everything else stays for the command. No limit -> (line, None, None); a bad one -> (line, None, message)."""
+    words = line.split()
+    idx = [i for i, w in enumerate(words) if w.lower() in LIMIT_WORDS]
+    if not idx or words[0].lower() in ("help", "?"):
+        return line, None, None
+    i = idx[0]
+    spec, j = {}, i + 1
+    while j < len(words) and len(spec) < 3:
+        w = words[j].lower()
+        if w.isdigit() and "n" not in spec:
+            spec["n"] = max(1, int(w))
+        elif w in LIMIT_SIDE and "side" not in spec:
+            spec["side"] = LIMIT_SIDE[w]
+        elif w in LIMIT_KEY and "key" not in spec:
+            spec["key"] = LIMIT_KEY[w]
+        else:
+            break
+        j += 1
+    if not spec:
+        return line, None, ("limit needs how many and/or an order, e.g.  limit 15   limit t s 15   limit b a 10"
+                            "   (help limit)")
+    spec.setdefault("side", "top")
+    rest = words[:i] + words[j:]
+    return " ".join(rest), spec, None
+
+
+def limit_words(spec):
+    """{'side': 'top', 'key': 'size', 'n': 15} -> 'top 15 by size' (plain words for the screen)."""
+    what = {"size": "by size (biggest)", "age": "by age (oldest)", "date": "by date (newest)", "name": "by name (A-Z)",
+            "files": "by file count (most)", "path": "by path (A-Z)"}
+    rev = {"size": "by size (smallest)", "age": "by age (newest)", "date": "by date (oldest)", "name": "by name (Z-A)",
+           "files": "by file count (fewest)", "path": "by path (Z-A)"}
+    n = spec.get("n")
+    head = "%s%s" % (spec["side"], " %d" % n if n else "")
+    if spec.get("key"):
+        return "%s %s" % (head, (what if spec["side"] == "top" else rev)[spec["key"]])
+    return "%s in the list's own order" % head
+
+
+class _Quiet(object):
+    """sys.stdout while a limited command runs: its list is kept back (dsize prints the limited one instead),
+    but progress lines (\\r, cursor moves, side threads) still reach the screen."""
+    def __init__(self, real):
+        self.real = real
+        self.parts = []
+
+    def write(self, text):
+        if text and ("\r" in text or _MOTION_RE.search(text) or
+                     threading.current_thread() is not threading.main_thread()):
+            return self.real.write(text)
+        self.parts.append(text)
+        return len(text)
+
+    def flush(self):
+        return self.real.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    def text(self):
+        return "".join(self.parts)
+
+
 class _Capture(object):
     """sys.stdout while a command runs: passes everything through and keeps a copy of the plain printed lines
     (not the live progress lines, which redraw with \\r and cursor moves), so goto can show a list again."""
@@ -3795,6 +3870,7 @@ class Browser(cmd.Cmd):
         self.gen = 0                             # goes up after delete/move/rescan: saved views may be out of date
         self._view_render = None
         self._in_goto = False
+        self._limit = None                       # 1.12.5: the limit spec while a limited command runs
         self._switch(root, sc, cache_file)
 
     def _switch(self, root, sc, cache_file):
@@ -4227,13 +4303,21 @@ rescan drive   the whole drive this folder is on
         cap = _Capture(real)
 
         def plain_input(prompt=""):       # questions (confirmations...) talk to the real console, not the copy
+            prev = sys.stdout
             sys.stdout = real
             try:
                 return real_input(prompt)
             finally:
-                sys.stdout = cap
+                sys.stdout = prev
         sys.stdout, builtins.input = cap, plain_input
+        orig = line
         try:
+            line, spec, err = parse_limit(line)
+            if err:
+                print(err)
+                return None
+            if spec:
+                return self._limited(line, spec, cap)
             if line.strip() and self._bare(line.strip()):     # 1.12: 3, .., f:\ or a path on its own
                 return None
             return cmd.Cmd.onecmd(self, line)
@@ -4244,9 +4328,127 @@ rescan drive   the whole drive this folder is on
         finally:
             sys.stdout, builtins.input = real, real_input
             try:
-                self._after_cmd(line, before, cap)
+                self._after_cmd(orig, before, cap)
             except Exception:
                 pass
+
+    # --- 1.12.5: limit for every list (Chokepoint Labs) ---
+    LIMIT_REFUSE = ("delete", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
+                    "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme")
+
+    def _cap(self, n):
+        """A command's own row count, or all rows while a limit is in force (the limit then picks them)."""
+        return 10 ** 9 if self._limit else n
+
+    def _limited(self, line, spec, cap):
+        words = line.split()
+        verb = words[0].lower() if words else ""
+        sub = words[1].lower() if len(words) > 1 else ""
+        if not verb or verb in self.LIMIT_REFUSE or (verb == "mem" and sub in ("add", "remove", "rm", "clear", "cd")) \
+                or (verb == "dupes" and sub in ("keep", "clean", "move", "delete")):
+            print("limit works on lists (ls, top, old, find, scour, empty, inactive, offenders, dupes, media, docs, mem,"
+                  " ls files, diff ...), not on  %s." % (line.strip() or "an empty line"))
+            return None
+        if verb == "tree":
+            print("tree shows the folder structure, so it isn't cut by limit. Use  tree levels 1-6  or  tree all, or"
+                  "  ls limit %s  for a flat list." % " ".join(self._spec_words(spec)))
+            return None
+        before = self.last_rows
+        self._limit = spec
+        if verb == "dupes":                     # groups are kept whole: the limit picks and orders groups
+            try:
+                return cmd.Cmd.onecmd(self, line)
+            finally:
+                self._limit = None
+        quiet = _Quiet(cap)
+        sys.stdout = quiet
+        try:
+            cmd.Cmd.onecmd(self, line)
+        finally:
+            sys.stdout = cap
+            self._limit = None
+        out = quiet.text()
+        desc, rows = self.last_rows
+        if self.last_rows is before or not rows:
+            sys.stdout.write(out)
+            if self.last_rows is before:
+                print(T.c("meta", "(limit: %s made no numbered list)" % (verb or line)))
+            return None
+        self._limit_render(spec, out, desc, rows)
+        return None
+
+    @staticmethod
+    def _spec_words(spec):
+        w = ["t" if spec["side"] == "top" else "b"]
+        if spec.get("key"):
+            w.append(spec["key"][0])
+        if spec.get("n"):
+            w.append(str(spec["n"]))
+        return w
+
+    def _limit_render(self, spec, out, desc, rows):
+        """Print the command's header, then the rows the limit picked as one numbered list."""
+        nav = self.nav_desc == desc and bool(self.last_list)
+        nodes = {}
+        for k in (self.last_list or []):
+            nodes[os.path.normcase(k.path())] = k
+        now = time.time()
+
+        def node_of(r):
+            n = nodes.get(os.path.normcase(r[3]))
+            if n is None and r[0] == "folder":
+                n = find_node(self.top_node, r[3])
+            return n
+
+        def files_of(r):
+            n = node_of(r)
+            return n.files if n is not None else (1 if r[0] == "file" else 0)
+        key = spec.get("key")
+        items = list(rows)
+        if key:
+            kf = {"size": lambda r: r[1] or 0, "age": lambda r: now - (r[2] or now),
+                  "date": lambda r: r[2] or 0, "files": files_of,
+                  "name": lambda r: os.path.basename(r[3].rstrip("\\/")).lower(), "path": lambda r: r[3].lower()}[key]
+            big_first = key in ("size", "age", "date", "files")
+            items.sort(key=kf, reverse=big_first == (spec["side"] == "top"))
+        elif spec["side"] == "bottom":
+            items = items[::-1]
+        n = spec.get("n") or len(items)
+        picked = items[:n]
+        # the command's own header (its summary line; not its rows, column titles or section titles)
+        head = []
+        for ln in out.splitlines():
+            plain = _ANSI_RE.sub("", ln)
+            if re.match(r"^\s*\d+\s", plain) or re.match(r"^\s*#\s", plain):
+                break
+            if plain.strip() and not plain.strip().startswith(("Next:", "...")):
+                head.append(ln)
+        for ln in head[:1] if len(head) > 2 else head:
+            print(ln)
+        any_folder = any(r[0] == "folder" for r in picked)
+        print("%s  #   %-10s %-10s  %s%s%s" % (C["b"], "Size", "Date", "%10s  " % "Files" if any_folder else "",
+                                               "Path", C["x"]))
+        for i, r in enumerate(picked, 1):
+            cnt = T.count(files_of(r), 10) + "  " if any_folder else ""
+            print("%s  %s %s  %s%s%s" % (T.num(i, 4), T.size(hs(r[1] or 0)), T.date(fd(r[2], "-"), -10), cnt, r[3],
+                                         (os.sep if r[0] == "folder" and not r[3].endswith(os.sep) else "")))
+        cut = len(rows) - len(picked)
+        print(T.c("meta", "  showing %s of %s %s %s%s" % (
+            "{:,}".format(len(picked)), "{:,}".format(len(rows)), T.g("dot"), limit_words(spec),
+            (" %s %s left out (print saves the whole list: run it without limit)" % (T.g("dot"), "{:,}".format(cut)))
+            if cut else "")))
+        new_desc = "%s %s limit %s" % (desc, T.g("dot"), " ".join(self._spec_words(spec)))
+        if nav:
+            got = [node_of(r) for r in picked]
+            self._set_nav([g for g in got if g is not None] if all(g is not None for g in got) else got, new_desc, picked)
+            print(T.hint("Next: 3 or cd 3 goes there | show 3 | print | move/delete"))
+        else:
+            self.remember(new_desc, picked)
+            if desc.startswith(self.MEM_DESC):
+                print(T.hint("Next: 1 or cd 1 goes to its folder | open 1 | show 1 | hash 1"))
+            else:
+                print(T.hint("Next: open 1 | show 1 | print | mem add 1 | move/delete"))
+        self._view_render = None
 
     # --- 1.12.1: view codes and goto (Chokepoint Labs) ---
     CHANGE_WORDS = ("delete", "move", "restore")
@@ -4427,7 +4629,7 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
         self._ls_view(arg)
 
     def _ls_view(self, arg):
-        n = int(arg) if arg.strip().isdigit() else 25
+        n = self._cap(int(arg) if arg.strip().isdigit() else 25)
         self._view_render = ("ls", arg)
         kids = sorted(self.cur.children.values(), key=lambda k: k.size, reverse=True)
         self._set_nav(kids[:n], 'ls %s' % self.cur.path(), [('folder', k.size, k.newest, k.path()) for k in kids[:n]])
@@ -4540,8 +4742,8 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
                  cd ..,2    up one level, then into #2;   '..' up;  home (or / ~) = scan root
                  1.12: a number or a path typed on its own works too:  3   ..   D:\\Photos"""
         a = arg.strip().strip('"')
-        if a.isdigit() and self.last_rows[0] == self.MEM_DESC and child_ci(self.cur, a) is None:
-            return self._mem_cd(a)
+        if a.isdigit() and (self.last_rows[0] or "").startswith(self.MEM_DESC) and child_ci(self.cur, a) is None:
+            return self._mem_row_cd(a)
         if DIVE_RE.match(a) and child_ci(self.cur, a) is None and ("," in a or " " in a):
             return self._dive(a)
         target = self._go(a)
@@ -4600,8 +4802,8 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
             levels = max(1, s.count(".."))
             return self.do_up(str(levels)) or True
         if s.isdigit():
-            if self.last_rows[0] == self.MEM_DESC:
-                return self._mem_cd(s) or True
+            if (self.last_rows[0] or "").startswith(self.MEM_DESC):
+                return self._mem_row_cd(s) or True
             if self.last_list and self.nav_desc and self.last_rows[0] == self.nav_desc:
                 if not 1 <= int(s) <= len(self.last_list):
                     print("There is no folder %s in the list on screen (1-%d)." % (s, len(self.last_list)))
@@ -4719,6 +4921,26 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
 
     do_colors = do_colours
 
+    def help_limit(self):
+        print("""limit [t|b] [s|a|d|n|f|p] [number]   on ANY list command, anywhere on the line (1.12.5)
+   t = top (default)   b = bottom
+   s = size            a = age (top = oldest)   d = date (top = newest)
+   n = name (A-Z)      f = file count            p = path
+   number = how many rows (leave it out for all of them, re-sorted)
+ Examples:
+   inactive 2y limit t s 15    the 15 biggest folders untouched for 2 years
+   inactive 2y limit b s 10    the 10 smallest
+   inactive 2y limit t a 5     the 5 that have been untouched longest
+   inactive 6m limit b a 10    the 10 most recently touched of them
+   ls limit 5                  the first 5 of ls (its own order)
+   scour backup limit t f 10   the 10 matches holding the most files
+   dupes all limit t s 3       the 3 groups that free the most space (whole groups)
+   mem limit t d 5             the 5 newest remembered files
+ The words can be in any order (limit 15 s t), and limit can be anywhere: inactive limit t s 15 2y.
+ Long words work too: top, bottom, size, age, date, name, files, path.
+ The picked rows are numbered 1, 2, 3 ... so 3, open 3, delete 1-5 use the new numbers.
+ The line under the list says what was cut: showing 15 of 212. tree is not cut (use tree levels).""")
+
     def do_xtree(self, arg):
         """xtree        leave the tree view: back to the normal size list (ls) for this folder; cd, up, home and
                  numbers show the size list again (1.12.2, Chokepoint Labs). Same as ls."""
@@ -4833,7 +5055,7 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
 
     def do_top(self, arg):
         """top [n]      largest files under current folder (default 30)"""
-        n = int(arg) if arg.strip().isdigit() else 30
+        n = self._cap(int(arg) if arg.strip().isdigit() else 30)
         rows = heapq.nlargest(n, self._big_here())
         self.remember('top %d in %s' % (n, self.cur.path()), [('file', a, b, c) for a, b, c in rows])
         if not rows:
@@ -4852,7 +5074,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if secs is None:
             print("old takes an age: 2 (years), 18m (months), 90d - e.g.  old 6m")
             return
-        n = int(a[1]) if len(a) > 1 and a[1].isdigit() else 30
+        n = self._cap(int(a[1]) if len(a) > 1 and a[1].isdigit() else 30)
         cutoff = time.time() - secs
         old = [b for b in self._big_here() if b[1] < cutoff]
         rows = heapq.nlargest(n, old)
@@ -4974,7 +5196,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
 
     def do_diff(self, arg):
         """diff [n]     compare with the previous scan of this drive: what grew or shrank here"""
-        n = int(arg) if arg.strip().isdigit() else 20
+        n = self._cap(int(arg) if arg.strip().isdigit() else 20)
         if self.prev is None:
             pp = prev_path(self.cache_file) if self.cache_file else None
             if not pp or not os.path.exists(pp):
@@ -5549,7 +5771,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             rows.sort(key=lambda r: os.path.basename(r[2]).lower())
         else:
             rows.sort(reverse=True)
-        shown = rows[:n]
+        shown = rows[:self._cap(n)]
         for i, (sz, mt, p) in enumerate(shown, 1):
             k = media_kind(p)
             col = C["c"] if k == "video" else C["g"] if k == "audio" else C["y"]
@@ -5834,6 +6056,19 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         print("%sCheck them all:  mem check  (here)  |  mem check in all  |  mem check in D:\\Backup%s" % (C["d"], C["x"]))
 
     MEM_DESC = "mem (remembered files)"
+
+    def _mem_row_cd(self, text):
+        """A number on the mem list on screen (also a limited one): the folder of that row's file."""
+        rows = self.last_rows[1]
+        if not 1 <= int(text) <= len(rows):
+            print("There is no row %s in the mem list on screen (1-%d)." % (text, len(rows)))
+            return
+        items = self._mem_load()
+        p = rows[int(text) - 1][3]
+        for i, it in enumerate(items, 1):
+            if os.path.normcase(it["path"]) == os.path.normcase(p):
+                return self._mem_cd(str(i))
+        print("That file is no longer in memory (mem lists what is).")
 
     def _mem_cd(self, text):
         """1.12.3 (Chokepoint Labs): go inside dsize to the folder holding a remembered file."""
@@ -6155,7 +6390,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             rows.sort(key=lambda r: os.path.basename(r[2]).lower())
         else:
             rows.sort(reverse=True)
-        shown = rows[:n]
+        shown = rows[:self._cap(n)]
         for i, (sz, mt, p) in enumerate(shown, 1):
             print("%s  %s%-5s%s %s %s  %s" % (T.num(i, 4), C["c"], doc_kind(p), C["x"], T.size(hs(sz)), T.date(fd(mt)), p))
             if details or mfilters:
@@ -6846,8 +7081,26 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         back = sum(g["size"] * (len(g["files"]) - 1) for g in groups)
         print("  %s %d group%s of identical files in %s%s%s could be freed%s%s" % (
             T.mark("done"), len(groups), "" if len(groups) == 1 else "s", where, dot, T.c("value", hs(back)), dot, took))
+        found_groups = len(groups)
+        spec = self._limit
+        if spec and groups:                  # 1.12.5: limit picks whole groups
+            key = spec.get("key")
+            now = time.time()
+            kf = {"size": lambda g: g["size"] * (len(g["files"]) - 1), "age": lambda g: now - max(f[2] for f in g["files"]),
+                  "date": lambda g: max(f[2] for f in g["files"]), "files": lambda g: len(g["files"]),
+                  "name": lambda g: os.path.basename(g["files"][0][0]).lower(),
+                  "path": lambda g: g["files"][0][0].lower()}.get(key)
+            if kf:
+                groups.sort(key=kf, reverse=(key in ("size", "age", "date", "files")) == (spec["side"] == "top"))
+            elif spec["side"] == "bottom":
+                groups.reverse()
+            groups = groups[:spec.get("n") or len(groups)]
+            limit = len(groups)
         self.dupes = {"groups": groups, "desc": "dupes in %s" % scope.path(), "shown": limit}
         self._dupes_print()
+        if spec:
+            print(T.c("meta", "  showing %d of %d groups %s %s (space you'd get back = size)" % (
+                len(groups), found_groups, T.g("dot"), limit_words(spec))))
 
     def _dupes_print(self, only=None):
         d = self.dupes
@@ -7083,7 +7336,7 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         if parsed is None:
             return
         scope, min_b, limit = parsed
-        limit = limit or 30
+        limit = self._cap(limit or 30)
         try:
             files = self._files_in(scope, min_b, "listing files")
         except KeyboardInterrupt:
@@ -7537,6 +7790,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sDisk    %s  diskinfo [folder] | bench [quick|full] | bench history | threads [n|auto]"
               % (C["b"], C["x"]))
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
+        print("%sLimit   %s  add  limit [t|b] [s|a|d|n|f] [n]  to any list: ls limit t s 10 | inactive 2y limit b a 5"
+              " (help limit)" % (C["b"], C["x"]))
         print("%sColours %s  colours (what each number colour means: list numbers, groups, view codes, sizes, counts, dates)"
               % (C["b"], C["x"]))
         print("%sLook    %s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"

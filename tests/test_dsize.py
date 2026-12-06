@@ -1831,3 +1831,94 @@ class TestMemCd(Base):
         os.remove(self.big1)
         shutil.rmtree(os.path.join(self.root, "a"))
         self.assertIn("is gone", self.run_cmd(b, "mem cd 1"))
+
+
+# ---------- 1.12.5: one limit switch for every list ----------
+class TestLimit(Base):
+    def test_parse(self):
+        P = dsize.parse_limit
+        self.assertEqual(P("inactive 2y limit t s 15"), ("inactive 2y", {"side": "top", "key": "size", "n": 15}, None))
+        self.assertEqual(P("inactive 6m limit b a 10")[1], {"side": "bottom", "key": "age", "n": 10})
+        self.assertEqual(P("inactive limit 15 s b 2y"), ("inactive 2y", {"side": "bottom", "key": "size", "n": 15}, None))
+        self.assertEqual(P("ls limit 5")[1], {"side": "top", "n": 5})
+        self.assertEqual(P("ls lim top size")[1], {"side": "top", "key": "size"})
+        self.assertEqual(P("scour tax 2023 limit t f 3"), ("scour tax 2023", {"side": "top", "key": "files", "n": 3}, None))
+        self.assertEqual(P("ls"), ("ls", None, None))
+        self.assertIsNotNone(P("ls limit")[2])
+        self.assertEqual(dsize.limit_words({"side": "top", "key": "size", "n": 15}), "top 15 by size (biggest)")
+        self.assertEqual(dsize.limit_words({"side": "bottom", "key": "age", "n": 10}), "bottom 10 by age (newest)")
+
+    def setUp(self):
+        Base.setUp(self)
+        for i, (sz, ago) in enumerate([(5000, 400), (3000, 900), (9000, 100), (1000, 700)]):
+            p = write(os.path.join(self.root, "old", "f%d" % i, "x.bin"), sz)
+            age(p, ago * 86400)
+
+    def names(self, b):
+        return [os.path.basename(r[3].rstrip(os.sep)) for r in b.last_rows[1]]
+
+    def test_inactive_variations(self):
+        b = self.browser()
+        self.run_cmd(b, "cd old")
+        out = self.run_cmd(b, "inactive 30d limit t s 2")
+        self.assertEqual(self.names(b), ["f2", "f0"])
+        self.assertIn("showing 2 of 4", out)
+        self.assertIn("top 2 by size (biggest)", out)
+        self.run_cmd(b, "inactive 30d limit b s 1")
+        self.assertEqual(self.names(b), ["f3"])
+        self.run_cmd(b, "inactive 30d limit t a 2")
+        self.assertEqual(self.names(b), ["f1", "f3"])
+        self.run_cmd(b, "inactive 30d limit b a 3")
+        self.assertEqual(self.names(b), ["f2", "f0", "f3"])
+        self.run_cmd(b, "inactive limit t s 1 30d")             # any order
+        self.assertEqual(self.names(b), ["f2"])
+        code = b.view_code
+        self.assertIsNotNone(code)
+        self.run_cmd(b, "1")                                     # numbers follow the limited list
+        self.assertEqual(b.cur.name, "f2")
+        self.run_cmd(b, "goto " + code)
+        self.assertEqual(self.names(b), ["f2"])
+        self.assertIn("limit t s 1", b.views[code]["line"])
+
+    def test_other_lists_and_refusals(self):
+        b = self.browser()
+        self.run_cmd(b, "ls limit b s 2")
+        self.assertEqual(len(b.last_rows[1]), 2)
+        self.assertEqual(b.last_rows[1][0][1], min(k.size for k in b.top_node.children.values()))
+        out = self.run_cmd(b, "ls limit 1")
+        self.assertIn("own order", out)
+        self.run_cmd(b, "top limit 1")
+        self.assertEqual(os.path.normcase(b.last_rows[1][0][3]), os.path.normcase(self.big1))
+        self.run_cmd(b, "top limit b s 1")
+        self.assertEqual(os.path.normcase(b.last_rows[1][0][3]), os.path.normcase(self.big2))
+        self.run_cmd(b, "scour f limit t n 2")
+        self.assertEqual(self.names(b), ["f0", "f1"])
+        self.assertIn("isn't cut", self.run_cmd(b, "tree limit 3"))
+        self.assertIn("works on lists", self.run_cmd(b, "delete 1 limit 3"))
+        self.assertIn("limit needs", self.run_cmd(b, "ls limit"))
+        self.assertIn("made no numbered list", self.run_cmd(b, "info limit 3"))
+        self.assertIn("inactive 2y limit t s 15", self.run_cmd(b, "help limit"))
+
+    def test_dupes_whole_groups(self):
+        for g, n in ((0, 2), (1, 3)):
+            data = os.urandom(MB + g)
+            for c in range(n):
+                p = write(os.path.join(self.root, "dd", "g%d_%d.bin" % (g, c)), 0)
+                with open(p, "wb") as f:
+                    f.write(data)
+        b = self.browser()
+        out = self.run_cmd(b, "dupes all limit t f 1")
+        self.assertEqual(len(b.dupes["groups"]), 1)
+        self.assertEqual(len(b.dupes["groups"][0]["files"]), 3)
+        self.assertIn("showing 1 of 2 groups", out)
+        self.assertIn("2 groups of identical files", out)
+
+    def test_mem_limited_numbers(self):
+        b = self.browser()
+        self.run_cmd(b, "mem add \"%s\"" % self.big1)
+        self.run_cmd(b, "mem add \"%s\"" % os.path.join(self.root, "old", "f2", "x.bin"))
+        self.run_cmd(b, "mem limit t s 1")                       # sizes: big1 12 MB > 9000 B
+        self.run_cmd(b, "mem limit b s 1")
+        self.assertEqual(self.names(b), ["x.bin"])
+        self.run_cmd(b, "1")
+        self.assertEqual(b.cur.name, "f2")

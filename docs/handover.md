@@ -1,9 +1,12 @@
-# dsize – project handover (v1.12.4, 2026-12-06)
+# dsize – project handover (v1.12.5, 2026-12-06)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.12.4.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.12.5.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.12.5 (limit on every list)
+- `parse_limit(line)` (module level; `LIMIT_SIDE`, `LIMIT_KEY`, `LIMIT_WORDS`, `limit_words`) strips `limit ...` anywhere in the line. `Browser.onecmd` -> `_limited(line, spec, cap)`: refuses change/one-item commands (`LIMIT_REFUSE`) and tree; sets `self._limit` (commands' `_cap(n)` then return every row: ls, top, old, diff, media, docs, similar); runs the command with stdout = `_Quiet` (keeps plain text back, lets progress lines through), then `_limit_render` sorts/cuts `last_rows`, prints the command's summary line + one numbered table (size, date, files for folders, path) + "showing x of y", and re-sets the list (`_set_nav` with the picked nodes for folder lists; desc gets " · limit t s 15"). dupes is not flattened: `do_dupes` sorts/cuts whole groups when `self._limit`. Mem rows: `_mem_row_cd` maps a (limited) mem row back to its mem number. The view code stores the full line with the limit.
 
 ## New in 1.12.4 (readable view codes, colour legend)
 - `Theme.CODE_BADGE` = `\033[1;37;45m` (bright white on magenta, basic codes only) returned by `T.code("code")` at every colour level, so pyreadline3's prompt and the goto list look the same; `count` is now orange (16-colour `33`) because pink's 16-colour `35` was 2.6:1 on black. `do_colours`/`do_colors` prints `COLOUR_LEGEND`; help has a Colours line.
@@ -131,6 +134,7 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 - 1.11 Windows test 2026-12-05: all OK. bench_scan "TOTALS DIFFER" on C:\Users was the profile changing between runs (fixed wording in 1.12). Threads: NVMe best 1.44x at 4, Storage Spaces SSD 0.5x, USB no change -> local default stays 1.
 - 1.12 built 2026-12-05: find & clean + tree view + rescan-here. Windows test 2026-12-06: all OK (`docs/windows-retest-1.12-results.md`).
 - 1.12.1 built 2026-12-06: view codes + goto, 3-level tree, dupes keep rules, elapsed time. Windows test 2026-12-06: all OK (`docs/windows-retest-1.12.1-results.md`).
+- 1.12.5 built 2026-12-06: `limit` on every list (Chokepoint Labs). Windows test: `docs/windows-retest-1.12.5.md`.
 - 1.12.4 built 2026-12-06: view-code badge (prompt code was too dark and differed from the goto list on Chokepoint Labs' Windows Terminal), counts orange, `colours` legend. Windows test: `docs/windows-retest-1.12.4.md`.
 - 1.12.3 built 2026-12-06: mem list as the current list + `mem cd` (Chokepoint Labs, found during the 1.12.2 retest). Windows test: `docs/windows-retest-1.12.3.md` (with the 1.12.2 sheet).
 - 1.12.2 built 2026-12-06: Chokepoint Labs' three notes from that test (code colour, xtree, dupes group/row colours). Windows test: `docs/windows-retest-1.12.2.md`.

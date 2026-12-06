@@ -6,6 +6,27 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.12.5] - 2026-12-06
+
+Chokepoint Labs' request: "need common limiter for ANY lists", e.g. `inactive 2y limit t s 15`. Built on 1.12.4.
+
+### Added
+- **`limit [t|b] [s|a|d|n|f|p] [number]` works on every list command**, in one shared place (the command line is read before the command runs), not per command:
+  - `t` = top (the default), `b` = bottom.
+  - Sort key: `s` = size, `a` = age (top = oldest), `d` = date (top = newest), `n` = name (A-Z), `f` = file count, `p` = path. Without a key the list keeps its own order and `t`/`b` take its first or last rows.
+  - The number = how many rows; without it every row is kept, re-sorted.
+  - Chokepoint Labs' examples: `inactive 2y limit t s 15` (15 biggest), `inactive 2y limit b s 10` (10 smallest), `inactive 2y limit t a 5` (5 untouched longest), `inactive 6m limit b a 10` (10 most recently touched). Also `ls limit 5`, `ls limit b s 3`, `top limit b s 5`, `scour backup limit t f 10`, `empty all limit 20`, `offenders limit t s 5`, `ls files limit t d 10`, `mem limit t d 5`, `find *.iso limit t a 3`, `media video limit t s 10`.
+  - The words can be in any order (`limit 15 s t`) and the limit can be anywhere on the line (`inactive limit t s 15 2y`). Long words work too: `top`, `bottom`, `size`, `age`, `date`, `name`, `files`, `path`.
+  - The command's own summary line stays; then the picked rows are shown as one numbered list (size, date, file count for folders, full path), numbered 1, 2, 3 ..., and the line under it says what happened: `showing 15 of 212 · top 15 by size (biggest) · 197 left out`. Numbers, `3` on its own, `cd 3`, `open 3`, `delete 1-5`, `print` and `mem add` work on the picked rows; the list gets its own view code and `goto` brings it back (the code remembers the limit).
+  - `dupes` keeps groups whole: `dupes all limit t s 3` = the 3 groups that free the most space; `f` = groups with the most copies; `a`/`d` use each group's newest copy.
+  - Not cut: `tree` (it is a structure: use `tree levels` / `tree all`, or `ls limit ...`). Refused with a short message: delete, move, restore, goto, print, open, show, hash, match, `mem add/remove/cd`, `dupes keep/clean/move` (they act on a list rather than make one), so the typed delete/move confirmations are unchanged.
+  - `help limit` explains it; `help` has a Limit line.
+
+### Notes
+- Reading of Chokepoint Labs' letters confirmed against what the lists hold: every list row has a size and a date (newest file for folders), so `s` and `a` work everywhere; `t`/`b` = top/bottom. Extras added: `d` (date, the opposite direction of age, for "newest first"), `n` (name), `f` (file count, for folder lists), `p` (path), a plain `limit 15`. A short form `top 15` was not added because `top` is already a command.
+- A search word that is itself `limit` (e.g. `scour limit`) is read as the limit switch.
+- Tested on Linux with Python 3.9, 3.11, 3.12 and 3.13: 123 tests pass (4 skipped). New tests: parsing (Chokepoint Labs' four examples, any order, anywhere, plain number, long words, missing parts, help limit is not parsed); inactive top/bottom by size and age with the "showing x of y" line, a bare number goes into the picked folder, goto brings back the limited list; ls (bottom by size, own order), top (top and bottom), scour by name; dupes keeps whole groups and the header still counts every group; a limited mem list's numbers go to the right file's folder; tree, delete, a bare `limit` and a non-list command give clear messages. Checked in a pseudo-terminal: inactive, ls, offenders, ls files, empty, dupes, mem, tree with limit; progress lines still show while the list is held back.
+
 ## [1.12.4] - 2026-12-06
 
 Chokepoint Labs' 1.12.2/1.12.3 retest note with a screenshot: "goto code on main lines are too dark for black background, goto code list color and main line color differs". Built on 1.12.3.

@@ -1,8 +1,20 @@
-dsize 1.12.4 - portable disk auditor for Windows
+dsize 1.12.5 - portable disk auditor for Windows
 ================================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
+
+LIMIT ANY LIST (1.12.5, type  help limit)
+  Add  limit [t|b] [s|a|d|n|f|p] [number]  to any list command:
+    t = top (default)  b = bottom
+    s = size  a = age (top = oldest)  d = date (top = newest)
+    n = name  f = file count  p = path
+    inactive 2y limit t s 15   the 15 biggest folders untouched for 2 years
+    inactive 6m limit b a 10   the 10 most recently touched of them
+    ls limit 5                 the first 5 of ls
+    dupes all limit t s 3      the 3 groups that free the most (whole groups)
+  Any order, anywhere on the line. The picked rows are numbered 1, 2, 3 ...
+  and the line under them says  showing 15 of 212.
 
 COLOURS FOR NUMBERS (type  colours  inside dsize to see them)
   Each kind of number has one colour, everywhere in dsize:
