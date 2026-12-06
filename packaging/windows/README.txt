@@ -1,14 +1,21 @@
-dsize 1.12.3 - portable disk auditor for Windows
+dsize 1.12.4 - portable disk auditor for Windows
 ================================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
 
-COLOURS FOR NUMBERS (1.12.2)
-  List numbers sky blue, group numbers yellow, view codes violet, sizes mint,
-  file counts pink, dates periwinkle - in every list, and the same colours
-  for the numbers in the "Next:" hints and in help. plain on (or --plain)
-  turns all colour off.
+COLOURS FOR NUMBERS (type  colours  inside dsize to see them)
+  Each kind of number has one colour, everywhere in dsize:
+    list row numbers   sky blue      the numbers you type: 7, open 7, delete 1-5
+    group numbers      yellow        dupes/similar groups: dupes clean 2
+    view codes         white on purple badge   prompt and goto list: goto ngq
+    sizes              mint          every size column
+    file counts        orange        how many files a folder holds
+    dates              periwinkle    newest file / last changed
+  The "Next:" hints and help show their numbers in the same colours.
+  In ls, big folders also get a yellow (over 5%) or red (over 25%) share,
+  bar and name. plain on (or --plain) turns all colour off; NO_COLOR and
+  output to a file are plain too.
 
 START
   Double-click dsize-admin.cmd   run as Administrator (most complete scan)
@@ -122,7 +129,7 @@ Inside dsize type  help . Main commands:
                          in the prompt:  C:\dsize-test [113.6 MB] (f7b) >
                          goto f7b brings that list back with its numbers working.
                          goto on its own lists the recent codes. Codes are
-                         violet so they stand out.
+                         a white-on-purple badge so they stand out.
 
 FIND AND CLEAN (new in 1.12)
   scour tax              folders whose NAME contains "tax", in the whole scan
