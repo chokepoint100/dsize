@@ -11,6 +11,7 @@ import csv
 import glob
 import importlib.util
 import io
+import collections
 import os
 import random
 import re
@@ -2984,3 +2985,20 @@ class TestDee1141(Base):
             self.assertIn("aboard", out.getvalue())
         finally:
             dsize.T.animate, dsize.T.faces, dsize.T.unicode = saved
+
+
+class TestInfoPercent1142(Base):
+    def test_pct_text(self):
+        self.assertEqual(dsize.pct_text(677 * MB, 476 * 1024 * MB), "0.1%")
+        self.assertEqual(dsize.pct_text(1, 10 ** 9), "<0.1%")
+        self.assertEqual(dsize.pct_text(435, 476), "91%")
+        self.assertEqual(dsize.pct_text(34, 1000), "3.4%")
+        self.assertEqual(dsize.pct_text(0, 10), "0%")
+
+    def test_info_shows_percent(self):
+        b = self.browser()
+        b.sc.disk = collections.namedtuple("D", "total used free")(1000 * MB, 100 * MB, 900 * MB)
+        b.sc.target = b.sc.scanned_bytes + 5 * MB
+        out = self.run_cmd(b, "info")
+        self.assertRegex(out, r"Scanned: .* \(\d+(\.\d)?% of the drive\)")
+        self.assertIn("Unaccounted: 5.0 MB (0.5% of the drive) - hidden", out)
