@@ -12,6 +12,7 @@ import glob
 import importlib.util
 import io
 import os
+import random
 import re
 import shutil
 import stat
@@ -2396,10 +2397,10 @@ class TestGather113(Base):
         dest = os.path.join(self.tmp, "Trip")
         write(os.path.join(dest, "big1.bin"), text="other content")
         self.mem_add(b, self.big1)
-        out = self.run_cmd(b, 'collect mem to "%s"' % dest, "n")
+        out = self.run_cmd(b, 'collect mem to "%s" flat' % dest, "n")
         self.assertIn("Cancelled", out)
         self.assertFalse(os.path.exists(os.path.join(dest, "big1 (2).bin")))
-        out = self.run_cmd(b, 'collect mem to "%s"' % dest, "y")
+        out = self.run_cmd(b, 'collect mem to "%s" flat' % dest, "y")
         self.assertTrue(os.path.exists(os.path.join(dest, "big1 (2).bin")))
         with open(os.path.join(dest, "big1.bin")) as f:
             self.assertEqual(f.read(), "other content")                         # never overwritten
@@ -2409,7 +2410,7 @@ class TestGather113(Base):
         self.run_cmd(b, "ls")
         n = self.ls_index(b, "b")
         dest = os.path.join(self.tmp, "Gathered")
-        out = self.run_cmd(b, "collect %d to %s" % (n, dest), "y")
+        out = self.run_cmd(b, "collect %d to %s flat" % (n, dest), "y")
         self.assertTrue(os.path.exists(os.path.join(dest, "b", "deep", "y.bin")))
         self.run_cmd(b, "ls")
         out = self.run_cmd(b, "collect %d to %s" % (n, os.path.join(self.folder_b, "inner")), "y")
@@ -2442,10 +2443,10 @@ class TestGather113(Base):
         b = self.browser()
         self.mem_add(b, self.big2)
         dest = os.path.join(self.tmp, "Moved")
-        out = self.run_cmd(b, "mem move to %s" % dest, "y")                    # y is not the phrase
+        out = self.run_cmd(b, "mem move to %s flat" % dest, "y")                    # y is not the phrase
         self.assertIn("MOVE 1", out)
         self.assertTrue(os.path.exists(self.big2))
-        out = self.run_cmd(b, "mem move to %s" % dest, "MOVE 1")
+        out = self.run_cmd(b, "mem move to %s flat" % dest, "MOVE 1")
         self.assertFalse(os.path.exists(self.big2))
         moved = os.path.join(dest, "big2.bin")
         self.assertTrue(os.path.exists(moved))
@@ -2759,3 +2760,227 @@ class TestRecycleBin114(Base):
         self.assertTrue(os.path.exists(os.path.join(self.root, "f4.txt")))
         self.assertIn("bin restore", dsize._ANSI_RE.sub("", self.run_cmd(b, "help")))
         self.assertIn("bin flush [C:]", dsize._ANSI_RE.sub("", self.run_cmd(b, "help adv")))
+
+
+# ---------- 1.14.1: folders + labels in mem, layout, keep ----------
+class TestKeep1141(Base):
+    def mem_add(self, b, *paths):
+        for p in paths:
+            self.run_cmd(b, 'mem add "%s"' % p)
+
+    def test_layout_templates(self):
+        self.assertEqual(dsize.layout_template("type"), "{type}")
+        self.assertEqual(dsize.layout_template("flat"), "")
+        self.assertEqual(dsize.layout_template("{type}\\{yyyy}"), "{type}/{yyyy}")
+        self.assertIsNone(dsize.layout_template("{nope}"))
+        self.assertIsNone(dsize.layout_template("whatever"))
+        mt = time.mktime((2024, 7, 9, 12, 0, 0, 0, 0, -1))
+        p = os.path.join(self.root, "Holiday", "a.jpg")
+        self.assertEqual(dsize.layout_subfolder("{source}", "file", p, mt), "Holiday")
+        self.assertEqual(dsize.layout_subfolder("{type}/{yyyy}-{mm}", "file", p, mt), os.path.join("Images", "2024-07"))
+        self.assertEqual(dsize.layout_subfolder("{type}", "folder", p, mt), "Folders")
+        self.assertEqual(dsize.layout_subfolder("{label}", "file", p, mt, "trip"), "trip")
+        self.assertEqual(dsize.layout_subfolder("", "file", p, mt), "")
+        self.assertEqual(dsize.layout_subfolder("{ext}", "file", os.path.join(self.root, "x", "a:b.PDF"), mt), "pdf")
+        self.assertEqual(dsize._safe_part("CON"), "_CON")
+        self.assertEqual(dsize._safe_part('a<b>'), "a_b_")
+
+    def test_mem_holds_folders(self):
+        b = self.browser()
+        self.mem_add(b, self.folder_b, self.big1)
+        items = b._mem_load()
+        self.assertEqual([i["type"] for i in items], ["folder", "file"])
+        self.assertEqual(items[0]["size"], 3000)
+        self.assertEqual(items[0]["files"], 2)
+        out = self.run_cmd(b, "mem")
+        self.assertIn("folder 2", out)
+        out = self.run_cmd(b, 'mem add "%s"' % self.folder_b)
+        self.assertIn("already in memory", out)
+        self.run_cmd(b, "mem cd 1")
+        self.assertEqual(os.path.normcase(b.cur.path()), os.path.normcase(self.folder_b))
+        out = self.run_cmd(b, "hash mem")
+        self.assertIn("Left out 1 remembered folder", out)
+        out = self.run_cmd(b, "mem trace")
+        self.assertIn("folder in place", out)
+        out = self.run_cmd(b, "mem check in all")
+        self.assertIn("1 remembered folder(s) left out", out)
+
+    def test_mem_add_from_list_takes_folders(self):
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        n = self.ls_index(b, "b")
+        self.run_cmd(b, "mem add %d" % n)
+        self.assertEqual(b._mem_load()[0]["type"], "folder")
+
+    def test_labels_and_filters(self):
+        b = self.browser()
+        self.mem_add(b, self.big1, self.big2, self.folder_b)
+        self.run_cmd(b, "mem label 1 3 keep")
+        self.run_cmd(b, "mem label 2 maybe")
+        out = self.run_cmd(b, "mem @keep")
+        self.assertIn("big1.bin", out)
+        self.assertNotIn("big2.bin", out)
+        self.assertIn("@keep", out)
+        rows = b._mem_rows("@keep")
+        self.assertEqual(b.mem_idx, [1, 3])
+        self.assertEqual(len(rows), 2)
+        b._mem_rows("@maybe 1")
+        self.assertEqual(b.mem_idx, [1, 2])
+        out = self.run_cmd(b, "mem @nothing")
+        self.assertIn("Nothing in mem is labelled @nothing", out)
+        self.run_cmd(b, "mem label 2 -")
+        self.assertNotIn("label", b._mem_load()[1])
+        self.run_cmd(b, "mem remove @keep")
+        self.assertEqual([os.path.basename(i["path"]) for i in b._mem_load()], ["big2.bin"])
+        out = self.run_cmd(b, "mem label 1 not/ok")
+        self.assertIn("one word", out)
+
+    def test_collect_default_by_source_and_by_type(self):
+        b = self.browser()
+        self.mem_add(b, self.big1)
+        dest = os.path.join(self.tmp, "G")
+        out = self.run_cmd(b, "collect mem to %s" % dest, "y")
+        self.assertTrue(os.path.exists(os.path.join(dest, "a", "big1.bin")))
+        self.assertIn("by source", out)
+        self.run_cmd(b, "collect mem to %s by type" % dest, "y")
+        self.assertTrue(os.path.exists(os.path.join(dest, "Other", "big1.bin")))
+        self.run_cmd(b, 'collect mem to %s layout "{drive}/{source}"' % dest, "y")
+        self.assertEqual(len(glob.glob(os.path.join(dest, "*", "a", "big1.bin"))), 1)
+        out = self.run_cmd(b, "collect mem to %s by colour" % dest, "y")
+        self.assertIn("Not a layout", out)
+
+    def test_label_layout_and_default_setting(self):
+        b = self.browser()
+        self.mem_add(b, self.big1)
+        self.run_cmd(b, "mem label 1 trip")
+        out = self.run_cmd(b, "layout label")
+        self.assertIn("Default layout is now", out)
+        self.assertEqual(dsize.load_settings()["layout"], "label")
+        dest = os.path.join(self.tmp, "L")
+        self.run_cmd(b, "collect mem to %s" % dest, "y")
+        self.assertTrue(os.path.exists(os.path.join(dest, "trip", "big1.bin")))
+        self.run_cmd(b, "layout reset")
+        self.assertNotIn("layout", dsize.load_settings())
+        out = self.run_cmd(b, "layout")
+        self.assertIn("by source", out)
+
+    def test_mem_paste_stays_flat(self):
+        b = self.browser()
+        self.mem_add(b, self.big1)
+        self.run_cmd(b, "cd b")
+        self.run_cmd(b, "mem paste", "y")
+        self.assertTrue(os.path.exists(os.path.join(self.folder_b, "big1.bin")))
+
+    def test_keep_copies_checks_removes_and_repoints(self):
+        b = self.browser()
+        self.mem_add(b, self.big1, self.big2, self.folder_b)
+        self.run_cmd(b, "mem label 1 3 keep")
+        dest = os.path.join(self.tmp, "Managed")
+        out = self.run_cmd(b, "mem keep @keep to %s" % dest, "KEEP 2")      # no Recycle Bin here: PERMANENTLY
+        self.assertIn("KEEP 2 PERMANENTLY", out)
+        self.assertIn("Cancelled", out)
+        self.assertTrue(os.path.exists(self.big1))
+        out = self.run_cmd(b, "mem keep @keep to %s" % dest, "KEEP 2 PERMANENTLY")
+        self.assertIn("2 of 2 kept", out)
+        self.assertFalse(os.path.exists(self.big1))
+        self.assertFalse(os.path.exists(self.folder_b))
+        self.assertTrue(os.path.exists(self.big2))                          # not labelled keep: untouched
+        kept = os.path.join(dest, "a", "big1.bin")
+        self.assertTrue(os.path.exists(os.path.join(dest, "disk", "b", "deep", "y.bin")))
+        items = b._mem_load()
+        self.assertEqual(items[0]["path"], kept)                            # mem points at the kept copy
+        self.assertEqual(items[0]["origin"], os.path.dirname(self.big1))    # and still knows where it came from
+        self.assertEqual(items[0]["label"], "keep")
+        with open(sorted(glob.glob(os.path.join(self.data, "dsize", "collect_*.csv")))[-1], encoding="utf-8-sig") as f:
+            self.assertEqual([r["result"] for r in csv.DictReader(f)], ["kept", "kept"])
+        self.assertEqual(dsize.load_settings()["keep_to"], dest)
+
+    def test_keep_failed_copy_leaves_original(self):
+        b = self.browser()
+        self.mem_add(b, self.big1)
+        dest = os.path.join(self.tmp, "M")
+
+        def bad(*a, **k):
+            raise dsize.CopyFailed("read-back did not match")
+        with mock.patch.object(dsize, "copy_verified", bad):
+            out = self.run_cmd(b, "keep mem to %s" % dest, "KEEP 1 PERMANENTLY")
+        self.assertIn("FAILED", out)
+        self.assertTrue(os.path.exists(self.big1))
+        self.assertEqual(b._mem_load()[0]["path"], self.big1)
+
+    def test_keep_same_content_already_there(self):
+        b = self.browser()
+        self.mem_add(b, self.big1)
+        dest = os.path.join(self.tmp, "M")
+        os.makedirs(os.path.join(dest, "a"))
+        shutil.copy2(self.big1, os.path.join(dest, "a", "big1.bin"))
+        out = self.run_cmd(b, "keep mem to %s" % dest, "KEEP 1 PERMANENTLY")
+        self.assertIn("1 of 1 kept", out)
+        self.assertFalse(os.path.exists(self.big1))
+        self.assertFalse(os.path.exists(os.path.join(dest, "a", "big1 (2).bin")))
+
+    def test_keep_from_list_uses_last_folder_and_refuses_fast(self):
+        b = self.browser()
+        out = self.run_cmd(b, "keep 1")
+        self.assertIn("Say where", out)
+        out = self.run_cmd(b, "keep mem to %s fast" % self.tmp)
+        self.assertIn("keep always copies", out)
+        dsize.save_setting("keep_to", os.path.join(self.tmp, "K"))
+        self.run_cmd(b, "ls")
+        self.run_cmd(b, "cd a")
+        self.run_cmd(b, "ls files")
+        out = self.run_cmd(b, "keep 1 flat", "KEEP 1 PERMANENTLY")
+        self.assertIn("1 of 1 kept", out)
+        self.assertEqual(len(os.listdir(os.path.join(self.tmp, "K"))), 1)
+
+    def test_keep_is_a_change_command_and_layout_a_setting(self):
+        self.assertEqual(dsize.CMD_FAMILY["keep"], "change")
+        self.assertEqual(dsize.CMD_FAMILY["layout"], "settings")
+
+    def test_no_treesize_left(self):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for name in ("dsize.py", "README.md", os.path.join("docs", "handover.md"),
+                     os.path.join("packaging", "windows", "README.txt")):
+            with open(os.path.join(here, name), encoding="utf-8") as f:
+                self.assertNotIn("treesize", f.read().lower(), name)
+
+
+class TestDee1141(Base):
+    def test_whois(self):
+        b = self.browser()
+        out = self.run_cmd(b, "whois dee")
+        self.assertIn("Chokepoint Labs", out)
+        self.assertNotIn("Unknown command", out)
+        self.assertIn("Unknown command", self.run_cmd(b, "whois bob"))
+
+    def test_help_dee_plain_and_help_still_works(self):
+        b = self.browser()
+        out = self.run_cmd(b, "help dee")
+        self.assertIn("safe and dry", out)
+        self.assertIn("collect", self.run_cmd(b, "help collect"))
+        for text in (self.run_cmd(b, "help"), self.run_cmd(b, "help adv")):
+            self.assertIsNone(re.search(r"\bdee\b|whois", dsize._ANSI_RE.sub("", text).lower()))
+        self.assertNotIn("dee", [n[3:] for n in b.get_names() if n.startswith("do_")])
+
+    def test_rescue_runs_and_ends_safe(self):
+        saved = (dsize.T.animate, dsize.T.faces, dsize.T.unicode)
+        dsize.T.animate, dsize.T.faces = True, True
+        try:
+            for uni in (True, False):
+                dsize.T.unicode = uni
+                for n in (0, 10, 22):
+                    c = [0]
+
+                    def key():
+                        c[0] += 1
+                        return "x" if c[0] == n + 1 else ""
+                    out = io.StringIO()
+                    r = dsize.dee_rescue(key=key, sleep=lambda s: None, out=out, rng=random.Random(1))
+                    self.assertIn(r, ("caught", "wave"))
+                    self.assertIn("aboard", out.getvalue())
+                    self.assertTrue(out.getvalue().endswith("\033[?25h"))       # cursor back
+            out = io.StringIO()
+            self.assertEqual(dsize.dee_rescue(key=lambda: "q", sleep=lambda s: None, out=out), "skipped")
+            self.assertIn("aboard", out.getvalue())
+        finally:
+            dsize.T.animate, dsize.T.faces, dsize.T.unicode = saved

@@ -6,6 +6,49 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.14.1] - 2026-12-06
+
+Chokepoint Labs' review-and-keep workflow: gather files and folders into mem over time, review and label them, then keep the chosen ones in one managed folder, organised into sub-folders, and clear the originals away. Also his request to drop the "TreeSize" wording. Built on 1.14 (not yet tested on Windows); the 1.13.1 colour rule applies to all new text.
+
+### Added
+- **Folders in mem.** `mem add` now takes folders too: numbers from any list (folders were left out before), a folder path, or `mem add here`. A folder entry keeps its size, newest date and file count; the mem list shows `folder <n files>` where files show their fingerprint. `mem cd` on a folder goes into it. `mem trace` says "folder in place" or "folder missing". `mem check` and `hash mem` work on the files and say how many folders they left out.
+- **Labels in mem.** `mem label <#s> <word>` (one word, e.g. keep, maybe, trip-2024); `mem label 3 -` takes it off. Labels show in the mem list as `@keep`.
+  - `mem @keep` shows only items with that label. The numbers stay the mem numbers, so `show 3` still means mem 3.
+  - `@label` works wherever mem takes numbers, mixed with numbers: `mem keep @keep`, `collect mem @maybe`, `mem remove @junk`, `delete mem @junk 4`, `mem trace @keep`. `@none` picks the items without a label.
+- **`keep`: the one-step tidy-up.** `keep <mem [#s|@label] | #s> [to <folder>] [by <rule> | flat]`, also `mem keep ...`.
+  - It copies each item into the folder, reads every copy back and compares SHA-256 (mem files also against their fingerprint from `mem add`). Only then does it send the original to the Recycle Bin.
+  - If the same content is already at the destination, it counts as kept and the original goes. A different file with the same name arrives as `name (2)`. Nothing is ever overwritten. If a copy fails, the original stays where it is.
+  - The confirmation lists every item with where it will land (`-> Images\a.jpg`). Type `KEEP n` to go ahead. The phrase grows the same way as delete and move: `READ-ONLY`, `EVERYWHERE` (cloud-synced) and `PERMANENTLY` (a drive without a Recycle Bin). Protected folders are refused, and items changed since the scan or since `mem add` are left out.
+  - mem then points at the kept copies. Labels and the "came from" place are kept, so `mem trace` still shows the origin.
+  - The folder is remembered: next time `keep mem @keep` without `to` goes to the same place.
+  - `bin restore` brings an original back. The manifest is `collect_<stamp>.csv` with result `kept`.
+  - The move variant is still `collect move mem to <folder>` (typed MOVE phrase, `restore` undoes it). It now uses the same layouts.
+- **Sub-folder layout for collect and keep.**
+  - The default is now **by source folder**: `D:\Managed\Holiday\a.jpg`. Other rules for one run: `by type` (Images, Videos, Audio, Documents, Archives, Programs, Folders, Other), `by date` (yyyy-mm of the file date), `by year`, `by day`, `by drive`, `by label` (the mem label), `by ext`, `tree` (the full original path) and `flat` (everything side by side, as in 1.13).
+  - Your own template: `by {type}/{yyyy}` or `layout "{drive}/{source}"`. Fields: `{source} {type} {yyyy} {mm} {dd} {drive} {label} {ext} {path}`, and `/` makes sub-folders. Names are made safe for Windows.
+  - **`layout`** shows or sets the remembered default (`layout type`, `layout {type}/{yyyy}`, `layout flat`, `layout reset`).
+  - `mem paste` into the folder you are in stays flat unless you give a layout.
+- Help: a Keep line in plain `help`; mem label/@/keep, `keep` and `layout` lines in `help adv`; `help keep`, `help layout`.
+
+### Changed
+- **No more "TreeSize" anywhere (Chokepoint Labs).** dsize describes itself as a "disk space auditor" in help, `help adv`, `--help`, the source header, the README and the handover notes. The CHANGELOG history below is left as written.
+- `collect ... to <folder>` without `flat` now sorts into sub-folders by source folder (was flat). Add `flat` for the 1.13 behaviour.
+- The mem list header counts items and folders ("3 items in memory, ... (1 folder)").
+
+### Notes
+- Tested on Linux with Python 3.11, 3.12 and 3.13: 188 tests pass (4 skipped). New tests (TestKeep1141) cover:
+  - layout templates and safe names
+  - folders in mem (add, list, cd, trace, check, hash)
+  - labels, @filters and mixing them with numbers
+  - collect by source, type, template and label, and the remembered default
+  - `mem paste` staying flat
+  - keep: wrong phrase cancels; kept items leave unlabelled ones alone; mem repointed with origin and label kept; a failed copy leaves the original; "already there" counts as kept without a `(2)`; the remembered keep folder
+  - `fast` refused for keep
+  - CMD_FAMILY entries
+  - no TreeSize text left
+- Five 1.13 tests now say `flat` explicitly, because by-source is the new default.
+- The Recycle Bin step of `keep` uses the same `recycle()` call as `delete`. Linux has no Bin, so the tests use the PERMANENTLY phrase. The Windows test sheet covers the Bin path.
+
 ## [1.14] - 2026-12-06
 
 The Recycle Bin viewer Chokepoint Labs asked for on 2026-12-06, plus his two help levels. Built on 1.13.1 (its colour rule applies to everything new). Chokepoint Labs' 1.13 Windows test passed on every line.

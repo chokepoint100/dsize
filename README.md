@@ -1,6 +1,6 @@
 # dsize
 
-A lightweight, portable, TreeSize-style disk auditor for Windows. It finds what is using your disk space, lists and plays multimedia files, finds documents by name or by text inside them, shows and searches file metadata (EXIF, music tags, video length, document properties), finds exact copies of files, and lets you clean up safely.
+A lightweight, portable disk space auditor for Windows. It finds what is using your disk space, lists and plays multimedia files, finds documents by name or by text inside them, shows and searches file metadata (EXIF, music tags, video length, document properties), finds exact copies of files, and lets you clean up safely.
 
 - A single Python file (`dsize.py`) that uses only the standard library and runs on Python 3.9 or later.
 - A portable build runs without installing anything. It bundles its own Python.
@@ -48,12 +48,12 @@ Run as Administrator for a complete scan (`admin` inside dsize, or `dsize-admin.
 | Hash | `hash <#\|file> [md5\|sha1\|sha256\|all]`, `hash <#\|file> <expected>`; a sibling `.sha256`/`.md5`/`SHA256SUMS` is checked automatically |
 | Disk | `diskinfo [folder]`, `bench [quick\|full]`, `bench history`, `threads [n\|auto]` (also `--threads N`) |
 | Compare | `match <#\|file> [in <#\|folder\|here\|all>]`: exact copies of a file by SHA-256 |
-| Memory | `mem`, `mem add <#s\|path>`, `mem cd <#>`, `mem check [in <#\|folder\|here\|all>]`, `mem remove <#s>`, `mem clear`; basket (1.13, kept on disk until cleared): `mem paste` (copy here), `mem copy <#s> to <folder>`, `mem move`, `mem delete <#s>`, `mem trace`; `mem` is also the input of any command: `hash mem`, `open mem 2`, `collect mem` |
+| Memory | `mem`, `mem add <#s\|path>`, `mem cd <#>`, `mem check [in <#\|folder\|here\|all>]`, `mem remove <#s>`, `mem clear`; basket (1.13, kept on disk until cleared): `mem paste` (copy here), `mem copy <#s> to <folder>`, `mem move`, `mem delete <#s>`, `mem trace`; `mem` is also the input of any command: `hash mem`, `open mem 2`, `collect mem`; 1.14.1: folders too, `mem label <#s> <word>`, `mem @<word>` (and `@word` anywhere mem takes numbers), `mem keep` |
 | Reports | `print [name]`, `ticked [file]`, `export [file.csv]` |
 | Change | `delete <#s\|all> [--permanent]`, `move <#s\|all> [to <folder>]`, `restore [batch]`, `mkdir <name>`, `rename <#> <new name>` (1.13) |
 | Recycle Bin | 1.14: `bin [C:] [words] [n\|all]` (newest first: size, deleted, original place), `bin restore <#s\|all> [to <folder>]` (never overwrites: `name (2)`), `bin delete <#s>` (typed phrase), `bin flush [C:]` (totals first, typed `EMPTY BIN n`) |
 | Help | `help` (the common commands), `help adv` (everything), `help <command>` |
-| Gather | 1.13: `collect <mem\|#s> [to <folder>] [move] [tree] [fast]` (verified copy or move into one folder), `bridge <mem\|#s> [to <folder>] [symlink\|hardlink\|junction\|shortcut]` (links to the originals, no extra space), `unbridge <batch>` |
+| Gather | 1.13: `collect <mem\|#s> [to <folder>] [move] [by <rule>\|flat\|tree] [fast]` (verified copy or move into one folder; 1.14.1: sub-folders by source by default, `by type\|date\|year\|day\|drive\|label\|ext` or a template `by {type}/{yyyy}`, `layout` sets the default), 1.14.1: `keep <mem [@word]\|#s> [to <folder>]` (copy, check, then originals to the Recycle Bin with the typed KEEP phrase; mem follows the copies), `bridge <mem\|#s> [to <folder>] [symlink\|hardlink\|junction\|shortcut]` (links to the originals, no extra space), `unbridge <batch>` |
 
 Type `help <command>` inside dsize for details.
 

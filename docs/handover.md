@@ -1,9 +1,16 @@
-# dsize – project handover (v1.14, 2026-12-06)
+# dsize – project handover (v1.14.1, 2026-12-06)
 
-**What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
+**What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.14.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.14.1.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.14.1 (review and keep: folders + labels in mem, layout, keep)
+- Module: `LAYOUT_RULES` (by-words -> templates), `LAYOUT_DEFAULT` "{source}", `layout_template(word)` (rule or {template}, None if unknown field), `layout_name`, `type_folder`, `_safe_part`, `layout_subfolder(tpl, t, path, mtime, label)`.
+- mem entries: `type` ("file"|"folder"; old entries without it are files), folders have `files`, sha256/quick None; `label` optional. `_mem_row(it)` -> list row; `_mem_sel(sel, items)` = numbers + `@label` (`@none`); `_mem_rows` also fills `self.mem_label` {path: label}. `_mem_label`, `_mem_list(text)` filters by @label but remembers all rows (numbers = mem numbers).
+- `_gather_args` takes `by <rule>` / `layout <tpl>` out first (`_layout_opt`, quote-aware) into `self.gather_layout`; `_layout_pick(opts)` (flat/tree/by/else setting `layout` via `_layout_default`). `do_layout` sets the setting.
+- `_collect(rows, shas, dest, mode, fast, tpl, stamp, from_mem)`: mode copy|move|keep; target = dest/layout_subfolder/name; per-item `-> sub\name` tags in `_confirm`. keep: `_check`, phrase KEEP n [+ PERMANENTLY where no Bin (`self.keep_bin`)][+ READ-ONLY][+ EVERYWHERE]; `_collect_run(..., keep)` -> `_keep_original` after copied/renamed/already there (recycle or remove_path, `_forget`, `_mem_follow`; a folder whose links were not copied keeps its original). `do_keep` remembers dest in setting `keep_to`; refuses fast/move/link kinds.
+- dsize calls itself a "disk space auditor" everywhere user-facing (Chokepoint Labs: no other product names). A test checks dsize.py, README.md, handover and README.txt.
 
 ## New in 1.14 (Recycle Bin viewer, two help levels)
 - Module: `parse_bin_info` ($I v1/v2), `make_bin_info` (tests), `current_sid` (token -> SID string), `bin_folders` (<drive>\$Recycle.Bin\<SID> per local drive), `read_bin` -> BinItem(drive, info, data, orig, size, deleted, is_dir), `empty_bin_drive` (SHEmptyRecycleBinW, flags 7).
@@ -178,6 +185,7 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 - 1.13.1 built 2026-12-06: one colour rule for hints/usage/help (`explain` element). Windows test: `docs/windows-retest-1.13.1.md` (with the 1.13 sheet).
 - 1.13 and 1.13.1 Windows tests: all OK (2026-12-06).
 - 1.14 built 2026-12-06: Recycle Bin viewer (`bin`, restore, delete, flush) + help / help adv. Windows test: `docs/windows-retest-1.14.md`.
+- 1.14.1 built 2026-12-06: folders + labels in mem, `keep`, collect/keep layouts + `layout`, "disk space auditor" wording. Windows test: `docs/windows-retest-1.14.1.md` (do the 1.14 sheet too if not done yet).
 - Next: reports (HTML, treemap), then seal, Hunter.
 
 ## Backlog
