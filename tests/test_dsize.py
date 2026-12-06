@@ -1756,7 +1756,7 @@ class TestColours1122(Base):
         self.assertIn("Files", out)
         self.run_cmd(b, "cd b")
         self.assertEqual(b.view, "ls")
-        self.assertIn("xtree", self.run_cmd(b, "help"))
+        self.assertIn("xtree", self.run_cmd(b, "help adv"))
 
     def test_own_colours(self):
         t = dsize.T
@@ -2211,7 +2211,7 @@ class TestColours1128(Base):
         self.assertEqual(dsize.near16("FB923C"), "33")
         self.assertIn(dsize.T.code("bar"), dsize.bar(0.5))
         self.assertEqual(dsize.C["b"], dsize.T.code("head"))
-        out = self.run_cmd(self.browser(), "help")
+        out = self.run_cmd(self.browser(), "help adv")
         for fam in ("look", "clean", "change", "tools", "settings"):
             self.assertIn(dsize.T.code(fam), out)
 
@@ -2623,7 +2623,7 @@ class TestHintColours1131(Base):
         self.assertIn(self.t.code("explain"), out)
         self.assertIn(self.t.code("change") + "mem paste", out)
         self.assertEqual(dsize._ANSI_RE.sub("", out).splitlines()[0].strip()[:3], "mem")
-        out = self.run_cmd(b, "help")
+        out = self.run_cmd(b, "help adv")
         self.assertIn(self.t.code("change") + "collect", out)
         out = self.run_cmd(b, "help limit")
         self.assertIn(self.t.code("look") + "limit", out)
@@ -2634,3 +2634,20 @@ class TestHintColours1131(Base):
         b = self.browser()
         cmds = [n[3:] for n in dir(b) if n.startswith("do_") and n not in ("do_EOF",)]
         self.assertEqual([c for c in cmds if c not in dsize.CMD_FAMILY and c not in dsize.HINT_ALIASES], [])
+
+
+# ---------- help levels (Chokepoint Labs): help = the common commands, help adv = everything ----------
+class TestHelpLevels(Base):
+    def test_basic_and_adv(self):
+        b = self.browser()
+        basic = dsize._ANSI_RE.sub("", self.run_cmd(b, "help"))
+        adv = dsize._ANSI_RE.sub("", self.run_cmd(b, "help adv"))
+        self.assertIn("help adv", basic)
+        self.assertIn("mem paste", basic)
+        self.assertNotIn("bridge", basic)                     # advanced commands only in help adv
+        self.assertNotIn("console", basic)
+        for w in ("bridge", "console", "xtree", "limit", "diskinfo"):
+            self.assertIn(w, adv)
+        self.assertLess(len(basic.splitlines()), len(adv.splitlines()))
+        self.assertEqual(dsize._ANSI_RE.sub("", self.run_cmd(b, "help advanced")), adv)
+        self.assertIn("collect <mem", dsize._ANSI_RE.sub("", self.run_cmd(b, "help collect")))   # help <command> still works
