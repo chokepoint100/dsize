@@ -6,6 +6,20 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.14.2] - 2026-12-06
+
+A quick tweak from Chokepoint Labs, on top of 1.14.1 (which is not yet tested on Windows).
+
+### Changed
+- **The scan summary shows percentages (Chokepoint Labs).** The `info` summary, also shown when a scan opens, now gives a share of the drive:
+  - The Scanned line gets one, for example `Scanned: 435.4 GB (91% of the drive)`.
+  - So does the Unaccounted line, for example `Unaccounted: 677.0 MB (0.1% of the drive)`.
+  - Values under 0.1% show as `<0.1%` rather than 0.0%. Under 10% they have one decimal.
+  - For a folder scan with no drive total, Unaccounted gives its share of the used space instead.
+
+### Notes
+- Tested on Linux with Python 3.11, 3.12 and 3.13: 189 tests pass (4 skipped). The new tests are `pct_text` and the info lines.
+
 ## [1.14.1] - 2026-12-06
 
 Chokepoint Labs' review-and-keep workflow: gather files and folders into mem over time, review and label them, then keep the chosen ones in one managed folder, organised into sub-folders, and clear the originals away. Also his request to drop the "TreeSize" wording. Built on 1.14 (not yet tested on Windows); the 1.13.1 colour rule applies to all new text.

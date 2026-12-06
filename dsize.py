@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.14.1"
+VERSION = "1.14.2"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -1255,6 +1255,16 @@ class Job(Live):
 
 T = Theme()
 T.setup()
+
+
+def pct_text(part, whole):
+    """1.14.2: '12%', '3.4%', '0.1%' or '<0.1%' (never '0.0%' for something that is there)."""
+    if not whole or part <= 0:
+        return "0%"
+    p = part * 100.0 / whole
+    if p < 0.1:
+        return "<0.1%"
+    return "%.0f%%" % p if p >= 10 else "%.1f%%" % p
 
 
 def hs(n):
@@ -7193,11 +7203,17 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if sc.disk:
             print("  Drive: %s total, %s used, %s free (%.0f%% full)" % (hs(sc.disk.total), hs(sc.disk.used), hs(sc.disk.free),
                                                                        sc.disk.used * 100.0 / sc.disk.total))
-        print("  Scanned: %s in %s files, %s folders, %.0fs" % (hs(sc.scanned_bytes), "{:,}".format(sc.scanned_files),
-                                                                "{:,}".format(sc.scanned_dirs), getattr(sc, "elapsed", 0)))
+        whole = sc.disk.total if sc.disk else 0          # 1.14.2 (Chokepoint Labs): % of the drive next to the sizes
+        of = lambda n: " (%s of the drive)" % T.c("value", pct_text(n, whole)) if whole else ""
+        print("  Scanned: %s%s in %s files, %s folders, %.0fs" % (hs(sc.scanned_bytes), of(sc.scanned_bytes),
+                                                                  "{:,}".format(sc.scanned_files),
+                                                                  "{:,}".format(sc.scanned_dirs), getattr(sc, "elapsed", 0)))
         if sc.target and sc.target > sc.scanned_bytes:
-            print("  %sUnaccounted: %s%s (hidden system files, restore points, or folders we couldn't read"
-                  " - run as Administrator to reduce)" % (C["y"], hs(sc.target - sc.scanned_bytes), C["x"]))
+            miss = sc.target - sc.scanned_bytes
+            share = " (%s of the drive)" % pct_text(miss, whole) if whole else \
+                " (%s of the used space)" % pct_text(miss, sc.target)
+            print("  %sUnaccounted: %s%s - hidden system files, restore points, or folders we couldn't read;"
+                  " run as Administrator to reduce%s" % (C["y"], hs(miss), share, C["x"]))
         print("  Unreadable items: %s, junctions/links skipped: %s" % ("{:,}".format(sc.errors), "{:,}".format(sc.skipped_links)))
         n = getattr(sc, "threads", 1)
         print("  Read with %d thread%s%s" % (n, "" if n == 1 else "s", {"auto": " (auto for this drive type)",

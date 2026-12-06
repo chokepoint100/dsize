@@ -1,9 +1,12 @@
-# dsize – project handover (v1.14.1, 2026-12-06)
+# dsize – project handover (v1.14.2, 2026-12-06)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.14.1.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.14.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.14.2
+- `pct_text(part, whole)` (module level: <0.1%, one decimal under 10%); `do_info` shows % of the drive on Scanned and Unaccounted (Chokepoint Labs).
 
 ## New in 1.14.1 (review and keep: folders + labels in mem, layout, keep)
 - Module: `LAYOUT_RULES` (by-words -> templates), `LAYOUT_DEFAULT` "{source}", `layout_template(word)` (rule or {template}, None if unknown field), `layout_name`, `type_folder`, `_safe_part`, `layout_subfolder(tpl, t, path, mtime, label)`.

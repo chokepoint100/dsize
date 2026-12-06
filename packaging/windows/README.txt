@@ -1,4 +1,4 @@
-dsize 1.14.1 - portable disk space auditor for Windows
+dsize 1.14.2 - portable disk space auditor for Windows
 ======================================================
 
 REVIEW AND KEEP (1.14.1)
