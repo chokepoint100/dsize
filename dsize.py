@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.13.1"
+VERSION = "1.14"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -273,7 +273,7 @@ def term_cols():
 CMD_FAMILY = {}
 for _fam, _words in (
         ("look", "drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
-                 " info diff mem meta media docs play open show limit"),
+                 " info diff mem meta media docs play open show limit bin"),
         ("clean", "scour inactive empty dupes similar"),
         ("change", "delete move restore mkdir md rename ren collect bridge unbridge"),
         ("tools", "match print ticked export hash diskinfo bench threads"),
@@ -288,7 +288,7 @@ HINT_SWITCHES = set((
     " junction shortcut auto quick full history test now exact near clean apps min unicode ascii dark reader campbell"
     " large font size fonttest md5 sha1 sha256 name video audio image pdf word excel ppt text with details contains"
     " drive by path go folder where adv advanced").split())
-CHANGE_WORDS = set("move delete paste copy clean".split())     # these make a mem/dupes phrase 'change'
+CHANGE_WORDS = set("move delete paste copy clean restore flush purge".split())     # these make a mem/dupes phrase 'change'
 HINT_STARTERS = set("| or then next: use: now: try: e.g. e.g.: type with also basket: example: examples:".split())
 
 
@@ -2704,6 +2704,143 @@ def recycle_bin_size(path):
         return q.i64Size, q.i64NumItems
     except Exception:
         return None
+
+
+# ---------- 1.14: Recycle Bin viewer (read the bin's own records; restore, delete, flush) ----------
+class BinItem(object):
+    """One item in the Recycle Bin: the $I record (original path, size, deletion time) and its $R data."""
+    __slots__ = ("drive", "info", "data", "orig", "size", "deleted", "is_dir")
+
+    def __init__(self, drive, info, data, orig, size, deleted, is_dir):
+        self.drive, self.info, self.data, self.orig = drive, info, data, orig
+        self.size, self.deleted, self.is_dir = size, deleted, is_dir
+
+    def key(self):
+        return (os.path.normcase(self.orig), round(self.deleted or 0, 3))
+
+
+def parse_bin_info(raw):
+    """$I record -> (original path, size, deletion time as epoch seconds) or None. Version 1 (Windows Vista/7/8):
+    fixed 260-character path; version 2 (Windows 10/11): length-prefixed path."""
+    if len(raw) < 24:
+        return None
+    ver, size, ft = _st.unpack_from("<qqq", raw, 0)
+    if ver == 1:
+        path = raw[24:24 + 520].decode("utf-16-le", "replace").split("\0")[0]
+    elif ver == 2 and len(raw) >= 28:
+        n = _st.unpack_from("<i", raw, 24)[0]
+        path = raw[28:28 + 2 * max(0, n)].decode("utf-16-le", "replace").split("\0")[0]
+    else:
+        return None
+    deleted = ft / 1e7 - 11644473600 if ft > 0 else None
+    return (path, max(0, size), deleted) if path else None
+
+
+def make_bin_info(path, size, deleted):
+    """A version-2 $I record (used by the tests, and to understand the format)."""
+    ft = int((deleted + 11644473600) * 1e7)
+    text = (path + "\0").encode("utf-16-le")
+    return _st.pack("<qqqi", 2, size, ft, len(path) + 1) + text
+
+
+def current_sid():
+    """This Windows user's SID string (S-1-5-21-...), or None."""
+    if not IS_WIN:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        adv, k = ctypes.windll.advapi32, ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                            ctypes.POINTER(wintypes.DWORD)]
+        adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+        tok = wintypes.HANDLE()
+        if not adv.OpenProcessToken(k.GetCurrentProcess(), 0x0008, ctypes.byref(tok)):     # TOKEN_QUERY
+            return None
+        try:
+            n = wintypes.DWORD()
+            adv.GetTokenInformation(tok, 1, None, 0, ctypes.byref(n))                         # TokenUser
+            buf = ctypes.create_string_buffer(n.value)
+            if not adv.GetTokenInformation(tok, 1, buf, n, ctypes.byref(n)):
+                return None
+            psid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+            s = wintypes.LPWSTR()
+            if not adv.ConvertSidToStringSidW(psid, ctypes.byref(s)):
+                return None
+            val = s.value
+            k.LocalFree(s)
+            return val
+        finally:
+            k.CloseHandle(tok)
+    except Exception:
+        return None
+
+
+def bin_folders():
+    """[(drive root, this user's Recycle Bin folder)] on every drive that has one (local disks; USB sticks and
+    network drives have no Recycle Bin)."""
+    if not IS_WIN:
+        return []
+    sid = current_sid()
+    out = []
+    for root, kind, label, du in list_drives():
+        if du is None or kind not in ("local disk", "USB/removable"):
+            continue
+        base = os.path.join(root, "$Recycle.Bin")
+        if sid:
+            cands = [os.path.join(base, sid)]
+        else:                                   # SID unknown: the bin folders this account can open
+            try:
+                cands = [e.path for e in os.scandir(base) if e.name.upper().startswith("S-1-5-21")]
+            except OSError:
+                cands = []
+        for c in cands:
+            if os.path.isdir(c):
+                out.append((root, c))
+    return out
+
+
+def read_bin(folders=None):
+    """(items newest-deleted first, problems) for the Recycle Bin folders given (default: this user's, every drive).
+    Records whose data is gone and data without a record are skipped and counted."""
+    items, odd = [], 0
+    for root, folder in (bin_folders() if folders is None else folders):
+        try:
+            entries = list(os.scandir(lp(folder)))
+        except OSError:
+            continue
+        for e in entries:
+            if not e.name.upper().startswith("$I"):
+                continue
+            data = os.path.join(folder, "$R" + e.name[2:])
+            try:
+                with open(e.path, "rb") as f:
+                    rec = parse_bin_info(f.read(4096))
+            except OSError:
+                rec = None
+            if rec is None or not os.path.lexists(lp(data)):
+                odd += 1
+                continue
+            orig, size, deleted = rec
+            items.append(BinItem(root, os.path.join(folder, e.name), data, orig, size, deleted,
+                                 os.path.isdir(lp(data)) and not is_link(data)))
+    items.sort(key=lambda it: it.deleted or 0, reverse=True)
+    return items, odd
+
+
+def empty_bin_drive(root):
+    """Empty this user's Recycle Bin on one drive with Windows' own call (no dialogs). None or error text."""
+    if not IS_WIN:
+        return "not Windows"
+    try:
+        import ctypes
+        r = ctypes.windll.shell32.SHEmptyRecycleBinW(None, ctypes.c_wchar_p(root), 0x7)   # no confirm/progress/sound
+        h = r & 0xFFFFFFFF
+        return None if h in (0, 0x8000FFFF) else "Windows answered %#x" % h      # 0x8000FFFF: it was empty
+    except Exception as ex:
+        return str(ex)
 
 
 # ---------- 1.13 gather: collect, bridge, mkdir, rename ----------
@@ -5860,6 +5997,8 @@ rescan drive   the whole drive this folder is on
             self.remember(new_desc, picked)
             if desc.startswith(self.MEM_DESC):
                 print(T.hint("Next: 1 or cd 1 goes to its folder | open 1 | show 1 | hash 1"))
+            elif desc.startswith(self.BIN_DESC):
+                print(T.hint("Next: bin restore 1 | bin delete 1 | bin flush"))
             else:
                 print(T.hint("Next: open 1 | show 1 | print | mem add 1 | move/delete"))
         self._view_render = None
@@ -6218,6 +6357,9 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
         if s.isdigit():
             if (self.last_rows[0] or "").startswith(self.MEM_DESC):
                 return self._mem_row_cd(s) or True
+            if (self.last_rows[0] or "").startswith(self.BIN_DESC):
+                print(T.hint("That list is the Recycle Bin:  bin restore %s  puts item %s back." % (s, s)))
+                return True
             if self.last_list and self.nav_desc and self.last_rows[0] == self.nav_desc:
                 if not 1 <= int(s) <= len(self.last_list):
                     print("There is no folder %s in the list on screen (1-%d)." % (s, len(self.last_list)))
@@ -6951,6 +7093,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             self.pick_desc, self.pick_mem = self.MEM_DESC, True
             return rows
         desc, rows = self.last_rows
+        if (desc or "").startswith(self.BIN_DESC):
+            print(T.hint("That list is the Recycle Bin: use  bin restore <#s>  or  bin delete <#s>  for its items."))
+            return None
         if not rows:
             print("Nothing selected. List items first with ls, top, old, find, diff or ticked,"
                   " then e.g.  %s 1 3 5-7  or  %s all" % (verb, verb))
@@ -7311,7 +7456,11 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         self._after()
 
     def do_restore(self, arg):
-        """restore [batch]   put back items from a 'move' (no argument lists the batches)"""
+        """restore [batch]   put back items from a 'move' (no argument lists the batches).
+                 Deleted to the Recycle Bin?  bin  lists it and  bin restore <#s>  puts items back."""
+        if (self.last_rows[0] or "").startswith(self.BIN_DESC) and self.SEL_RE.match(
+                re.split(r"\s+to\s+", " %s " % arg, flags=re.I)[0].strip() or "x"):
+            return self._bin_restore(arg)          # 1.14: restore 2 right after the bin list means bin restore 2
         batches = sorted(glob.glob(os.path.join(data_dir(), "moves_*.csv")))
         if not arg.strip():
             if not batches:
@@ -7481,6 +7630,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             rows = self._mem_rows(m)
             return None if rows is None else [r[3] for r in rows]
         desc, rows = self.last_rows
+        if text and all(re.match(r"^(\d+(-\d+)?|all)$", t, re.I) for t in text.replace(",", " ").split()) \
+                and not os.path.exists(text) and (desc or "").startswith(self.BIN_DESC):
+            print(T.hint("Items in the Recycle Bin can't be used from there - put them back first:  bin restore %s" % text))
+            return None
         if text and all(re.match(r"^(\d+(-\d+)?|all)$", t, re.I) for t in text.replace(",", " ").split()) \
                 and not os.path.exists(text):
             if not rows:
@@ -8620,6 +8773,284 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 _rmdir_quiet(d)
         print("%s %d of %d links removed. The originals were not touched." % (T.mark("done"), done, len(items)))
 
+    # --- 1.14: Recycle Bin viewer ---
+    BIN_DESC = "bin (Recycle Bin)"
+
+    def do_bin(self, arg):
+        r"""bin [C:] [words] [n|all]   the Recycle Bin: every item you deleted, newest first, numbered
+                 with its size, when it was deleted and where it came from (default: the 50 newest;
+                 C: only that drive; words: only items whose original path contains them)
+                 bin restore <#s|all> [to <folder>]   put items back. Nothing is overwritten: if something
+                         now has that name, the item comes back as 'name (2)'. A missing folder is made again.
+                 bin delete <#s|all>    delete those items for good (typed PERMANENTLY DELETE phrase)
+                 bin flush [C:]         empty the Recycle Bin (all drives, or one): shows how many items and how
+                                        much space first, then needs the typed EMPTY BIN phrase
+                 Works with limit, goto and print like every list. Only your own Recycle Bin is shown."""
+        words = arg.split()
+        sub = words[0].lower() if words else ""
+        if not IS_WIN and not getattr(self, "_bin_test", False):
+            print("The Recycle Bin viewer is for Windows (dsize reads Windows' own Recycle Bin records).")
+            return
+        if sub in ("restore", "undelete", "back", "flush", "empty", "clear", "delete", "purge", "del") and self._limit:
+            print("limit only works on lists; run  bin  (with limit if you like), then  bin %s <#s>." % sub)
+            return
+        if sub in ("restore", "undelete", "back"):
+            return self._bin_restore(" ".join(words[1:]))
+        if sub in ("delete", "purge", "del"):
+            return self._bin_delete(" ".join(words[1:]))
+        if sub in ("flush", "empty", "clear"):
+            return self._bin_flush(" ".join(words[1:]))
+        return self._bin_list(words)
+
+    def _bin_items(self, drive=None):
+        items, odd = read_bin(self._bin_folders())
+        if drive:
+            items = [it for it in items if os.path.normcase(it.drive).startswith(os.path.normcase(drive))]
+        return items, odd
+
+    def _bin_folders(self):
+        return bin_folders()
+
+    @staticmethod
+    def _bin_drive(words):
+        """Pull a drive (C: / C:\\) out of the words. Returns (drive root or None, other words)."""
+        drive, rest = None, []
+        for w in words:
+            if re.match(r"^[A-Za-z]:\\?$", w):
+                drive = w[0].upper() + ":\\"
+            else:
+                rest.append(w)
+        return drive, rest
+
+    def _bin_list(self, words):
+        drive, words = self._bin_drive(words)
+        n, terms = 50, []
+        for w in words:
+            if w.isdigit():
+                n = int(w)
+            elif w.lower() == "all":
+                n = 10 ** 9
+            else:
+                terms.append(w.lower())
+        items, odd = self._bin_items(drive)
+        if terms:
+            items = [it for it in items if all(t in it.orig.lower() for t in terms)]
+        where = drive or "all drives"
+        if not items:
+            print("%s The Recycle Bin is empty%s (%s)." % (T.mark("done"), " for those words" if terms else "", where))
+            self.bin_map = {}
+            return
+        total = sum(it.size for it in items)
+        print("%sRecycle Bin%s  %s  %s in %s item%s  (%s, newest first)" % (
+            C["b"], C["x"], T.g("dot"), T.c("value", hs(total)), T.count(len(items)), "" if len(items) == 1 else "s",
+            where))
+        print("%s   #  %-10s  %-16s  %-6s  Original place%s" % (C["b"], "Size", "Deleted", "Type", C["x"]))
+        rows, self.bin_map = [], {}
+        shown = items[:self._cap(n)]
+        for it in items:
+            row = ("folder" if it.is_dir else "file", it.size, it.deleted, it.orig)
+            rows.append(row)
+            self.bin_map[(os.path.normcase(it.orig), round(it.deleted or 0, 3))] = it
+        for i, it in enumerate(shown, 1):
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(it.deleted)) if it.deleted else "?"
+            gone = "" if os.path.isdir(lp(os.path.dirname(it.orig))) else "  " + T.c("meta", "(its folder is gone too)")
+            print("%s  %s  %s  %-6s  %s%s" % (T.num(i, 4), T.size(hs(it.size)), T.date(when), rows[i - 1][0],
+                                             it.orig, gone))
+        if len(shown) < len(items):
+            print(T.hint("  ... %d more (bin all shows them all, or bin <words> to narrow it down)" % (len(items) - len(shown))))
+        if odd:
+            print("  %s" % T.c("meta", "%d entr%s without a readable record or data left out." % (odd, "y" if odd == 1 else "ies")))
+        self.remember(self.BIN_DESC, rows)
+        print(T.hint("Next: bin restore 1 | bin restore 1-3 to D:\\Restored | bin delete 2 | bin flush"))
+
+    def _bin_pick(self, text, verb):
+        """Bin items from the bin list on screen. None = message printed."""
+        desc, rows = self.last_rows
+        if not (desc or "").startswith(self.BIN_DESC) or not rows:
+            print(T.hint("List the Recycle Bin first with  bin , then e.g.  bin %s 1 3 5-7" % verb))
+            return None
+        if not text.strip():
+            print(T.hint("Say which: e.g.  bin %s 1  or  bin %s 2-5  or  bin %s all" % (verb, verb, verb)))
+            return None
+        out, fresh = [], None
+        for i in parse_sel(text, len(rows)):
+            r = rows[i]
+            key = (os.path.normcase(r[3]), round(r[2] or 0, 3))
+            it = getattr(self, "bin_map", {}).get(key)
+            if it is None:                 # e.g. an older bin list brought back with goto: read the bin again
+                if fresh is None:
+                    fresh = dict((x.key(), x) for x in self._bin_items()[0])
+                it = fresh.get(key)
+            if it is None:
+                print("  %s %s is no longer in the Recycle Bin (restored or emptied since)." % (T.mark("warn"), r[3]))
+            else:
+                out.append(it)
+        return out
+
+    def _bin_forget(self, it):
+        if inside(it.data, self.top_node.path()):
+            self._forget(it.data, "bin", it.size)
+
+    def _bin_changed(self):
+        """After a restore, delete or flush: the list on screen is out of date; the tree follows where it can."""
+        self.gen += 1
+        self.last_rows = (None, [])
+        self.last_list = []
+        self.bin_map = {}
+        if self.cache_file:
+            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+        self.set_prompt()
+
+    def _bin_restore(self, text):
+        dest = None
+        low = " %s " % text.lower()
+        if " to " in low:
+            i = low.index(" to ")
+            full = " %s " % text
+            text, dest = full[:i].strip(), full[i + 4:].strip().strip('"')
+            if not dest:
+                print(T.hint("Say where to:  bin restore 1 to D:\\Restored"))
+                return
+            dest = norm_root(dest if os.path.isabs(dest) or dest[1:2] == ":" else os.path.join(self.cur.path(), dest))
+            why = self._dest_problem(dest)
+            if why:
+                print("Refusing: %s." % why)
+                return
+        items = self._bin_pick(text, "restore")
+        if items is None:
+            return
+        plan, bad, tags, taken = [], [], {}, set()
+        for it in items:
+            if not os.path.lexists(lp(it.data)):
+                bad.append((it.orig, "no longer in the Recycle Bin"))
+                continue
+            folder = dest or os.path.dirname(it.orig)
+            name = os.path.basename(it.orig.rstrip("\\/"))
+            target = os.path.join(folder, name)
+            note = []
+            if os.path.lexists(lp(target)) or os.path.normcase(target) in taken:
+                target = unique_path(folder, name)
+                while os.path.normcase(target) in taken:
+                    stem, ext = os.path.splitext(name)
+                    target = unique_path(folder, "%s (%d)%s" % (stem, len(taken) + 2, ext))
+                note.append("comes back as %s (something has that name now)" % os.path.basename(target))
+            if not os.path.isdir(lp(folder)):
+                note.append("its folder is made again")
+            if dest:
+                note.append("into %s" % folder)
+            taken.add(os.path.normcase(target))
+            plan.append((it, target))
+            if note:
+                tags[it.orig] = T.c("meta", "- " + "; ".join(note))
+        shown = [("folder" if it.is_dir else "file", it.size, it.deleted, it.orig) for it, _ in plan]
+        q = "Restore %d item%s (%s)?" % (len(plan), "" if len(plan) == 1 else "s", hs(sum(it.size for it, _ in plan)))
+        if not self._confirm("Put back from the Recycle Bin:", shown, bad, None, ["Nothing is overwritten."],
+                             self.BIN_DESC, question=q, tags=tags):
+            return
+        done = 0
+        for it, target in plan:
+            try:
+                os.makedirs(lp(os.path.dirname(target)), exist_ok=True)
+                if os.path.lexists(lp(target)):
+                    raise OSError("something appeared at %s - left in the Recycle Bin" % target)
+                if same_volume(it.data, os.path.dirname(target)):
+                    os.rename(lp(it.data), lp(target))
+                else:
+                    shutil.move(lp(it.data), lp(target))
+                try:
+                    os.remove(lp(it.info))
+                except OSError:
+                    pass
+                err = None
+            except (OSError, shutil.Error) as ex:
+                err = str(ex)
+            log_action("bin-restore", it.size, it.orig, err or "-> %s" % target)
+            if err:
+                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], it.orig, err))
+                continue
+            done += 1
+            print("  %s  %s" % (T.c("ok", "restored"), target))
+            self._bin_forget(it)
+            self._tree_add("folder" if it.is_dir else "file", target)
+        print("%s %d of %d restored." % (T.mark("done" if done == len(plan) else "warn"), done, len(plan)))
+        self._bin_changed()
+
+    def _bin_remove(self, items):
+        done = 0
+        for it in items:
+            err = remove_path(it.data)
+            if not err:
+                try:
+                    os.remove(lp(it.info))
+                except OSError:
+                    pass
+            log_action("bin-delete", it.size, it.orig, err or "ok")
+            if err:
+                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], it.orig, err))
+            else:
+                done += 1
+                self._bin_forget(it)
+        return done
+
+    def _bin_delete(self, text):
+        items = self._bin_pick(text, "delete")
+        if items is None:
+            return
+        items = [it for it in items if os.path.lexists(lp(it.data))]
+        shown = [("folder" if it.is_dir else "file", it.size, it.deleted, it.orig) for it in items]
+        if not self._confirm("Delete for good (out of the Recycle Bin, cannot be undone):", shown, [],
+                             "PERMANENTLY DELETE %d" % len(items), source=self.BIN_DESC):
+            return
+        done = self._bin_remove(items)
+        print("%s %d of %d deleted for good, %s freed." % (T.mark("done" if done == len(items) else "warn"), done,
+                                                         len(items), hs(sum(it.size for it in items))))
+        self._bin_changed()
+
+    def _bin_flush(self, text):
+        drive, rest = self._bin_drive(text.split())
+        if rest:
+            print(T.hint("Use:  bin flush  (every drive)  or  bin flush C:"))
+            return
+        items, odd = self._bin_items(drive)
+        if not items:
+            print("%s The Recycle Bin is already empty (%s)." % (T.mark("done"), drive or "all drives"))
+            return
+        print("%sEmpty the Recycle Bin%s (%s):" % (C["b"], C["x"], drive or "all drives"))
+        per = collections.OrderedDict()
+        for it in items:
+            c = per.setdefault(it.drive, [0, 0])
+            c[0] += 1
+            c[1] += it.size
+        for d, (n, sz) in per.items():
+            print("  %s  %s in %s item%s" % (d, T.size(hs(sz)), T.count(n), "" if n == 1 else "s"))
+        total = sum(it.size for it in items)
+        print("%sTotal: %s items, %s%s - deleted for good, they cannot be restored afterwards."
+              % (C["b"], "{:,}".format(len(items)), hs(total), C["x"]))
+        phrase = "EMPTY BIN %d" % len(items)
+        try:
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip() != phrase:
+            print("Cancelled - nothing was changed.")
+            return
+        done = 0
+        for d in per:
+            err = empty_bin_drive(d) if IS_WIN else "not Windows"
+            left = [it for it in items if it.drive == d and os.path.lexists(lp(it.data))]
+            if err or left:                    # Windows' own call failed or left items: remove them one by one
+                done += self._bin_remove(left)
+            for it in items:
+                if it.drive == d and not os.path.lexists(lp(it.data)):
+                    self._bin_forget(it)
+            log_action("bin-flush", sum(it.size for it in items if it.drive == d), d, err or "ok")
+        still = [it for it in items if os.path.lexists(lp(it.data))]
+        print("%s Recycle Bin emptied: %s items, %s freed.%s" % (
+            T.mark("warn" if still else "done"), "{:,}".format(len(items) - len(still)),
+            hs(sum(it.size for it in items if it not in still)),
+            "  %d could not be removed (in use?)." % len(still) if still else ""))
+        self._bin_changed()
+
     # --- 1.13: mkdir and rename ---
     def do_mkdir(self, arg):
         r"""mkdir <name|path>   make a new folder in the folder you are in (or at a full path; missing folders on
@@ -9039,6 +9470,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return [(i + 1, r[0], r[3]) for i, r in zip(self.mem_idx, rows)]
         if self.SEL_RE.match(text) and not os.path.exists(text):
             desc, rows = self.last_rows
+            if (desc or "").startswith(self.BIN_DESC):
+                print(T.hint("Items in the Recycle Bin can't be opened there - put them back first:  bin restore %s"
+                             % text))
+                return None
             if not rows:
                 print("No list yet. List items first (ls, top, old, find, hogs, media, docs, match, diff...),"
                       " then e.g.  %s 3   - or give a path:  %s \"D:\\x\\file.pdf\"" % (verb, verb))
@@ -9488,7 +9923,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if rb is not None:
             print("%sRecycle Bin%s  %s in %s item%s%s" % (C["b"], C["x"], hs(rb[0]), "{:,}".format(rb[1]),
                                                        "" if rb[1] == 1 else "s",
-                                                       "  - empty it from the desktop icon" if rb[0] else ""))
+                                                       T.hint("  - bin lists it, bin flush empties it") if rb[0] else ""))
         self.remember("offenders in %s" % node.path(), rows)
         print(T.hint("Next: show 3 | open 3 | print | move/delete (typed confirmation)"))
 
@@ -10413,7 +10848,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         fam = {"Drives": "look", "Rescan": "look", "Navigate": "look", "Tree": "look", "Analyse": "look",
                "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
                "Meta": "look", "Docs": "look", "Media": "look", "Open": "look", "Hash": "tools", "Disk": "tools",
-               "Change": "change", "Gather": "change", "Limit": "look", "Go": "look", "Colours": "settings", "Settings": "settings"}
+               "Change": "change", "Gather": "change", "Bin": "change", "Limit": "look", "Go": "look", "Colours": "settings", "Settings": "settings"}
 
         def print(line):                   # 1.12.2: numbers in the guide have the list-number colour
             if T.families and C["b"] and line.startswith(C["b"]):     # 1.12.8: command-family colours
@@ -10462,6 +10897,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               % (C["b"], C["x"]))
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
         print("          mkdir <name> | rename <#> <new name>")
+        print("%sBin     %s  bin [C:] [words] [n|all] | bin restore <#s|all> [to <folder>] | bin delete <#s> | bin flush [C:]"
+              % (C["b"], C["x"]))
         print("%sGather  %s  collect <mem|#s> [to <folder>] [move] [tree] [fast] | bridge <mem|#s> [to <folder>]"
               " [symlink|hardlink|junction|shortcut] | unbridge <batch>" % (C["b"], C["x"]))
         print("%sLimit   %s  add  limit [t|b] [s|a|d|n|f] [n]  to any list: ls limit t s 10 | inactive 2y limit b a 5"
@@ -10486,6 +10923,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sClean   %s  dupes | empty | inactive <12m|2y>" % (b, x))
         print("%sOpen    %s  open <#> | show <#>   (from any numbered list)" % (b, x))
         print("%sMemory  %s  mem | mem add <#s> | mem paste | mem trace" % (b, x))
+        print("%sBin     %s  bin (Recycle Bin) | bin restore <#s> | bin flush" % (b, x))
         print("%sChange  %s  delete <#s> | move <#s> | restore | rename <#> <new name> | mkdir <name>" % (b, x))
         print("%sGo back %s  goto <code>   (the code in the prompt)" % (b, x))
         print("%sSettings%s  anim [on|off] | plain [on|off] | colours | quit" % (b, x))

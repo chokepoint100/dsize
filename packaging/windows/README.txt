@@ -1,5 +1,12 @@
-dsize 1.13.1 - portable disk auditor for Windows
-================================================
+dsize 1.14 - portable disk auditor for Windows
+==============================================
+
+RECYCLE BIN AND HELP (1.14)
+  bin                              the Recycle Bin: newest first, size, when deleted, where from
+  bin restore 2  |  bin restore 1-3 to D:\Back   put back (never overwrites: name (2))
+  bin delete 3                     delete for good (PERMANENTLY DELETE phrase)
+  bin flush  |  bin flush C:       empty it (shows totals first, EMPTY BIN n phrase)
+  help = the common commands,  help adv = every command,  help <command> = one in detail
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.

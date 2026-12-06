@@ -6,13 +6,50 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
-Ships with the next release (1.13.2 or 1.14).
+## [1.14] - 2026-12-06
+
+The Recycle Bin viewer Chokepoint Labs asked for on 2026-12-06, plus his two help levels. Built on 1.13.1 (its colour rule applies to everything new). Chokepoint Labs' 1.13 Windows test passed on every line.
+
+### Added
+- **`bin`: the Recycle Bin as a numbered list**, newest deleted first. Each row has its size, when it was deleted (date and time), whether it is a file or folder, and the place it was deleted from. "(its folder is gone too)" marks items whose original folder no longer exists.
+  - `bin` shows the 50 newest. Variations: `bin all`, `bin 200`, `bin C:` (one drive), and `bin tax 2023` (items whose original path contains those words).
+  - The header shows the total size and count.
+  - It works with `limit` (`bin limit t s 10` gives the 10 biggest), `goto` and `print`, and uses the usual number colours.
+  - dsize reads Windows' own Recycle Bin records (`$Recycle.Bin\<your SID>\$I...` for the record, `$R...` for the data) on every local drive. Both the Windows 10/11 and the Vista/7/8 record formats are read. Only your own Recycle Bin is shown, even when dsize runs as Administrator.
+- **`bin restore <#s|all> [to <folder>]`** puts items back where they were deleted from.
+  - Nothing is overwritten. If something now has that name, the item comes back as `name (2)`, and the confirmation says so per item.
+  - A folder that no longer exists is made again.
+  - `to <folder>` restores into another folder instead (protected places refused).
+  - It asks `[y/N]`, because nothing is destroyed.
+  - `restore 2` typed right after the bin list does the same as `bin restore 2`. The move batches of `restore` are unchanged.
+- **`bin delete <#s|all>`** deletes the chosen items for good, with the typed `PERMANENTLY DELETE n` phrase.
+- **`bin flush [C:]`** empties the Recycle Bin, on all drives or one.
+  - It first shows how many items and how much space each drive holds, and the total. Then it needs the typed `EMPTY BIN n` phrase (n = the number of items).
+  - It uses Windows' own empty call. Anything left behind is removed item by item and reported.
+- After a restore, delete or flush, the list is cleared so numbers can't point at the wrong items. The scan tree follows: the Recycle Bin shrinks and restored items count in their place.
+- `offenders` now points to `bin` / `bin flush` next to the Recycle Bin size.
+- Generic commands on the bin list are refused with a pointer to `bin restore` / `bin delete`. This covers `delete`, `move`, `collect`, `open`, `show`, `hash` and a bare number. These commands would otherwise act on a path that no longer exists.
 
 ### Changed
 - **Two help levels (Chokepoint Labs).** Plain `help` now shows only the everyday commands and controls on 10 short lines: drives, navigate, analyse, clean, open, memory, change, go back and settings. The last line points to `help adv`. **`help adv`** (also `help advanced`, `help all`) shows the complete list with every option, which is what `help` showed before. `help <command>` is unchanged. Both levels follow the 1.13.1 colour rule.
 
 ### Notes
-- Tests: plain help is shorter, names `help adv` and leaves out advanced commands such as bridge and console. `help adv` has them all. `help collect` still works. The tests that read the full list now use `help adv`. 169 tests pass on Linux (Python 3.11, 3.13).
+- Plain `help` gets a Bin line; `help adv` has the full bin syntax in the Change-family colour.
+
+### Notes
+- Tested on Linux with Python 3.11, 3.12 and 3.13: 175 tests pass (4 skipped). The tests build a fake Recycle Bin with real `$I`/`$R` pairs:
+  - both record formats
+  - newest-first order and the word filter
+  - normal delete/open refused on bin rows
+  - restore never overwrites (`doc (2).txt`) and re-makes a missing folder
+  - restore `to` a folder, and `restore 1` after the bin list
+  - `bin delete` and `bin flush` cancel on a wrong phrase and work with the right one
+  - `limit` numbers used by `bin restore`
+  - both help levels
+- Windows-only and on the retest sheet:
+  - finding your SID and Recycle Bin folders
+  - Windows' empty call
+  - Explorer's Recycle Bin agreeing with dsize after restore and flush
 
 ## [1.13.1] - 2026-12-06
 
