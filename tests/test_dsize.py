@@ -710,7 +710,7 @@ class TestTheme(Base):
         t = self.colour_on(True)
         t.animate = False
         for f in (0, 0.5, 1):
-            self.assertEqual(dsize._ANSI_RE.sub("", t.dee_bar(f, 10)), dsize.bar(f, 10))
+            self.assertEqual(dsize._ANSI_RE.sub("", t.dee_bar(f, 10)), dsize._ANSI_RE.sub("", dsize.bar(f, 10)))
         sc = dsize.Scanner(self.root, quiet=True)
         sc.scan()
         sc.started = time.time() - 1
@@ -2160,3 +2160,117 @@ class TestConsole1127(Base):
                 contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 dsize.main()
+
+
+DEFAULT_PICKS = """dsize colours (from dsize-colours.html, based on 1.12.7)
+* row = Violet #C084FC / 256:141 / 16:37
+* group = Hot pink #F472B6 / 256:205 / 16:91
+  code = White on purple (16-col 1;37;45)
+* value = Cyan #22D3EE / 256:45 / 16:96
+* count = Lemon #FDE047 / 256:221 / 16:93
+* date = Rose #FDA4AF / 256:217 / 16:37
+  dee = current #2DD4BF / 256:43 / 16:36
+  eyes = current #F1F5F9 / 256:255 / 16:97
+  meta = current #8B95A5 / 256:245 / 16:90
+  ok = current #4ADE80 / 256:78 / 16:32
+  warn = current #FBBF24 / 256:214 / 16:33
+  error = current #F87171 / 256:203 / 16:31
+  dust = current #3A4250 / 256:238 / 16:90
+  danger = current
+* head = Grey #9CA3AF / 256:248 / 16:37
+* bar = Periwinkle #A5B4FC / 256:147 / 16:37
+* command families = on: look #3B78FF, clean #16C60C, change #F472B6, tools #FB923C, settings #818CF8
+(* = changed)
+"""
+
+
+class TestColours1128(Base):
+    """1.12.8: Chokepoint Labs' picks are the defaults; colours set / preview / load / save / reset / families."""
+
+    def setUp(self):
+        super().setUp()
+        t = dsize.T
+        self.saved_t = (t.color, t.vt)
+        t.color, t.vt = "true", True
+        t.apply_colours({})
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        dsize.T.color, dsize.T.vt = self.saved_t
+        dsize.T.apply_colours({})
+
+    def test_maintainer_picks_are_the_defaults(self):
+        over, notes = dsize.parse_colour_file(DEFAULT_PICKS)
+        self.assertEqual((over, notes), ({}, []))           # every line matches the 1.12.8 defaults
+        tk = dsize.Theme.TOKENS
+        self.assertEqual(dsize.token_spec(tk["row"]), "C084FC/141/37")
+        self.assertEqual(dsize.token_spec(tk["bar"]), "A5B4FC/147/37")
+        self.assertEqual(dsize.token_spec(tk["tools"]), "FB923C/209/33")
+        self.assertTrue(dsize.T.families)
+        self.assertEqual(dsize.near256("C084FC"), 141)      # same maths as dsize-colours.html
+        self.assertEqual(dsize.near16("FB923C"), "33")
+        self.assertIn(dsize.T.code("bar"), dsize.bar(0.5))
+        self.assertEqual(dsize.C["b"], dsize.T.code("head"))
+        out = self.run_cmd(self.browser(), "help")
+        for fam in ("look", "clean", "change", "tools", "settings"):
+            self.assertIn(dsize.T.code(fam), out)
+
+    def test_set_with_preview(self):
+        b = self.browser()
+        out = self.run_cmd(b, "colours set row sky blue", "n")
+        self.assertIn("With row sky blue", out)
+        self.assertIn("\033[1;38;2;125;211;252m", out)       # the preview line in the new colour
+        self.assertNotIn("colours", dsize.load_settings())
+        self.assertEqual(dsize.token_spec(dsize.T.tokens["row"]), "C084FC/141/37")   # not kept
+        self.run_cmd(b, "colours set row #7dd3fc", "y")
+        self.assertEqual(dsize.load_settings()["colours"], {"row": "7DD3FC/117/96"})
+        self.assertIn("*", self.run_cmd(b, "colours").split("row")[0].splitlines()[-1])
+        out = self.run_cmd(b, "colours set row #111111", "n")
+        self.assertIn("hard to read on black", out)
+        for bad in ("colours set row nonsense", "colours set nope red"):
+            self.assertIn("Not a colour" if "nonsense" in bad else "No element", self.run_cmd(b, bad))
+        self.assertIn("always stay bold red", self.run_cmd(b, "colours set danger green"))
+        self.run_cmd(b, "colours set code blue", "y")
+        self.assertEqual(dsize.T.code("code"), "\033[1;37;44m")
+        self.run_cmd(b, "colours families off", "y")
+        self.assertFalse(dsize.T.families)
+        self.assertNotIn(dsize.T.code("tools"), self.run_cmd(b, "help"))
+
+    def test_preview_save_load_reset(self):
+        b = self.browser()
+        self.run_cmd(b, "colours preview classic", "n")
+        self.assertTrue(dsize.T.families)
+        self.run_cmd(b, "colours preview classic", "y")
+        self.assertFalse(dsize.T.families)
+        self.assertEqual(dsize.token_spec(dsize.T.tokens["value"]), "99F6E4/122/36")
+        path = os.path.join(self.tmp, "mine.txt")
+        out = self.run_cmd(b, "colours save " + path)
+        self.assertIn("Saved", out)
+        text = open(path, encoding="utf-8").read()
+        self.assertIn("* value = #99F6E4 / 256:122 / 16:36", text)
+        self.assertIn("command families = off", text)
+        self.assertEqual(dsize.parse_colour_file(text)[0], dsize.T.custom)       # round trip
+        self.run_cmd(b, "colours reset", "y")
+        self.assertEqual(dsize.T.custom, {})
+        self.assertNotIn("colours", dsize.load_settings())
+        self.run_cmd(b, "colours load " + path, "y")
+        self.assertEqual(dsize.T.custom, dsize.parse_colour_file(text)[0])
+        chart = os.path.join(self.tmp, "chart.txt")
+        with open(chart, "w", encoding="utf-8") as f:
+            f.write(DEFAULT_PICKS.replace("Violet #C084FC / 256:141 / 16:37", "Lime #A3E635 / 256:149 / 16:92"))
+        self.run_cmd(b, "colours reset", "y")
+        self.run_cmd(b, "colours load " + chart, "y")
+        self.assertEqual(dsize.T.custom, {"row": "A3E635/149/92"})
+        self.assertIn("Could not read", self.run_cmd(b, "colours load " + os.path.join(self.tmp, "none.txt")))
+
+    def test_bad_settings_and_plain(self):
+        got = dsize.T.apply_colours({"row": "ZZZZZZ/1/2", "value": "22D3EE/45/96", "code": "99", "x": "1"})
+        self.assertEqual(got, {"value": "22D3EE/45/96"})
+        dsize.T.color = "none"
+        dsize.T._fill_c()
+        self.assertEqual(dsize.T.c("row", "5"), "5")
+        out = self.run_cmd(self.browser(), "colours set row violet", "y")
+        self.assertIn("Colour is off", out)
+        self.assertNotIn("\033[", out)
+        _, notes = dsize.parse_colour_file("row = whatever\nfoo = #FFFFFF\ndanger = #00FF00")
+        self.assertEqual(len(notes), 3)

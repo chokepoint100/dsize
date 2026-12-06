@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>dsize colours: current and options</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#000; --panel:#0d1117; --line:#21262d; --text:#d6dde6; --dim:#8b95a5; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 24px 20px 80px; }
+  h1 { font-size: 24px; margin: 0 0 4px; color:#2dd4bf; }
+  h2 { font-size: 19px; margin: 36px 0 8px; color:#f1f5f9; border-bottom:1px solid var(--line); padding-bottom:6px; }
+  p, li { color: var(--text); max-width: 78ch; }
+  .dim { color: var(--dim); }
+  code, .mono, pre, select, textarea, .term { font-family: "Cascadia Mono", Consolas, "Lucida Console", monospace; }
+  code { color:#f1f5f9; background:#161b22; padding:1px 5px; border-radius:4px; }
+  .term { background:#000; border:1px solid var(--line); border-radius:8px; padding:12px 14px; white-space:pre; overflow-x:auto;
+          font-size:14px; line-height:1.45; color:#cccccc; }
+  .bar { position: sticky; top:0; z-index:5; background:#000d; backdrop-filter: blur(4px); border-bottom:1px solid var(--line);
+         padding:10px 0; display:flex; flex-wrap:wrap; gap:10px 18px; align-items:center; }
+  .bar label { color:var(--dim); font-size:14px; }
+  button, select { background:#161b22; color:var(--text); border:1px solid #30363d; border-radius:6px; padding:5px 10px; font-size:14px; }
+  button:hover, select:hover { border-color:#58a6ff; cursor:pointer; }
+  table { width:100%; border-collapse: collapse; margin-top: 8px; table-layout: fixed; }
+  td select { width:100%; }
+  th, td { text-align:left; vertical-align: top; padding:8px 8px; border-bottom:1px solid var(--line); font-size:14px; }
+  th { color:var(--dim); font-weight:600; position: sticky; top:52px; background:#000; }
+  .sw { display:inline-block; width:26px; height:26px; border-radius:5px; border:1px solid #30363d; vertical-align:middle; }
+  .sw.s { width:16px; height:16px; border-radius:3px; }
+  .tiers { display:flex; gap:6px; align-items:center; flex-wrap: wrap; }
+  .tier { font-size:12px; color:var(--dim); white-space:nowrap; }
+  .sample { font-family: "Cascadia Mono", Consolas, monospace; white-space:pre; font-size:13.5px; background:#000; padding:4px 6px;
+            border-radius:4px; border:1px solid #161b22; color:#cccccc; overflow-x:auto; max-width: 100%; }
+  .changed { outline: 2px solid #c084fc; outline-offset: -2px; }
+  .ratio { font-size:12px; }
+  .bad { color:#f87171; } .okr { color:#4ade80; } .mid { color:#fbbf24; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap:10px; margin-top:10px; }
+  .card { border:1px solid var(--line); border-radius:8px; padding:10px; background:#05070a; }
+  .card .name { font-size:13px; color:var(--dim); }
+  .card .ex { font-family:"Cascadia Mono", Consolas, monospace; font-size:13.5px; white-space:pre; margin-top:6px; }
+  .tag { display:inline-block; font-size:11px; border:1px solid #30363d; border-radius:10px; padding:0 7px; margin-left:4px; color:var(--dim); }
+  .tag.safe { border-color:#166534; color:#4ade80; }
+  textarea { width:100%; min-height:340px; background:#0d1117; color:#e6edf3; border:1px solid #30363d; border-radius:8px; padding:10px; font-size:13px; }
+  .fam { display:flex; gap:10px; flex-wrap:wrap; margin:10px 0; }
+  .fam div { border:1px solid var(--line); border-radius:8px; padding:8px 10px; min-width:170px; }
+  .note { border-left:3px solid #2dd4bf; padding:6px 12px; background:#05110f; border-radius:0 6px 6px 0; max-width: 90ch; }
+</style>
+</head>
+<body>
+<main>
+<h1>dsize colours</h1>
+<div class="dim">What dsize 1.12.8 uses today, read from <code>Theme.TOKENS</code> in dsize.py (your picks are now the defaults), what you could pick instead, and a box to copy your picks back. Black background, as in your terminal.</div>
+
+<div class="bar">
+  <label>Show samples as
+    <select id="tier">
+      <option value="true">24-bit colour (Windows Terminal)</option>
+      <option value="256">256 colours (classic cmd window)</option>
+      <option value="16">16 colours (old consoles, the Tab-completion prompt)</option>
+    </select>
+  </label>
+  <label><input type="checkbox" id="famOn" checked> Use the 5 command-family colours in help</label>
+  <button id="resetAll">Back to current colours</button>
+  <a href="#result" style="color:#7dd3fc">Jump to your picks ↓</a>
+</div>
+
+<h2>1. What dsize prints now</h2>
+<p class="dim">A few real dsize screens, drawn with the colours selected below. Change a pick in section 2 and these update.</p>
+<div class="term" id="screen"></div>
+
+<h2>2. Every coloured element: current value and your pick</h2>
+<p>Each row shows the <b>current</b> colour with its three forms: 24-bit hex (Windows Terminal), the 256-colour index dsize falls back to (classic cmd), and the 16-colour code (old consoles; also the only kind the Tab-completion prompt can draw). The contrast number is against black: 4.5 or more is easy to read, 7 or more is very easy.</p>
+<p>Use the <b>Pick</b> menu to try another colour from the palette in section 3. Changed rows get a purple outline.</p>
+<table id="elements">
+  <thead><tr><th style="width:17%">Element</th><th style="width:24%">Current</th><th style="width:20%">Pick</th><th style="width:39%">Sample (as dsize prints it)</th></tr></thead>
+  <tbody></tbody>
+</table>
+
+<h2>3. Colour options (all readable on black)</h2>
+<p class="dim">Every option is at least 4.5:1 on black at 24-bit. <span class="tag safe">16-safe</span> means its 16-colour form also stays readable (4.5:1 or better), so it works in the Tab-completion prompt and in old consoles too. Every option here passes; the dim console colours (plain blue, magenta, red) were left out because they fail it. The example line shows it as a number column.</p>
+<div class="grid" id="palette"></div>
+
+<h2>4. Command-family colours (proposal)</h2>
+<p>An option for the <code>help</code> screen and the section names: each family of commands gets one colour, so you can see at a glance which commands only look and which change files. Since 1.12.8 this is on by default with your picks; untick “Use the 5 command-family colours” at the top to see help without them, and pick other colours per family:</p>
+<div class="fam" id="families"></div>
+
+<h2 id="result">5. Your picks</h2>
+<p>This box fills in as you choose. Press <b>Copy</b> and paste it into a message in the dsize thread. Only changed lines matter; the rest are listed so nothing is ambiguous.</p>
+<button id="copy">Copy</button> <span id="copied" class="dim"></span>
+<textarea id="out" readonly></textarea>
+<div class="note" style="margin-top:14px">
+<b>How this gets into dsize (1.12.8).</b> Copy the box, paste it into a text file (e.g. <code>my-colours.txt</code>), then in dsize type <code>colours load my-colours.txt</code>: dsize shows a preview and asks before it keeps them. Or change one at a time: <code>colours set row violet</code>, <code>colours set value #22D3EE</code>. <code>colours save</code> writes your colours to a file, <code>colours preview classic</code> tries the 1.12.7 colours, <code>colours reset</code> goes back to the defaults. <code>--plain</code> and NO_COLOR still turn every colour off.</div>
+</main>
+
+<script>
+"use strict";
+// ---- data read from dsize.py 1.12.7 (Theme.TOKENS, CODE_BADGE, C["danger"], prompt under pyreadline3) ----
+const CURRENT = {
+  row:    {label:"Row numbers", use:"the # column in every numbered list (ls, top, find, mem ...)", hex:"C084FC", n256:141, s16:"37", bold:true},
+  group:  {label:"Group numbers", use:"dupes / similar: Group 2, keep group 2", hex:"F472B6", n256:205, s16:"91", bold:true},
+  code:   {label:"View code badge", use:"(f7b) in the prompt, goto list, help: white text on a purple box", hex:"FFFFFF", bg:"881798", n256:null, s16:"1;37;45", bold:true, badge:true},
+  value:  {label:"Sizes", use:"size column, totals, reclaimable space", hex:"22D3EE", n256:45, s16:"96", bold:false},
+  count:  {label:"Counts", use:"how many files / folders", hex:"FDE047", n256:221, s16:"93", bold:false},
+  date:   {label:"Dates", use:"newest / modified dates", hex:"FDA4AF", n256:217, s16:"37", bold:false},
+  dee:    {label:"Dee and prompt path", use:"Dee the vacuum, the prompt's folder, splash teal", hex:"2DD4BF", n256:43, s16:"36", bold:false},
+  eyes:   {label:"Dee's eyes", use:"the round eyes ◕‿◕", hex:"F1F5F9", n256:255, s16:"97", bold:true},
+  meta:   {label:"Hints and notes", use:"Next: lines, (files directly in this folder), skipped notes", hex:"8B95A5", n256:245, s16:"90", bold:false},
+  ok:     {label:"Done / OK", use:"✓ done marks, [mem 1] in the prompt, space freed", hex:"4ADE80", n256:78, s16:"32", bold:false},
+  warn:   {label:"Warning, 5-25% share", use:"! warnings, and ls rows that take 5-25% of the folder", hex:"FBBF24", n256:214, s16:"33", bold:false},
+  error:  {label:"Error, over 25% share", use:"errors, ls rows over 25% of the folder, growth in diff", hex:"F87171", n256:203, s16:"31", bold:false},
+  dust:   {label:"Unswept bar (Dee)", use:"the dark part Dee has not cleaned yet during a scan", hex:"3A4250", n256:238, s16:"90", bold:false},
+  danger: {label:"Delete / move confirmation", use:"typed-phrase confirmations: always bold red, never animated", hex:"E74856", n256:null, s16:"1;31", bold:true, fixed16:true},
+  head:   {label:"Headings", use:"column headers, help headings", hex:"9CA3AF", n256:248, s16:"37", bold:true},
+  bar:    {label:"Share bars", use:"the █░ bars in ls / top", hex:"A5B4FC", n256:147, s16:"37", bold:false},
+};
+const ORDER = ["row","group","code","value","count","date","dee","eyes","meta","ok","warn","error","dust","danger","head","bar"];
+// Windows console default (Campbell) table: what SGR 30-37 / 90-97 look like in cmd and Windows Terminal
+const C16 = {"30":"0C0C0C","31":"C50F1F","32":"13A10E","33":"C19C00","34":"0037DA","35":"881798","36":"3A96DD","37":"CCCCCC",
+             "90":"767676","91":"E74856","92":"16C60C","93":"F9F1A5","94":"3B78FF","95":"B4009E","96":"61D6D6","97":"F2F2F2"};
+const C16NAME = {"30":"black","31":"red","32":"green","33":"yellow","34":"blue","35":"magenta","36":"cyan","37":"white",
+             "90":"bright black (grey)","91":"bright red","92":"bright green","93":"bright yellow","94":"bright blue","95":"bright magenta","96":"bright cyan","97":"bright white"};
+const BG16 = {"41":"C50F1F","42":"13A10E","43":"C19C00","44":"0037DA","45":"881798","46":"3A96DD","47":"CCCCCC","40":"0C0C0C"};
+
+// ---- options: readable on black (checked below, anything under 4.5:1 is dropped) ----
+const PALETTE = [
+  ["Sky blue","7DD3FC"],["Light blue","93C5FD"],["Cyan","22D3EE"],["Bright cyan","67E8F9"],["Teal","2DD4BF"],["Mint","99F6E4"],
+  ["Aqua green","5EEAD4"],["Green","4ADE80"],["Lime","A3E635"],["Pale green","BBF7D0"],["Yellow","FACC15"],["Lemon","FDE047"],
+  ["Amber","FBBF24"],["Orange","FDBA74"],["Deep orange","FB923C"],["Coral","FB7185"],["Red","F87171"],["Rose","FDA4AF"],
+  ["Pink","F9A8D4"],["Hot pink","F472B6"],["Violet","C084FC"],["Lavender","D8B4FE"],["Periwinkle","A5B4FC"],["Indigo light","818CF8"],
+  ["Silver","CBD5E1"],["Grey","9CA3AF"],["Slate grey","8B95A5"],["White","F1F5F9"],["Sand","FDE68A"],["Peach","FED7AA"],
+  // the basic 16 console colours themselves (what the Tab-completion prompt can draw)
+  ["Console bright cyan","61D6D6"],["Console bright green","16C60C"],["Console bright yellow","F9F1A5"],["Console bright red","E74856"],
+  ["Console bright blue","3B78FF"],["Console bright magenta","B4009E"],["Console yellow","C19C00"],["Console cyan","3A96DD"],
+  ["Console white","CCCCCC"],["Console bright white","F2F2F2"],["Console grey","767676"],
+];
+const BADGES = [["White on purple (current)","45"],["White on blue","44"],["White on green","42"],["White on red","41"],["Black on cyan","46"],["Black on yellow","43"],["Black on white","47"]];
+
+const FAMILIES = [
+  {key:"look", name:"Look", what:"ls, tree, top, find, media, docs, goto", hex:"3B78FF"},
+  {key:"clean", name:"Clean up", what:"dupes, similar, empty, inactive, old, scour", hex:"16C60C"},
+  {key:"change", name:"Change files", what:"delete, move, restore, mem move", hex:"F472B6"},
+  {key:"tools", name:"Tools", what:"hash, bench, diskinfo, export, diff", hex:"FB923C"},
+  {key:"settings", name:"Settings", what:"anim, glyphs, plain, wt, console, colours", hex:"818CF8"},
+];
+
+// ---- colour maths ----
+function rgb(h){ return [parseInt(h.slice(0,2),16), parseInt(h.slice(2,4),16), parseInt(h.slice(4,6),16)]; }
+function hex(r,g,b){ return [r,g,b].map(v=>v.toString(16).padStart(2,"0")).join("").toUpperCase(); }
+function lum(h){ return rgb(h).map(v=>{v/=255; return v<=0.03928? v/12.92 : Math.pow((v+0.055)/1.055,2.4);}).reduce((a,v,i)=>a+v*[0.2126,0.7152,0.0722][i],0); }
+function contrast(fg,bg="000000"){ const a=lum(fg), b=lum(bg); return (Math.max(a,b)+0.05)/(Math.min(a,b)+0.05); }
+const LV=[0,95,135,175,215,255];
+function x256hex(n){ if(n>=232){const v=8+10*(n-232); return hex(v,v,v);} n-=16; return hex(LV[Math.floor(n/36)],LV[Math.floor(n/6)%6],LV[n%6]); }
+function dist(a,b){ const p=rgb(a), q=rgb(b); const rm=(p[0]+q[0])/2; return Math.sqrt((2+rm/256)*(p[0]-q[0])**2+4*(p[1]-q[1])**2+(2+(255-rm)/256)*(p[2]-q[2])**2); }
+function near256(h){ let best=16, bd=1e9; for(let n=16;n<256;n++){ const d=dist(h,x256hex(n)); if(d<bd){bd=d;best=n;} } return best; }
+function near16(h){ let best="37", bd=1e9; for(const k of Object.keys(C16)){ if(k==="30") continue; const d=dist(h,C16[k]); if(d<bd){bd=d;best=k;} } return best; }
+function ratioTag(r){ const cls = r>=7?"okr": r>=4.5?"mid":"bad"; return `<span class="ratio ${cls}">${r.toFixed(1)}:1</span>`; }
+
+const OPTIONS = PALETTE.filter(([,h])=>contrast(h)>=4.5).map(([name,h])=>{
+  const s16=near16(h); return {name, hex:h, n256:near256(h), s16, safe: contrast(C16[s16])>=4.5};
+});
+
+// ---- state ----
+const pick = {};          // element -> option (hex) or badge bg code
+const famPick = {};
+function resetState(){ for(const k of ORDER) pick[k]=null; for(const f of FAMILIES) famPick[f.key]=f.hex; }
+resetState();
+
+// the colour an element shows at the chosen tier
+function fgOf(k){
+  const tier = document.getElementById("tier").value, c = CURRENT[k], p = pick[k];
+  if(c.badge) return "FFFFFF";
+  if(p){ const o = OPTIONS.find(o=>o.hex===p); if(tier==="true") return p; if(tier==="256") return x256hex(o.n256); return C16[o.s16]; }
+  if(c.plainBold) return c.hex;
+  if(c.fixed16) return C16["91"];      // bold red: conhost draws bold basic red as bright red
+  if(tier==="true") return c.hex;
+  if(tier==="256") return x256hex(c.n256);
+  return C16[c.s16];
+}
+function badgeBg(){ const p = pick.code || "45"; return BG16[p]; }
+function badgeFg(){ const p = pick.code || "45"; return ["46","43","47"].includes(p) ? "0C0C0C" : "F2F2F2"; }
+function esc(s){ return s.replace(/&/g,"&amp;").replace(/</g,"&lt;"); }
+function span(k, text){
+  if(!k) return esc(text);
+  if(k==="code") return `<span style="background:#${badgeBg()};color:#${badgeFg()};font-weight:700">${esc(text)}</span>`;
+  const c = CURRENT[k];
+  return `<span style="color:#${fgOf(k)};${c.bold?"font-weight:700":""}">${esc(text)}</span>`;
+}
+function famSpan(fk, text){
+  if(!document.getElementById("famOn").checked) return span("head", text);
+  return `<span style="color:#${famPick[fk]};font-weight:700">${esc(text)}</span>`;
+}
+function line(parts){ return parts.map(p=> typeof p==="string" ? esc(p) : span(p[0],p[1])).join(""); }
+
+// ---- sample lines, the way dsize prints them ----
+const BAR = (f)=>"█".repeat(Math.round(f*20))+"░".repeat(20-Math.round(f*20));
+const SAMPLES = {
+  row:   ()=> line([["row","  1"]," ",["value","48.2 GB   "]," ",["error"," 41.3%"],"  ",["bar",BAR(.41)]," ",["count","    18,204"],"  ",["date","2026-11-30"],"  ",["error","Program Files"]]),
+  group: ()=> line([["group","Group 2"],"  3 copies of ",["value","1.4 GB"]," · ",["value","2.8 GB"]," to free"]),
+  code:  ()=> line([["dee","C:\\dsize-test"]," [113.6 MB] ",["ok","[mem 1]"]," (",["code","f7b"],") > "]),
+  value: ()=> line(["Total ",["value","312.4 GB"]," in ",["count","1,204,551"]," files"]),
+  count: ()=> line([["row","  4"]," ",["value","2.1 GB    "]," ",["count","     9,812"]," files"]),
+  date:  ()=> line(["Newest ",["date","2026-12-05"],"   oldest ",["date","2009-03-14"]]),
+  dee:   ()=> line([["dee","["],["dust","████"],["dee","░░░░░░░░ ("],["eyes","◕‿◕"],["dee",")"]," ",["value","42.1 GB"]," · elapsed 0:41"]),
+  eyes:  ()=> line([["dee","("],["eyes","◕‿◕"],["dee",")"],["ok","✓"]," spotless"]),
+  meta:  ()=> line([["meta","Next: "],["row","3"],["meta"," or cd "],["row","3"],["meta"," goes there | show "],["row","3"],["meta"," | print"]]),
+  ok:    ()=> line([["ok","✓ "],"Moved ",["count","3"]," files, ",["value","1.2 GB"]," freed"]),
+  warn:  ()=> line([["row","  2"]," ",["value","6.0 GB    "]," ",["warn","  9.4%"],"  ",["warn","Users"]]),
+  error: ()=> line([["row","  1"]," ",["value","48.2 GB   "]," ",["error"," 41.3%"],"  ",["error","Windows"]]),
+  dust:  ()=> line([["dee","["],["dust","██████████"],["dee","░░░░░░ ("],["eyes","◔_◔"],["dee",")"]]),
+  danger:()=> line([["danger","Type  DELETE 3  to delete these 3 items (Recycle Bin):"]]),
+  head:  ()=> line([["head","  #   Size          %                        Files  Newest      Name"]]),
+  bar:   ()=> line([["row","  1"]," ",["value","48.2 GB   "]," ",["error"," 41.3%"],"  ",["bar",BAR(.41)]]),
+};
+
+function screen(){
+  const S = [];
+  S.push(line([["dee","C:\\"]," [312.4 GB] ",["ok","[mem 1]"]," (",["code","h7a"],") > ls"]));
+  S.push(SAMPLES.head());
+  S.push(line([["row","  1"]," ",["value","98.6 GB   "]," ",["error"," 31.6%"],"  ",["bar",BAR(.316)]," ",["count","   402,118"],"  ",["date","2026-12-06"],"  ",["error","Users"]]));
+  S.push(line([["row","  2"]," ",["value","61.0 GB   "]," ",["warn"," 19.5%"],"  ",["bar",BAR(.195)]," ",["count","   189,004"],"  ",["date","2026-12-05"],"  ",["warn","Windows"]]));
+  S.push(line([["row","  3"]," ",["value","60.0 GB   "]," ",["warn"," 19.2%"],"  ",["bar",BAR(.192)]," ",["count","    88,231"],"  ",["date","2026-11-30"],"  ",["warn","Program Files"]]));
+  S.push(line([["row","  4"]," ",["value","9.8 GB    "]," ","  3.1%","  ",["bar",BAR(.031)]," ",["count","     1,920"],"  ",["date","2025-06-02"],"  ","Games"]));
+  S.push(line([["meta","     ... 12 more folders (ls 16 to see all)"]]));
+  S.push(SAMPLES.meta());
+  S.push("");
+  S.push(line([["dee","C:\\"]," [312.4 GB] ",["ok","[mem 1]"]," (",["code","k2m"],") > dupes"]));
+  S.push(line([["group","Group 1"],"  2 copies of ",["value","4.3 GB"]," · ",["value","4.3 GB"]," to free"]));
+  S.push(line([["row","    1"]," ★ ",["date","2026-11-02"],"  C:\\Users\\me\\Downloads\\ubuntu.iso"]));
+  S.push(line([["row","    2"],"   ",["date","2025-03-18"],"  D:\\old\\ubuntu.iso"]));
+  S.push(line([["meta","Change it: dupes keep "],["row","3"],["meta"," (row) | keep group "],["group","2"],["meta"," copy 3 | keep old | keep new"]]));
+  S.push(line([["warn","! "],["meta","(412 system/app files skipped - add  system  to include them)"]]));
+  S.push("");
+  S.push(SAMPLES.dee());
+  S.push(SAMPLES.eyes() + line(["   ",["ok","✓ "],"done   ",["warn","(◔_◔)! "],"warning   ",["error","(x_x)⚡ "],"error"]));
+  S.push(SAMPLES.danger());
+  S.push("");
+  S.push(line([["dee","C:\\"]," [312.4 GB] (",["code","p3x"],") > help"]));
+  S.push(famSpan("look","Look    ")+esc("  ls [n|files] | tree | top | find <name> | media | docs | goto <code>"));
+  S.push(famSpan("clean","Clean   ")+esc("  dupes | similar | empty | inactive 12m | old 6m | scour <name>"));
+  S.push(famSpan("change","Change  ")+esc("  delete <#s> | move <#s> [to <folder>] | restore"));
+  S.push(famSpan("tools","Tools   ")+esc("  hash <#> | bench | diskinfo | export | diff"));
+  S.push(famSpan("settings","Settings")+esc("  anim | glyphs | plain | wt | console | colours"));
+  document.getElementById("screen").innerHTML = S.join("\n");
+}
+
+function currentCell(k){
+  const c = CURRENT[k];
+  if(c.badge) return `<span class="sample" style="background:#${BG16["45"]};color:#F2F2F2;font-weight:700"> f7b </span><br><span class="tier">16-colour codes 1;37;45 at every level (the prompt only knows these)</span><br>${ratioTag(contrast("F2F2F2",BG16["45"]))} <span class="tier">white on purple</span>`;
+  if(c.plainBold) return `<span class="sw" style="background:#${c.hex}"></span> <span class="tier">${k==="head"?"bold, normal text colour (SGR 1)":"normal text colour, no code"}</span>`;
+  if(c.fixed16) return `<span class="sw" style="background:#${C16["91"]}"></span> <span class="tier">bold red (1;31) at every level, on purpose</span><br>${ratioTag(contrast(C16["91"]))}`;
+  return `<div class="tiers"><span class="sw" style="background:#${c.hex}"></span><span class="mono">#${c.hex}</span>${c.bold?'<span class="tag">bold</span>':''}</div>
+    <div class="tiers"><span class="tier">256:</span><span class="sw s" style="background:#${x256hex(c.n256)}"></span><span class="tier">${c.n256}</span>
+    <span class="tier">16:</span><span class="sw s" style="background:#${C16[c.s16]}"></span><span class="tier">${c.s16} ${C16NAME[c.s16]}</span></div>
+    <div class="tier">contrast ${ratioTag(contrast(c.hex))} / 16-col ${ratioTag(contrast(C16[c.s16]))}</div>`;
+}
+function pickCell(k){
+  const c = CURRENT[k];
+  if(c.badge){
+    return `<select data-k="${k}">${BADGES.map(([n,v])=>`<option value="${v}">${n}</option>`).join("")}</select>`;
+  }
+  const opts = OPTIONS.map(o=>`<option value="${o.hex}">${o.name} #${o.hex}${o.safe?" (16-safe)":""}</option>`).join("");
+  return `<select data-k="${k}"><option value="">Keep current</option>${opts}</select><div class="tier" id="pi-${k}"></div>`;
+}
+function buildTable(){
+  const tb = document.querySelector("#elements tbody");
+  tb.innerHTML = ORDER.map(k=>`<tr id="tr-${k}"><td><b>${CURRENT[k].label}</b><br><span class="dim" style="font-size:13px">${CURRENT[k].use}</span><br><span class="tier mono">${k}</span></td>
+    <td>${currentCell(k)}</td><td>${pickCell(k)}</td><td><div class="sample" id="sm-${k}"></div></td></tr>`).join("");
+  tb.querySelectorAll("select").forEach(s=>s.addEventListener("change", e=>{
+    const k = e.target.dataset.k; pick[k] = e.target.value && !(k==="code" && e.target.value==="45") ? e.target.value : null; refresh(); }));
+}
+function buildPalette(){
+  document.getElementById("palette").innerHTML = OPTIONS.map(o=>`<div class="card">
+    <div><span class="sw" style="background:#${o.hex}"></span> <b>${o.name}</b>${o.safe?'<span class="tag safe">16-safe</span>':''}</div>
+    <div class="name mono">#${o.hex} · 256: ${o.n256} · 16: ${o.s16} ${C16NAME[o.s16]} · ${ratioTag(contrast(o.hex))}</div>
+    <div class="ex"><span style="color:#${o.hex};font-weight:700">  5</span> <span style="color:#${o.hex}">12.4 GB   2026-11-30   1,920</span></div>
+    <div class="ex" style="font-size:12px"><span class="dim">16-col: </span><span style="color:#${C16[o.s16]};font-weight:700">  5</span> <span style="color:#${C16[o.s16]}">12.4 GB</span></div>
+  </div>`).join("");
+}
+function buildFamilies(){
+  const opts = OPTIONS.map(o=>`<option value="${o.hex}">${o.name} #${o.hex}</option>`).join("");
+  document.getElementById("families").innerHTML = FAMILIES.map(f=>`<div><b style="color:#${f.hex}" id="fl-${f.key}">${f.name}</b><br>
+    <span class="dim" style="font-size:12px">${f.what}</span><br><select data-f="${f.key}">${opts}</select></div>`).join("");
+  document.querySelectorAll("#families select").forEach(s=>{ s.value = famPick[s.dataset.f];
+    s.addEventListener("change", e=>{ famPick[e.target.dataset.f]=e.target.value; refresh(); }); });
+}
+function output(){
+  const L = ["dsize colours (from dsize-colours.html, based on 1.12.8)"];
+  for(const k of ORDER){
+    const c = CURRENT[k], p = pick[k];
+    if(c.badge){ const b = BADGES.find(x=>x[1]===(p||"45")); L.push(`${p?"* ":"  "}${k} = ${b[0].replace(" (current)","")} (16-col ${["46","43","47"].includes(p)?"30":"1;37"};${p||"45"})`); continue; }
+    if(!p){ L.push(`  ${k} = current${c.plainBold||c.fixed16?"":" #"+c.hex+" / 256:"+c.n256+" / 16:"+c.s16}`); continue; }
+    const o = OPTIONS.find(o=>o.hex===p);
+    L.push(`* ${k} = ${o.name} #${o.hex} / 256:${o.n256} / 16:${o.s16}`);
+  }
+  const on = document.getElementById("famOn").checked;
+  L.push(`${(on && FAMILIES.every(f=>famPick[f.key]===f.hex))?"  ":"* "}command families = ${on?"on":"off"}` + (on ? ": " + FAMILIES.map(f=>`${f.key} #${famPick[f.key]}`).join(", ") : ""));
+  L.push("(* = changed)");
+  return L.join("\n");
+}
+function refresh(){
+  for(const k of ORDER){
+    document.getElementById("sm-"+k).innerHTML = SAMPLES[k]();
+    document.getElementById("tr-"+k).classList.toggle("changed", !!pick[k]);
+    const pi = document.getElementById("pi-"+k);
+    if(pi){ const o = OPTIONS.find(o=>o.hex===pick[k]);
+      pi.innerHTML = o ? `256: ${o.n256} · 16: ${o.s16} ${C16NAME[o.s16]} · ${ratioTag(contrast(o.hex))}${o.safe?"":' <span class="bad">16-col form is dim</span>'}` : ""; }
+  }
+  for(const f of FAMILIES){ const el=document.getElementById("fl-"+f.key); if(el) el.style.color = "#"+famPick[f.key]; }
+  screen();
+  document.getElementById("out").value = output();
+}
+document.getElementById("tier").addEventListener("change", refresh);
+document.getElementById("famOn").addEventListener("change", refresh);
+document.getElementById("resetAll").addEventListener("click", ()=>{
+  resetState(); document.getElementById("famOn").checked=true;
+  document.querySelectorAll("#elements select").forEach(s=>s.selectedIndex=0);
+  document.querySelectorAll("#families select").forEach(s=>s.value=famPick[s.dataset.f]); refresh(); });
+document.getElementById("copy").addEventListener("click", async ()=>{
+  const t = document.getElementById("out");
+  try { await navigator.clipboard.writeText(t.value); } catch(e) { t.select(); document.execCommand("copy"); }
+  document.getElementById("copied").textContent = "Copied. Paste it into the dsize thread.";
+});
+buildTable(); buildPalette(); buildFamilies(); refresh();
+</script>
+</body>
+</html>
