@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""
-dsize.py - lightweight TreeSize-style disk auditor (stdlib only, Python 3.9+).
+dsize.py - lightweight disk space auditor (stdlib only, Python 3.9+).
 
 Usage:
     python dsize.py                pick drive(s) from a list of connected drives
@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.14"
+VERSION = "1.14.1"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -275,9 +275,9 @@ for _fam, _words in (
         ("look", "drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
                  " info diff mem meta media docs play open show limit bin"),
         ("clean", "scour inactive empty dupes similar"),
-        ("change", "delete move restore mkdir md rename ren collect bridge unbridge"),
+        ("change", "delete move restore mkdir md rename ren collect bridge unbridge keep"),
         ("tools", "match print ticked export hash diskinfo bench threads"),
-        ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help")):
+        ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
 HINT_ALIASES = ("same", "big")       # aliases that are everyday words: never coloured as commands in hints
@@ -287,8 +287,8 @@ HINT_SWITCHES = set((
     " groups t b s a d n f p system files deep levels last set preview load save reset families symlink hardlink"
     " junction shortcut auto quick full history test now exact near clean apps min unicode ascii dark reader campbell"
     " large font size fonttest md5 sha1 sha256 name video audio image pdf word excel ppt text with details contains"
-    " drive by path go folder where adv advanced").split())
-CHANGE_WORDS = set("move delete paste copy clean restore flush purge".split())     # these make a mem/dupes phrase 'change'
+    " drive by path go folder where adv advanced label source date year day ext reset").split())
+CHANGE_WORDS = set("move delete paste copy clean restore flush purge keep".split())     # these make a mem/dupes phrase 'change'
 HINT_STARTERS = set("| or then next: use: now: try: e.g. e.g.: type with also basket: example: examples:".split())
 
 
@@ -926,6 +926,178 @@ def _drain_keys():
         pass
 
 
+# ---------- a little something for Dee ----------
+class _GameKeys(object):
+    """Single key presses while the rescue plays (cbreak on POSIX, msvcrt on Windows). Always restores the console."""
+    def __init__(self):
+        self.saved = None
+
+    def __enter__(self):
+        if not IS_WIN:
+            try:
+                import termios
+                import tty
+                fd = sys.stdin.fileno()
+                self.saved = (fd, termios.tcgetattr(fd))
+                tty.setcbreak(fd)
+            except Exception:
+                self.saved = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.saved:
+            try:
+                import termios
+                termios.tcsetattr(self.saved[0], termios.TCSADRAIN, self.saved[1])
+            except Exception:
+                pass
+        _drain_keys()
+        return False
+
+    @staticmethod
+    def read():
+        """The key pressed, or '' when none is waiting."""
+        if not _key_pressed():
+            return ""
+        try:
+            if IS_WIN:
+                import msvcrt
+                return msvcrt.getwch()
+            return os.read(sys.stdin.fileno(), 1).decode("utf-8", "replace")
+        except Exception:
+            return "\n"
+
+
+def dee_rescue(key=None, sleep=None, out=None, rng=None, frame=0.07, limit=20.0):
+    """Dee fell in. Time the throw, the float lands, pull him aboard. Returns how it ended
+    ('caught', 'wave' or 'skipped'). key() -> '' or the key pressed (Esc or q skips to the happy end)."""
+    key = key or _GameKeys.read
+    sleep = sleep or time.sleep
+    out = out or sys.stdout
+    rng = rng or random.Random()
+    W, BOAT = 44, 7
+    u = T.unicode
+    dee = rng.randint(26, 36)
+    boat = T.c("value", "\\____/")
+    t0, ticks = time.time(), [0]
+
+    def water(col):
+        return T.brand(col, W, "~") if T.color != "none" else "~"
+
+    def draw(float_at=None, rope=0, face=None, msg="", meter=None, first=False):
+        sky = [" "] * W
+        sea = [water(c) for c in range(W)]
+        for c in range(BOAT, min(W, BOAT + rope)):
+            sea[c] = T.c("meta", "-")
+        if float_at is not None:
+            col, row = float_at
+            if 0 <= col < W:
+                (sky if row == 0 else sea)[col] = T.c("warn", "○" if u else "o")
+        f = face or T.face("warn")
+        span = vis_len(f)
+        cells = sea[:dee] + [f] + sea[dee + span:]
+        sea_line = boat + " " + "".join(cells[BOAT:])
+        if meter is not None:
+            pos = int(meter * 19)
+            gauge = "".join(T.c("eyes", "|") if i == pos else T.c("dust", "-") for i in range(20))
+            msg = "throw  [%s]  %s" % (gauge, msg)
+        lines = ["  " + "".join(sky), "  " + sea_line, "  " + msg]
+        if not first:
+            out.write("\033[%dF" % len(lines))
+        out.write("\n".join(l + "\033[K" for l in lines) + "\n")
+        out.flush()
+        ticks[0] += 1
+
+    def wait(n=1):
+        for _ in range(n):
+            sleep(frame)
+
+    def timed_out():
+        return time.time() - t0 > limit
+
+    out.write("\033[?25l")
+    result = "caught"
+    try:
+        draw(msg="Dee went overboard! Any key throws the float.", first=True)
+        wait(10)
+        for attempt in range(3):
+            p, d, k = 0.0, 1, ""
+            for n in range(int(5.0 / frame)):           # the gauge swings; a key throws (on its own after 5 s)
+                p += d * 0.06
+                if p >= 1 or p <= 0:
+                    p, d = max(0.0, min(1.0, p)), -d
+                draw(meter=p, msg="any key throws")
+                k = key()
+                if k or timed_out():
+                    break
+                wait()
+            if k in ("\x1b", "q", "Q"):
+                result = "skipped"
+                break
+            target = BOAT + 2 + int(p * (W - BOAT - 4))
+            steps = 8
+            for s in range(1, steps + 1):
+                col = BOAT + int((target - BOAT) * s / float(steps))
+                draw(float_at=(col, 0 if s < steps else 1), msg="...")
+                wait()
+            miss = target - (dee + 2)
+            if abs(miss) <= 2:
+                break
+            if attempt == 2 or timed_out():
+                result = "wave"
+                draw(float_at=(target, 1), msg="A friendly wave carries Dee to the float.")
+                wait(12)
+                break
+            dee = max(BOAT + 3, min(W - 7, dee + (-2 if miss < 0 else 2)))
+            draw(float_at=(target, 1), msg="Splash! %s. Dee paddles closer - try again." %
+                 ("Too short" if miss < 0 else "Too far"))
+            wait(14)
+        if result != "skipped":
+            draw(rope=dee - BOAT, msg="Got him! Pulling in...")
+            wait(6)
+            start = dee
+            while dee > BOAT + 1:
+                dee -= 1
+                frac = (start - dee) / float(max(1, start - BOAT - 1))
+                draw(rope=dee - BOAT, face=T.face("working", frac), msg="Pulling in...")
+                wait()
+        dee = BOAT + 1
+        boat = T.c("value", "\\_") + T.face("done") + T.c("value", "_/")
+        span_end = "Dee is aboard and dry. Thanks for the lift!"
+        sky = "  " + " " * W
+        sea = "  " + boat + " " + "".join(water(c) for c in range(BOAT + 6, W))
+        out.write("\033[3F" + sky + "\033[K\n" + sea + "\033[K\n  " + T.c("ok", span_end) + "\033[K\n")
+    except KeyboardInterrupt:
+        result = "skipped"
+        out.write("\n  %s Dee climbs back in on his own. He's fine.\n" % T.face("done"))
+    finally:
+        out.write("\033[?25h")
+        out.flush()
+    return result
+
+
+WHOIS_DEE = [
+    "Dee was put together late one night at Chokepoint Labs: a spare vacuum motor,",
+    "two pie-chart eyes, and one stubborn idea - nobody should lose an afternoon",
+    "hunting for a file they already own.",
+    "His maker, whose name is in no log file, gave him one order before sending him into the drives:",
+    "  \"Sweep the dark bars clean, count every byte twice,",
+    "   and never throw away what someone still needs.\"",
+    "Since then Dee has rolled through folders deeper than any map, past duplicates,",
+    "forgotten downloads and bins nobody emptied, and he always comes back with his eyes full.",
+    "He asks for one thing only: type the phrase before anything is deleted. That is his oath too.",
+    "His mission: show you where the space went, keep what matters in one place,",
+    "and leave every drive spotless.",
+]
+
+
+def whois_dee():
+    print("%s  %s" % (T.face("done") or "Dee", T.c("eyes", "whois dee")))
+    for line in WHOIS_DEE:
+        print("  " + T.c("explain", line))
+    print("  " + T.c("meta", "- from the Chokepoint Labs archive"))
+
+
 class Live(object):
     """A live status area for a long job.
     Animated consoles: a daemon thread redraws it up to 10 times a second, so the work itself never waits on the
@@ -1206,7 +1378,7 @@ def data_dir():
     return d
 
 
-SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours")   # chosen with anim / glyphs / plain / wt / threads
+SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to")   # chosen with anim / glyphs / plain / wt / threads
 
 
 def load_settings():
@@ -2870,6 +3042,95 @@ def name_problem(name):
     if len(name) > 255:
         return "the name is longer than 255 characters"
     return None
+
+
+# ---------- 1.14.1: sub-folder layout for collect / keep ----------
+LAYOUT_RULES = collections.OrderedDict([          # by <word>: template
+    ("source", "{source}"), ("type", "{type}"), ("date", "{yyyy}-{mm}"), ("month", "{yyyy}-{mm}"),
+    ("year", "{yyyy}"), ("day", "{yyyy}-{mm}-{dd}"), ("drive", "{drive}"), ("label", "{label}"), ("ext", "{ext}"),
+    ("tree", "{path}"), ("flat", ""),
+])
+LAYOUT_DEFAULT = "{source}"
+LAYOUT_FIELDS = ("source", "type", "yyyy", "mm", "dd", "drive", "label", "ext", "path")
+ARCHIVE_EXT = set(".zip .rar .7z .tar .gz .tgz .bz2 .xz .iso .img .cab".split())
+PROGRAM_EXT = set(".exe .msi .msix .appx .bat .cmd .ps1 .apk .dmg .jar".split())
+TYPE_FOLDERS = {"image": "Images", "video": "Videos", "audio": "Audio"}
+
+
+def layout_template(word):
+    """'type' / 'by type' / '{type}/{yyyy}' / 'flat' -> template text, or None when it isn't one."""
+    w = (word or "").strip().strip('"')
+    if w.lower() in LAYOUT_RULES:
+        return LAYOUT_RULES[w.lower()]
+    if "{" in w:
+        bad = [f for f in re.findall(r"\{([^}]*)\}", w) if f not in LAYOUT_FIELDS]
+        return None if bad else w.replace("\\", "/").strip("/")
+    return None
+
+
+def layout_name(tpl):
+    """How a template is said in messages: 'flat', 'by type', or the template itself."""
+    for k, v in LAYOUT_RULES.items():
+        if v == tpl and k not in ("month",):
+            return "flat (all side by side)" if k == "flat" else "keep original paths (tree)" if k == "tree" \
+                else "by %s  (%s)" % (k, v)
+    return tpl
+
+
+def type_folder(t, path):
+    if t == "folder":
+        return "Folders"
+    kind = media_kind(path)
+    if kind:
+        return TYPE_FOLDERS[kind]
+    if doc_kind(path):
+        return "Documents"
+    ext = os.path.splitext(path)[1].lower()
+    if ext in ARCHIVE_EXT:
+        return "Archives"
+    if ext in PROGRAM_EXT:
+        return "Programs"
+    return "Other"
+
+
+def _safe_part(text):
+    """One folder name made safe for Windows (bad characters become _, never empty or reserved)."""
+    t = "".join("_" if ch in BAD_NAME_CHARS or ord(ch) < 32 else ch for ch in text).strip().rstrip(".")
+    if not t:
+        return "_"
+    if t.split(".")[0].lower() in WIN_RESERVED:
+        t = "_" + t
+    return t[:120]
+
+
+def layout_subfolder(tpl, t, path, mtime=None, label=None):
+    """The sub-folder (relative) an item goes into under the destination, for a layout template."""
+    if not tpl:
+        return ""
+    parent = os.path.dirname(path.rstrip("\\/"))
+    drive = os.path.splitdrive(path)[0].rstrip(":") or "root"
+    try:
+        tm = time.localtime(mtime if mtime else os.stat(lp(path)).st_mtime)
+    except (OSError, OverflowError, ValueError):
+        tm = None
+    vals = {
+        "source": os.path.basename(parent.rstrip("\\/")) or drive,
+        "type": type_folder(t, path),
+        "yyyy": time.strftime("%Y", tm) if tm else "no date", "mm": time.strftime("%m", tm) if tm else "00",
+        "dd": time.strftime("%d", tm) if tm else "00",
+        "drive": drive, "label": label or "no label",
+        "ext": (os.path.splitext(path)[1].lower().lstrip(".") or "no extension") if t == "file" else "folders",
+        "path": os.path.splitdrive(parent)[1].strip("\\/"),
+    }
+    parts = []
+    for seg in tpl.split("/"):
+        if seg == "{path}":
+            parts += [_safe_part(x) for x in re.split(r"[\\/]", vals["path"]) if x]
+            continue
+        text = re.sub(r"\{(\w+)\}", lambda m: vals.get(m.group(1), m.group(0)), seg)
+        if text.strip():
+            parts.append(_safe_part(text))
+    return os.path.join(*parts) if parts else ""
 
 
 def is_link(p):
@@ -5830,7 +6091,16 @@ rescan drive   the whole drive this folder is on
     def emptyline(self):
         pass
 
+    def _help_dee(self):
+        if not (T.animate and T.faces and T.motion_ok and sys.stdout.isatty() and sys.stdin.isatty()):
+            print("%s Dee is safe and dry. (He only falls in when things are moving.)" % (T.mark("done") or "Dee:"))
+            return
+        with _GameKeys():
+            dee_rescue()
+
     def default(self, line):
+        if " ".join(line.lower().split()) in ("whois dee", "who is dee", "whois dee?", "who is dee?"):
+            return whois_dee()
         w = norm_code(line.split()[0]) if line.split() else ""
         if w in self.views:
             print("%s is a view code - type  goto %s  to go back to it." % (T.c("code", w), T.c("code", w)))
@@ -5885,7 +6155,7 @@ rescan drive   the whole drive this folder is on
     # --- 1.12.5: limit for every list (Chokepoint Labs) ---
     LIMIT_REFUSE = ("delete", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
                     "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
-                    "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren")
+                    "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout")
 
     def _cap(self, n):
         """A command's own row count, or all rows while a limit is in force (the limit then picks them)."""
@@ -6004,7 +6274,7 @@ rescan drive   the whole drive this folder is on
         self._view_render = None
 
     # --- 1.12.1: view codes and goto (Chokepoint Labs) ---
-    CHANGE_WORDS = ("delete", "move", "restore")
+    CHANGE_WORDS = ("delete", "move", "restore", "keep")
 
     def _after_cmd(self, line, before, cap):
         """A command that put a new list on screen gets a new code for this run (shown in the prompt)."""
@@ -7628,7 +7898,11 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         m = self._mem_word(text)
         if m is not None:                # 1.13: hash mem, hash mem 2, match mem 1
             rows = self._mem_rows(m)
-            return None if rows is None else [r[3] for r in rows]
+            if rows is None:
+                return None
+            if any(r[0] != "file" for r in rows):
+                print("Left out %d remembered folder(s) - this works on files." % sum(1 for r in rows if r[0] != "file"))
+            return [r[3] for r in rows if r[0] == "file"]
         desc, rows = self.last_rows
         if text and all(re.match(r"^(\d+(-\d+)?|all)$", t, re.I) for t in text.replace(",", " ").split()) \
                 and not os.path.exists(text) and (desc or "").startswith(self.BIN_DESC):
@@ -7844,12 +8118,25 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  mem trace [#s]                   where each file came from, where it is now, and whether it
                                                   changed; a missing file is looked for by content in the scan
                  Any command takes mem as its input:  hash mem | open mem 2 | show mem 1 | collect mem to D:\x
-                 | bridge mem | delete mem 3 | move mem | rename mem 2 <new name> | match mem 1"""
+                 | bridge mem | delete mem 3 | move mem | rename mem 2 <new name> | match mem 1
+             1.14.1 - review, then keep:
+                 mem add <#s|path>   folders can be remembered too (whole folder, with its size and file count)
+                 mem label <#s> <word>   put a label on items (keep, maybe, trip...);  mem label 3 -   takes it off
+                 mem @keep           show only items labelled keep;  @keep works wherever mem takes numbers:
+                                     mem keep @keep to D:\Managed | collect mem @maybe | mem remove @junk
+                 mem keep [#s|@lbl] [to <folder>] [by <rule>|flat]   copy, check, then send the originals to the
+                                     Recycle Bin (typed KEEP phrase); mem then points at the kept copies"""
         words = arg.split(None, 1)
         sub = words[0].lower() if words else "list"
         rest = words[1] if len(words) > 1 else ""
         if sub in ("list", "ls", "show"):
-            return self._mem_list()
+            return self._mem_list(rest)
+        if sub.startswith("@"):
+            return self._mem_list(arg)
+        if sub in ("label", "tag", "note"):
+            return self._mem_label(rest)
+        if sub == "keep":
+            return self.do_keep("mem " + rest)
         if sub in ("cd", "go", "goto", "folder") or sub.isdigit():
             return self._mem_cd(arg if sub.isdigit() else rest)
         if sub == "add":
@@ -7863,35 +8150,112 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if sub == "in" or sub.startswith(("here", "all")):
             return self._mem_check(arg)
         # 1.13: the basket
-        if sub in ("paste", "copy", "cp"):
-            return self.do_collect("mem %s%s" % (rest, "" if " to " in " %s " % rest.lower() else " to here"))
-        if sub in ("move", "mv"):
-            return self.do_collect("move mem %s%s" % (rest, "" if " to " in " %s " % rest.lower() else " to here"))
+        if sub in ("paste", "copy", "cp", "move", "mv"):
+            to = "" if " to " in " %s " % rest.lower() else " to here"
+            # 1.14.1: pasting into the folder you are in stays flat unless a layout is asked for
+            flat = "" if re.search(r"(^|\s)(by|layout|tree|flat)(\s|$)", rest.lower()) or to == "" else " flat"
+            return self.do_collect("%smem %s%s%s" % ("move " if sub in ("move", "mv") else "", rest, to, flat))
         if sub == "delete":
             return self.do_delete("mem " + rest)
         if sub in ("trace", "where", "origin", "status"):
             return self._mem_trace(rest)
         print(T.hint("Use:  mem | mem add <#s|path> | mem cd <#> | mem check [in <folder>] | mem remove <#s> | mem clear"))
         print(T.hint("      mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s> | mem trace"))
+        print(T.hint("      mem label <#s> <word> | mem @<word> | mem keep [#s|@word] to <folder>"))
 
-    def _mem_list(self):
+
+    def _mem_list(self, text=""):
         items = self._mem_load()
         if not items:
-            print(T.hint("Memory is empty. Add files from any list:  mem add 1 3   or by path:  mem add \"D:\\x\\file.mp4\""))
+            print(T.hint("Memory is empty. Add files or folders from any list:  mem add 1 3   or by path:  mem add \"D:\\x\\file.mp4\""))
             return
-        print("%s%d file(s) in memory, %s%s" % (C["b"], len(items), hs(sum(i["size"] for i in items)), C["x"]))
+        want = [w for w in text.split() if w.startswith("@")]
+        try:
+            show = set(self._mem_sel(" ".join(want), items)) if want else set(range(len(items)))
+        except ValueError as ex:
+            print(str(ex).capitalize())
+            return
+        nf = sum(1 for it in items if it.get("type") == "folder")
+        what = "%d item%s" % (len(items), "" if len(items) == 1 else "s") if nf else \
+            "%d file%s" % (len(items), "" if len(items) == 1 else "s")
+        print("%s%s in memory, %s%s%s" % (C["b"], what, hs(sum(i["size"] for i in items)),
+                                          "  (%d folder%s)" % (nf, "" if nf == 1 else "s") if nf else "", C["x"]))
+        if want:
+            print("  %s" % T.c("meta", "only those labelled %s (%d) - the numbers stay the mem numbers"
+                               % (" or ".join(want), len(show))))
         for n, it in enumerate(items, 1):
+            if n - 1 not in show:
+                continue
             gone = "" if os.path.exists(lp(it["path"])) else "  %s(original no longer there)%s" % (C["d"], C["x"])
-            print("%s  %s %s  %s%s%s  %s%s" % (T.num(n, 4), T.size(hs(it["size"])), T.date(fd(it.get("mtime"))), C["d"],
-                                              it["sha256"][:12],
-                                                C["x"], it["path"], gone))
+            if it.get("type") == "folder":
+                ident = "%-12s" % ("folder %s" % "{:,}".format(it.get("files", 0)))
+            else:
+                ident = (it.get("sha256") or "")[:12]
+            lbl = "  %s@%s%s" % (C["y"], it["label"], C["x"]) if it.get("label") else ""
+            print("%s  %s %s  %s%s%s  %s%s%s" % (T.num(n, 4), T.size(hs(it["size"])), T.date(fd(it.get("mtime"))),
+                                                C["d"], ident, C["x"], it["path"], lbl, gone))
         # 1.12.3 (Chokepoint Labs): the mem list is the current numbered list, so open/show/hash/cd/1 act on mem items
-        self.remember(self.MEM_DESC, [("file", it["size"], it.get("mtime"), it["path"]) for it in items])
+        self.remember(self.MEM_DESC, [self._mem_row(it) for it in items])
         print(T.hint("Next: 1 or cd 1 goes to its folder | open 1 | show 1 | hash 1 | mem remove 1"))
-        print(T.hint("Basket: mem paste (copy here) | mem move | mem trace | collect mem to <folder> | bridge mem"))
-        print(T.hint("Check them all:  mem check  (here)  |  mem check in all  |  mem check in D:\\Backup"))
+        print(T.hint("Review: mem label 1-3 keep | mem @keep | mem keep @keep to <folder> | mem trace"))
+        print(T.hint("Basket: mem paste (copy here) | mem move | collect mem to <folder> | bridge mem | mem check"))
 
-    MEM_DESC = "mem (remembered files)"
+    @staticmethod
+    def _mem_row(it):
+        """A mem entry as a list row (type, size, mtime, path)."""
+        return (it.get("type", "file"), it["size"], it.get("mtime"), it["path"])
+
+    @staticmethod
+    def _mem_sel(sel, items):
+        """'1-3 @keep 7' -> sorted 0-based indexes (numbers and @labels together). Raises ValueError."""
+        nums, out = [], set()
+        for tok in sel.replace(",", " ").split():
+            if tok.startswith("@"):
+                want = tok[1:].lower()
+                hit = [i for i, it in enumerate(items) if (it.get("label") or "").lower() == want
+                       or (want in ("none", "-", "") and not it.get("label"))]
+                if not hit:
+                    have = sorted(set("@" + it["label"] for it in items if it.get("label")))
+                    raise ValueError("nothing in mem is labelled %s (labels now: %s)" % (tok, ", ".join(have) or "none"))
+                out.update(hit)
+            else:
+                nums.append(tok)
+        if nums or not out:
+            out.update(parse_sel(" ".join(nums) or "all", len(items)))
+        return sorted(out)
+
+    def _mem_label(self, text):
+        """1.14.1: mem label <#s|@lbl> <word>  (word '-' takes the label off)."""
+        items = self._mem_load()
+        words = text.split()
+        if not items:
+            print(T.hint("Memory is empty - add files or folders first:  mem add 1 3"))
+            return
+        if len(words) < 2:
+            print(T.hint("Say which and the label:  mem label 1-3 keep  |  mem label 4 maybe  |  mem label 2 -  (takes it off)"))
+            return
+        word = words[-1].lstrip("@")
+        if word != "-" and not re.match(r"^[\w.+-]{1,24}$", word, re.U):
+            print("A label is one word (letters, digits, - _ . +), up to 24 characters: e.g. keep, maybe, trip-2024.")
+            return
+        try:
+            idx = self._mem_sel(" ".join(words[:-1]), items)
+        except ValueError as ex:
+            print("%s (mem holds %d items - mem lists them)." % (str(ex).capitalize(), len(items)))
+            return
+        for i in idx:
+            if word == "-":
+                items[i].pop("label", None)
+            else:
+                items[i]["label"] = word
+        self._mem_save(items)
+        if word == "-":
+            print("Label taken off %d item%s." % (len(idx), "" if len(idx) == 1 else "s"))
+        else:
+            print(T.hint("%d item%s labelled @%s. Next: mem @%s | mem keep @%s to <folder> | collect mem @%s"
+                         % (len(idx), "" if len(idx) == 1 else "s", word, word, word, word)))
+
+    MEM_DESC = "mem (remembered items)"
 
     def _mem_row_cd(self, text):
         """A number on the mem list on screen (also a limited one): the folder of that row's file."""
@@ -7906,17 +8270,27 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 return self._mem_cd(str(i))
         print("That file is no longer in memory (mem lists what is).")
 
+
     def _mem_cd(self, text):
-        """1.12.3 (Chokepoint Labs): go inside dsize to the folder holding a remembered file."""
+        """1.12.3 (Chokepoint Labs): go inside dsize to the folder holding a remembered file (1.14.1: or into a remembered
+        folder)."""
         items = self._mem_load()
         t = text.strip()
         if not items:
             print("Memory is empty.")
             return
         if not t.isdigit() or not 1 <= int(t) <= len(items):
-            print(T.hint("Say which remembered file, e.g.  mem cd 1  (mem lists them, 1-%d)" % len(items)))
+            print(T.hint("Say which remembered item, e.g.  mem cd 1  (mem lists them, 1-%d)" % len(items)))
             return
-        p = items[int(t) - 1]["path"]
+        it = items[int(t) - 1]
+        p = it["path"]
+        if it.get("type") == "folder":
+            if not os.path.isdir(lp(p)):
+                print("The remembered folder mem %s is gone: %s  (mem trace)" % (t, p))
+                return
+            self._jump(p)
+            print("  %s" % T.c("meta", "inside remembered folder mem %s" % t))
+            return
         folder = os.path.dirname(p.rstrip("\\/"))
         if not os.path.isdir(lp(folder)):
             print("The folder of mem %s is gone: %s  (mem check finds copies by content)" % (t, folder))
@@ -7926,19 +8300,63 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         self._jump(folder)
         print("  %s" % T.c("meta", "mem %s is in this folder: %s   (ls files lists the files here)" % (t, os.path.basename(p))))
 
+
     def _mem_add(self, text):
+        """Files and (1.14.1) folders: numbers from the last list, 'here' (the folder you are in) or a path."""
         if not text.strip():
-            print(T.hint("Say which: mem add 1 3 5-7 (from the last list), mem add all, or mem add <path>"))
+            print(T.hint("Say which: mem add 1 3 5-7 (from the last list), mem add all, mem add here, or mem add <path>"))
             return
-        files = self._file_arg(text)
-        if not files:
+        t = text.strip().strip('"')
+        if t.lower() in ("here", "."):
+            paths = [("folder", self.cur.path())]
+        elif self._mem_word(t) is not None:
+            print("Those are already in mem.")
             return
+        elif all(re.match(r"^(\d+(-\d+)?|all)$", w, re.I) for w in t.replace(",", " ").split()) \
+                and not os.path.exists(t):
+            desc, rows = self.last_rows
+            if (desc or "").startswith(self.BIN_DESC):
+                print(T.hint("Items in the Recycle Bin can't be remembered - put them back first:  bin restore %s" % t))
+                return
+            if not rows:
+                print("No list yet - list files or folders first (ls, top, find, media...) or give a full path.")
+                return
+            try:
+                paths = [("folder" if rows[i][0] == "folder" else "file", rows[i][3]) for i in parse_sel(t, len(rows))]
+            except ValueError as ex:
+                print("%s." % str(ex).capitalize())
+                return
+        else:
+            p = norm_root(t if os.path.isabs(t) or t[1:2] == ":" else os.path.join(self.cur.path(), t))
+            paths = [("folder" if os.path.isdir(lp(p)) else "file", p)]
         items = self._mem_load()
-        have = {i["sha256"] for i in items}
+        have = set(i.get("sha256") for i in items if i.get("sha256"))
+        folders = set(os.path.normcase(os.path.normpath(i["path"])) for i in items if i.get("type") == "folder")
         added = 0
-        for p in files:
+        for kind, p in paths:
+            stamp = time.strftime("%Y-%m-%d %H:%M")
+            origin = os.path.dirname(p.rstrip("\\/"))
+            if kind == "folder" or os.path.isdir(lp(p)):
+                if not os.path.isdir(lp(p)):
+                    print("  skipped (no longer there): %s" % p)
+                    continue
+                if os.path.normcase(os.path.normpath(p)) in folders:
+                    print("  already in memory: %s" % p)
+                    continue
+                if protected_reason(p) == "drive root":
+                    print("  skipped (a whole drive): %s" % p)
+                    continue
+                sys.stdout.write("  measuring folder %s ..." % os.path.basename(p.rstrip("\\/")))
+                sys.stdout.flush()
+                fsc, now = folder_now(p)
+                items.append({"type": "folder", "path": p, "size": now.size, "mtime": now.newest or None,
+                              "files": now.files, "sha256": None, "quick": None, "added": stamp, "origin": origin})
+                folders.add(os.path.normcase(os.path.normpath(p)))
+                added += 1
+                print(" %s, %s files" % (hs(now.size), "{:,}".format(now.files)))
+                continue
             if not os.path.isfile(lp(p)):
-                print("  skipped (not a file): %s" % p)
+                print("  skipped (not there): %s" % p)
                 continue
             st = os.stat(lp(p))
             if st.st_size == 0:
@@ -7954,14 +8372,16 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             if digest in have:
                 print(" already in memory (same content)")
                 continue
-            items.append({"path": p, "size": st.st_size, "mtime": st.st_mtime, "quick": quick_hash(p, st.st_size),
-                          "sha256": digest, "added": time.strftime("%Y-%m-%d %H:%M"),
-                          "origin": os.path.dirname(p.rstrip("\\/"))})     # 1.13: where it came from (mem trace)
+            items.append({"type": "file", "path": p, "size": st.st_size, "mtime": st.st_mtime,
+                          "quick": quick_hash(p, st.st_size), "sha256": digest, "added": stamp,
+                          "origin": origin})     # 1.13: where it came from (mem trace)
             have.add(digest)
             added += 1
             print(" done")
         self._mem_save(items)
-        print(T.hint("%d added - %d file(s) in memory. Go to any folder and type:  mem check" % (added, len(items))))
+        print(T.hint("%d added - %d item%s in memory. Next: mem | mem label 1 keep | mem check"
+                     % (added, len(items), "" if len(items) == 1 else "s")))
+
 
     def _mem_remove(self, text):
         items = self._mem_load()
@@ -7969,12 +8389,17 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("Memory is already empty.")
             return
         if not text.strip():
-            print(T.hint("Say which: mem remove 2  |  mem remove 1-3  |  mem clear"))
+            print(T.hint("Say which: mem remove 2  |  mem remove 1-3  |  mem remove @maybe  |  mem clear"))
             return
-        drop = set(parse_sel(text, len(items)))
+        try:
+            drop = set(self._mem_sel(text, items))
+        except ValueError as ex:
+            print("%s (mem holds %d items)." % (str(ex).capitalize(), len(items)))
+            return
         keep = [it for i, it in enumerate(items) if i not in drop]
         self._mem_save(keep)
-        print("Removed %d - %d file(s) left in memory." % (len(items) - len(keep), len(keep)))
+        print("Removed %d - %d item(s) left in memory. (The files themselves are not touched.)"
+              % (len(items) - len(keep), len(keep)))
 
     def _mem_check(self, text):
         items = self._mem_load()
@@ -7985,13 +8410,20 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         scope = self._scope(scope_txt)
         if scope is None:
             return
+        nums = [n for n, it in enumerate(items, 1) if it.get("type", "file") == "file"]
+        if len(nums) < len(items):              # 1.14.1: remembered folders are not looked for by content
+            print("  %s" % T.c("meta", "%d remembered folder(s) left out - mem check looks for copies of files"
+                               % (len(items) - len(nums))))
+        items = [items[n - 1] for n in nums]
+        if not items:
+            return
         print("%sLooking for %d remembered file(s) in %s%s" % (C["b"], len(items), scope.path(), C["x"]))
         targets = [dict(it) for it in items]
         found = self._find_copies(targets, scope)
         rows, total = [], 0
         for ti, it in enumerate(items):
             copies = self._copy_rows(found.get(ti, []), it["size"])
-            head = "%s#%d %s%s (%s)" % (C["b"], ti + 1, os.path.basename(it["path"]), C["x"], hs(it["size"]))
+            head = "%s#%d %s%s (%s)" % (C["b"], nums[ti], os.path.basename(it["path"]), C["x"], hs(it["size"]))
             if not copies:
                 print("%s - %sno copies%s" % (head, C["g"], C["x"]))
                 continue
@@ -8017,23 +8449,25 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return w[1] if len(w) > 1 else ""
         return None
 
+
     def _mem_rows(self, sel=""):
-        """Rows (type, size, mtime, path) of remembered files; sel picks some (1-3, all). Their mem numbers go in
-        self.mem_idx and their fingerprints in self.mem_sha. None = message printed."""
+        """Rows (type, size, mtime, path) of remembered items; sel picks some (1-3, all, @label). Their mem numbers
+        go in self.mem_idx, file fingerprints in self.mem_sha and labels in self.mem_label. None = message printed."""
         items = self._mem_load()
-        self.mem_idx, self.mem_sha = [], {}
+        self.mem_idx, self.mem_sha, self.mem_label = [], {}, {}
         if not items:
-            print(T.hint("Memory is empty. Add files from any list first:  mem add 1 3   (or a path:  mem add \"D:\\x\\a.mp4\")"))
+            print(T.hint("Memory is empty. Add files or folders first:  mem add 1 3   (or a path:  mem add \"D:\\x\\a.mp4\")"))
             return None
         try:
-            idx = parse_sel(sel.strip() or "all", len(items))
+            idx = self._mem_sel(sel.strip() or "all", items)
         except ValueError as ex:
-            print("%s (mem holds %d file%s - mem lists them)." % (str(ex).capitalize(), len(items),
+            print("%s (mem holds %d item%s - mem lists them)." % (str(ex).capitalize(), len(items),
                                                               "" if len(items) == 1 else "s"))
             return None
         self.mem_idx = [i + 1 for i in idx]
-        self.mem_sha = dict((items[i]["path"], items[i].get("sha256")) for i in idx)
-        return [("file", items[i]["size"], items[i].get("mtime"), items[i]["path"]) for i in idx]
+        self.mem_sha = dict((items[i]["path"], items[i].get("sha256")) for i in idx if items[i].get("sha256"))
+        self.mem_label = dict((items[i]["path"], items[i].get("label")) for i in idx if items[i].get("label"))
+        return [self._mem_row(items[i]) for i in idx]
 
     def _mem_follow(self, old, new, quiet=True):
         """A file or folder moved/renamed: remembered files at (or under) old now live under new. Returns how many."""
@@ -8067,11 +8501,11 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print(T.hint("Memory is empty - add files first:  mem add 1 3"))
             return
         try:
-            idx = parse_sel(text.strip() or "all", len(items))
+            idx = self._mem_sel(text.strip() or "all", items)
         except ValueError as ex:
-            print("%s (mem holds %d files)." % (str(ex).capitalize(), len(items)))
+            print("%s (mem holds %d items)." % (str(ex).capitalize(), len(items)))
             return
-        print("%sWhere the remembered files are%s" % (C["b"], C["x"]))
+        print("%sWhere the remembered items are%s" % (C["b"], C["x"]))
         lost = []
         for i in idx:
             it = items[i]
@@ -8080,7 +8514,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 st = os.stat(lp(p))
             except OSError:
                 st = None
-            if st is None:
+            if it.get("type") == "folder":      # 1.14.1: a folder is in place or missing (no content search)
+                state = T.c("ok", "folder in place") if st is not None and os.path.isdir(lp(p)) \
+                    else T.c("warn", "folder missing (moved outside dsize, or deleted)")
+            elif st is None:
                 state = T.c("warn", "missing")
                 lost.append(i)
             elif st.st_size != it["size"] or abs(st.st_mtime - (it.get("mtime") or st.st_mtime)) > 2:
@@ -8092,7 +8529,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             if origin and not same_path(origin, os.path.dirname(p.rstrip("\\/"))):
                 print("        %s" % T.c("meta", "came from %s" % origin))
             print("        %s" % T.c("meta", "added %s" % it.get("added", "?")))
-        self.remember(self.MEM_DESC, [("file", it["size"], it.get("mtime"), it["path"]) for it in items])
+        self.remember(self.MEM_DESC, [self._mem_row(it) for it in items])
         if not lost:
             print(T.hint("Next: mem cd 1 goes to its folder | show mem 1 | mem paste copies them here"))
             return
@@ -8121,14 +8558,18 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                       " mem trace again)" % (T.mark("warn"), name))
         if changed:
             self._mem_save(items)
-            self.remember(self.MEM_DESC, [("file", it["size"], it.get("mtime"), it["path"]) for it in items])
+            self.remember(self.MEM_DESC, [self._mem_row(it) for it in items])
 
     # --- 1.13: collect (copy/move into one folder) and bridge (links into one folder) ---
     GATHER_OPTS = ("fast", "tree", "flat", "move", "copy", "auto") + LINK_KINDS
 
     def _gather_args(self, arg, verb):
         """'[move] <mem [#s] | #s> [to <folder>] [options]' -> (options, source text, destination or None).
-        None = message printed."""
+        None = message printed. 1.14.1: 'by <rule>' / 'layout <template>' go in self.gather_layout (None = not given)."""
+        got = self._layout_opt(arg)
+        if got is None:
+            return None
+        arg, self.gather_layout = got
         text = " %s " % arg.strip()
         low = text.lower()
         dest, tail = None, []
@@ -8160,6 +8601,71 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         opts = set(w.lower() for w in src.split() + tail if w.lower() in self.GATHER_OPTS)
         src = " ".join(w for w in src.split() if w.lower() not in self.GATHER_OPTS)
         return opts, src, dest
+
+    @staticmethod
+    def _layout_opt(arg):
+        """Take 'by <rule>' or 'layout <template>' out of a command line. Returns (rest, template or None), or None
+        after a message when the rule is not known."""
+        toks = re.findall(r'"[^"]*"|\S+', arg)
+        out, tpl, i = [], None, 0
+        while i < len(toks):
+            w = toks[i].lower()
+            if w in ("by", "layout") and i + 1 < len(toks):
+                got = layout_template(toks[i + 1])
+                if got is None:
+                    print(T.hint("Not a layout: %s. Use  by source | by type | by date | by year | by day | by drive"
+                                 " | by label | by ext | flat | tree,  or a template such as  by {type}/{yyyy}"
+                                 % toks[i + 1]))
+                    print(T.hint("Template fields: %s" % " ".join("{%s}" % f for f in LAYOUT_FIELDS), "meta"))
+                    return None
+                tpl = got
+                i += 2
+                continue
+            out.append(toks[i])
+            i += 1
+        return " ".join(out), tpl
+
+    @staticmethod
+    def _layout_default():
+        """The remembered default layout (layout command), else by source folder."""
+        got = layout_template(load_settings().get("layout") or "")
+        return LAYOUT_DEFAULT if got is None else got
+
+    def _layout_pick(self, opts):
+        if "flat" in opts:
+            return ""
+        if "tree" in opts:
+            return "{path}"
+        tpl = getattr(self, "gather_layout", None)
+        return self._layout_default() if tpl is None else tpl
+
+    def do_layout(self, arg):
+        r"""layout                 show how collect and keep arrange items in the destination folder
+                 layout type | source | date | year | day | drive | label | ext | tree | flat   set the default
+                 layout {type}/{yyyy}   your own template; fields: {source} {type} {yyyy} {mm} {dd} {drive}
+                                        {label} {ext} {path}  ( / makes sub-folders)
+                 layout reset           back to the default (by source folder)
+                 Any single collect/keep can still say  by <rule>  or  flat  for just that run."""
+        a = arg.strip().strip('"')
+        if a.lower().startswith("by "):
+            a = a[3:].strip()
+        if not a:
+            tpl = self._layout_default()
+            print("Collect and keep put items %s." % ("all side by side (flat)" if tpl == "" else
+                                                     "into sub-folders %s" % layout_name(tpl)))
+            print(T.hint("Change: layout type | layout date | layout {type}/{yyyy} | layout flat | layout reset"))
+            print(T.hint("Examples: by source  Holiday\\a.jpg   by type  Images\\a.jpg   by date  2024-07\\a.jpg", "meta"))
+            return
+        if a.lower() in ("reset", "default", "auto"):
+            save_setting("layout", None)
+            print("Layout back to the default: %s." % layout_name(LAYOUT_DEFAULT))
+            return
+        tpl = layout_template(a)
+        if tpl is None:
+            self._layout_opt("by " + a)          # prints what is allowed
+            return
+        save_setting("layout", a if "{" in a else a.lower())
+        print(T.hint("Default layout is now %s. One run can still say  by <rule>  or  flat." % layout_name(tpl)))
 
     def _default_base(self):
         top = self.top_node.path()
@@ -8252,7 +8758,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 where = os.path.dirname(rows[0]["link"]) if rows else "-"
                 print("  %s  %s links, %s still work   %s" % (stamp, T.count(len(rows)), T.count(ok), where))
             else:
-                done = [r for r in rows if r["result"] in ("copied", "moved", "renamed", "already there")]
+                done = [r for r in rows if r["result"] in ("copied", "moved", "renamed", "already there", "kept")]
                 where = os.path.dirname(rows[0]["destination"]) if rows else "-"
                 print("  %s  %s items, %s   %s" % (stamp, T.count(len(done)), T.size(hs(sum(int(r["size_bytes"])
                                                                                           for r in done)), 0), where))
@@ -8294,11 +8800,16 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if why:
             print("Refusing: %s." % why)
             return
-        self._collect(rows, shas, dest, "move" in opts, "fast" in opts, "tree" in opts, stamp, from_mem)
+        self._collect(rows, shas, dest, "move" if "move" in opts else "copy", "fast" in opts, self._layout_pick(opts),
+                      stamp, from_mem)
 
-    def _collect(self, rows, shas, dest, move, fast, layout_tree, stamp, from_mem):
-        verb = "Move" if move else "Copy"
-        if move:
+    def _collect(self, rows, shas, dest, mode, fast, tpl, stamp, from_mem):
+        """mode: copy | move | keep (1.14.1: copy, check, then the originals go to the Recycle Bin).
+        tpl: layout template for the sub-folders under dest ('' = flat)."""
+        move, keep = mode == "move", mode == "keep"
+        verb = "Move" if move else "Keep" if keep else "Copy"
+        labels = dict(getattr(self, "mem_label", {}) or {}) if from_mem else {}
+        if move or keep:
             rows, bad = self._check(rows)
         else:
             bad, ok = [], []
@@ -8313,10 +8824,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             if t == "folder" and inside(dest, p):
                 bad.append((p, "the destination is inside this folder - it would %s into itself" % verb.lower()))
                 continue
-            if layout_tree:
-                target = os.path.join(dest, os.path.splitdrive(p)[1].lstrip("\\/"))
-            else:
-                target = os.path.join(dest, os.path.basename(p.rstrip("\\/")))
+            sub = layout_subfolder(tpl, t, p, mt, labels.get(p))
+            target = os.path.join(dest, sub, os.path.basename(p.rstrip("\\/"))) if sub else \
+                os.path.join(dest, os.path.basename(p.rstrip("\\/")))
             if same_path(target, p):
                 bad.append((p, "already in %s" % dest))
                 continue
@@ -8338,8 +8848,12 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                   % (T.mark("warn"), dest, hs(need * 1.01), hs(free), hs(need * 1.01 - free)))
             return
         notes = ["Destination: %s%s" % (dest, "" if os.path.isdir(lp(dest)) else "  (new folder)"),
-                 "Layout: %s" % ("original folder paths kept under it (tree)" if layout_tree
-                                 else "flat - everything side by side (add tree to keep folder paths)")]
+                 T.hint("Layout: %s   (this run: by type | by date | by source | flat | tree;  default: layout)"
+                        % ("flat - everything side by side" if tpl == "" else layout_name(tpl)))]
+        tags = {}
+        if tpl:
+            for t, sz, mt, p, target in plan:
+                tags[p] = T.c("meta", "%s %s" % (T.g("arrow"), os.path.relpath(target, dest)))
         if fast:
             notes.append("fast: copies are checked by size only.")
         else:
@@ -8351,10 +8865,45 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if fs.upper().startswith("FAT") and any(x[0] == "folder" for x in plan):
             notes.append("%s drive: a file over 4 GB inside a folder will fail and be reported." % fs)
         notes.append("Nothing at the destination is overwritten: same content is skipped, other files get 'name (2)'.")
-        notes += getattr(self, "check_notes", []) if move else []
+        notes += getattr(self, "check_notes", []) if move or keep else []
         source = self.MEM_DESC if from_mem else getattr(self, "pick_desc", None)
         shown = [x[:4] for x in plan]
-        if move:
+        self.keep_bin = set()
+        if keep:
+            phrase, warnings = "KEEP %d" % len(plan), []
+            notes.append("Then each original whose copy checked out goes to the Recycle Bin (bin restore brings it"
+                         " back). A failed copy leaves its original where it is.")
+            if from_mem:
+                notes.append("mem then points at the kept copies (mem trace still shows where they came from).")
+            nobin = []
+            for x in plan:
+                why = "this system has no Recycle Bin" if not IS_WIN else no_recycle_bin(x[3])
+                if why:
+                    nobin.append(x[3])
+                    self.keep_bin.add(x[3])
+            if nobin:
+                warnings.append("%s on a drive without a Recycle Bin (%s): the original%s will be deleted PERMANENTLY"
+                                " once %s copy is checked." % (_n_items(len(nobin), len(plan)),
+                                                              "this system has no Recycle Bin" if not IS_WIN else
+                                                              no_recycle_bin(nobin[0]), "" if len(nobin) == 1 else "s",
+                                                              "its" if len(nobin) == 1 else "their"))
+                phrase += " PERMANENTLY"
+            ro = self._readonly_warning(len(plan), "removed after copying")
+            if ro:
+                warnings.append(ro)
+                phrase += " READ-ONLY"
+            sw = self._system_warning(shown, "Removing")
+            if sw:
+                warnings.append(sw)
+            if self.cloud:
+                warnings.append("%s in a cloud-synced folder (%s). Removing the original also removes it from the cloud"
+                                " and from every device that syncs it." % (
+                                    _n_items(len(self.cloud), len(plan)), ", ".join(sorted(set(s for _, s in self.cloud)))))
+                phrase += " EVERYWHERE"
+            if not self._confirm("Keep in %s (copy, check, then remove the originals):" % dest, shown, bad, phrase,
+                                 notes, source, warnings, tags=tags):
+                return
+        elif move:
             notes.append("Undo later with:  restore %s" % stamp)
             phrase, warnings = "MOVE %d" % len(plan), []
             ro = self._readonly_warning(len(plan), "moved")
@@ -8370,18 +8919,63 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                                 " every device that syncs it." % (_n_items(len(leaving), len(plan)),
                                                                     ", ".join(sorted(set(s for _, s in leaving)))))
                 phrase += " OUT OF THE CLOUD"
-            if not self._confirm("Move into %s:" % dest, shown, bad, phrase, notes, source, warnings):
+            if not self._confirm("Move into %s:" % dest, shown, bad, phrase, notes, source, warnings, tags=tags):
                 return
         else:
             q = "Copy %d item%s (%s) to %s?" % (len(plan), "" if len(plan) == 1 else "s", hs(total), dest)
-            if not self._confirm("Copy into %s:" % dest, shown, bad, None, notes, source, question=q):
+            if not self._confirm("Copy into %s:" % dest, shown, bad, None, notes, source, question=q, tags=tags):
                 return
         try:
             os.makedirs(lp(dest), exist_ok=True)
         except OSError as ex:
             print("%s Could not make %s: %s" % (T.mark("error"), dest, ex))
             return
-        self._collect_run(plan, shas, dest, move, fast, stamp, total)
+        self._collect_run(plan, shas, dest, move, fast, stamp, total, keep)
+
+    def do_keep(self, arg):
+        r"""keep <mem [#s|@label] | #s> [to <folder>] [by <rule> | flat]   keep the chosen items in one managed folder
+                 Copies each item into the folder, reads every copy back and checks it (SHA-256), and only then sends
+                 the original to the Recycle Bin. Type  KEEP n  to go ahead. A copy that fails leaves its original
+                 where it is. mem then points at the kept copies; mem trace still shows where they came from.
+                 keep mem @keep to D:\Managed     keep everything you labelled keep
+                 keep 1-4 to D:\Managed by type   items from the last list, sorted into Images, Videos, Documents...
+                 keep mem                         to the folder you kept into last time
+                 by source (default) | by type | by date | by year | by drive | by label | by {type}/{yyyy} | flat
+                 Same safety as move and delete: protected folders refused, changed items left out, READ-ONLY and
+                 cloud (EVERYWHERE) warnings, and PERMANENTLY where a drive has no Recycle Bin.
+                 To move the originals instead of copy-then-remove:  collect move mem to <folder>"""
+        if not arg.strip():
+            last = load_settings().get("keep_to")
+            print(T.hint("Say what to keep:  keep mem @keep to D:\\Managed  |  keep 1-4 to D:\\Managed by type"))
+            if last:
+                print(T.hint("Without  to  it goes to the folder used last time: %s" % last, "meta"))
+            return
+        parsed = self._gather_args(arg, "keep")
+        if parsed is None:
+            return
+        opts, src, dest = parsed
+        if opts & (set(LINK_KINDS) | {"move", "fast", "copy"}):
+            print(T.hint("keep always copies and checks every byte before it removes an original. To move instead:"
+                         "  collect move mem to <folder>"))
+            return
+        if dest is None:
+            dest = load_settings().get("keep_to")
+            if not dest:
+                print(T.hint("Say where to keep them the first time:  keep %s to D:\\Managed   (remembered after that)"
+                             % (src.strip() or "mem")))
+                return
+        got = self._gather_source(src, "keep")
+        if got is None:
+            return
+        rows, shas = got
+        from_mem = self.pick_mem
+        why = self._dest_problem(dest)
+        if why:
+            print("Refusing: %s." % why)
+            return
+        stamp = new_stamp("collect", "moves")
+        save_setting("keep_to", dest)
+        self._collect(rows, shas, dest, "keep", False, self._layout_pick(opts), stamp, from_mem)
 
     def _collect_one(self, t, p, target, move, fast, expect, job):
         """Copy or move one item. Returns (result, final path, sha256 or '', note)."""
@@ -8407,7 +9001,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             done, failed, links = copy_folder_verified(p, target, fast, job.add_bytes,
                                                        lambda f: setattr(job, "name", os.path.basename(f)))
             digest = ""
-            note = "%d files" % len(done) + (", %d links inside not copied" % links if links else "")
+            note = "%d file%s" % (len(done), "" if len(done) == 1 else "s") + (", %d links inside not copied" % links if links else "")
             if failed:
                 raise CopyFailed("%d of %d files failed (first: %s - %s); what was copied is in %s%s"
                                  % (len(failed), len(failed) + len(done), failed[0][0], failed[0][1], target,
@@ -8419,11 +9013,24 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return ("renamed" if renamed else "moved"), target, digest or "", note
         return ("renamed" if renamed else "copied"), target, digest or "", note
 
-    def _collect_run(self, plan, shas, dest, move, fast, stamp, total):
+    def _keep_original(self, t, p, sz, final, note):
+        """1.14.1 keep: the copy at final checked out - remove the original. Returns (result, note)."""
+        if "links inside not copied" in note:
+            return "copied", note + "; the original was left in place because its links were not copied"
+        perm = p in getattr(self, "keep_bin", ())
+        err = remove_path(p) if perm else recycle(p)
+        log_action("keep-delete-permanent" if perm else "keep-recycle", sz, p, err or "ok (kept at %s)" % final)
+        if err:
+            return "copied", "copied and checked, but the original could not be removed: %s" % err
+        self._forget(p, "keep", sz)
+        self._mem_follow(p, final)
+        return "kept", ("original deleted" if perm else "original in the Recycle Bin") + ("; " + note if note else "")
+
+    def _collect_run(self, plan, shas, dest, move, fast, stamp, total, keep=False):
         manifest = os.path.join(data_dir(), "collect_%s.csv" % stamp)
         counts = collections.Counter()
         moved_rows, stopped, added = [], False, False
-        job = Carry("moving" if move else "collecting", len(plan), total)
+        job = Carry("moving" if move else "keeping" if keep else "collecting", len(plan), total)
         with open(manifest, "w", newline="", encoding="utf-8-sig") as mf:
             w = csv.writer(mf)
             w.writerow(["source", "destination", "size_bytes", "sha256", "result", "note"])
@@ -8435,10 +9042,13 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                         res, final, digest, note = self._collect_one(t, p, target, move, fast, shas.get(p), job)
                     except (OSError, shutil.Error) as ex:
                         res, final, digest, note = "FAILED", target, "", str(ex)
+                    copied_res = res
+                    if keep and res in ("copied", "renamed", "already there"):
+                        res, note = self._keep_original(t, p, sz, final, note)
                     counts[res] += 1
                     w.writerow([p, final, sz, digest, res, note])
                     mf.flush()
-                    log_action("collect-move" if move else "collect", sz, p, "%s -> %s%s" % (res, final,
+                    log_action("collect-move" if move else "keep" if keep else "collect", sz, p, "%s -> %s%s" % (res, final,
                                                                                          " (%s)" % note if note else ""))
                     line = "  %s  %s %s %s%s" % (T.c("error" if res == "FAILED" else "ok", "%-13s" % res), p,
                                                  T.g("arrow"), final, T.c("meta", "  (%s)" % note) if note else "")
@@ -8447,7 +9057,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                         moved_rows.append((p, final, sz, t))
                         self._forget(p, "move", sz)
                         self._mem_follow(p, final)
-                    if res in ("copied", "moved", "renamed") and self._tree_add(t, final):
+                    if (copied_res if keep else res) in ("copied", "moved", "renamed") and self._tree_add(t, final):
                         added = True
             except KeyboardInterrupt:
                 stopped = True
@@ -8459,8 +9069,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 mw.writerow(["original", "moved_to", "size_bytes", "type"])
                 for p, final, sz, t in moved_rows:
                     mw.writerow([p, final, sz, t])
-        ok = counts["copied"] + counts["moved"] + counts["renamed"] + counts["already there"]
+        ok = counts["copied"] + counts["moved"] + counts["renamed"] + counts["already there"] + counts["kept"]
         parts = []
+        if counts["kept"]:
+            parts.append("%d kept (copied, checked, original removed)" % counts["kept"])
         if counts["copied"]:
             parts.append("%d copied%s" % (counts["copied"], "" if fast else " and verified"))
         if counts["moved"]:
@@ -8472,14 +9084,19 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if counts["FAILED"]:
             parts.append("%d failed" % counts["FAILED"])
         state = "warn" if counts["FAILED"] or stopped else "done"
-        print("%s %d of %d %s to %s   (%s)" % (T.mark(state), ok, len(plan), "moved" if move else "collected", dest,
+        if keep and counts["copied"]:
+            state = "warn"
+        print("%s %d of %d %s to %s   (%s)" % (T.mark(state), ok, len(plan), "moved" if move else "kept" if keep
+                                             else "collected", dest,
                                              ", ".join(parts) or "nothing done"))
         if stopped:
             print("  Stopped with Ctrl+C: the half-written copy was removed; everything listed above is complete.")
         print("  %s" % T.c("meta", "List: %s" % manifest))
         if moved_rows:
             print("  " + T.hint("Undo the move with:  restore %s" % stamp))
-        if move:
+        if keep and counts["kept"] and len(getattr(self, "keep_bin", ())) < len(plan):
+            print("  " + T.hint("Changed your mind about one? bin lists the Recycle Bin;  bin restore <#>  puts it back."))
+        if move or (keep and counts["kept"]):
             self._after()
         elif added and self.cache_file:
             save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
@@ -8558,6 +9175,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return self._batches("bridges")
         parsed = self._gather_args(arg, "bridge")
         if parsed is None:
+            return
+        if self.gather_layout is not None:
+            print(T.hint("by / layout are for collect and keep - bridge puts its links side by side."))
             return
         opts, src, dest = parsed
         if opts & {"fast", "tree", "move"}:
@@ -10836,6 +11456,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         if arg and not adv:
             # 1.13.1: help <command> follows the same colour rule as every hint (T.hint)
             name = arg.strip().split()[0].lower()
+            if name == "dee":
+                return self._help_dee()
             fn = getattr(self, "help_" + name, None)
             if fn is not None:
                 return fn()
@@ -10859,7 +11481,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
             builtins.print(T.hint(line))
         if not adv:
             return self._help_basic(print)
-        builtins.print("dsize %s - TreeSize-style disk auditor - every command (help for the short list)" % VERSION)
+        builtins.print("dsize %s - disk space auditor - every command (help for the short list)" % VERSION)
         print("%sDrives  %s  drives | drive <#|letter|path> [--rescan] | or type a path on its own:  f:\\   D:\\Photos"
               % (C["b"], C["x"]))
         print("%sRescan  %s  rescan (this folder and below; same as refresh) | rescan all | rescan drive" % (C["b"], C["x"]))
@@ -10882,6 +11504,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               % (C["b"], C["x"]))
         print("          basket (kept until cleared): mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s>"
               " | mem trace   - and  mem  works as input anywhere: hash mem, open mem 2, collect mem")
+        print("          review: mem add <folder> too | mem label <#s> <word> | mem @<word> | mem keep @<word> to <folder>")
         print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [file.csv]" % (C["b"], C["x"]))
         print("%sMeta    %s  meta <#s> | media/docs ... with artist=x camera=y author=z year>=2019 duration>10m | details"
               % (C["b"], C["x"]))
@@ -10899,8 +11522,10 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          mkdir <name> | rename <#> <new name>")
         print("%sBin     %s  bin [C:] [words] [n|all] | bin restore <#s|all> [to <folder>] | bin delete <#s> | bin flush [C:]"
               % (C["b"], C["x"]))
-        print("%sGather  %s  collect <mem|#s> [to <folder>] [move] [tree] [fast] | bridge <mem|#s> [to <folder>]"
+        print("%sGather  %s  collect <mem|#s> [to <folder>] [move] [by <rule>|flat|tree] [fast] | bridge <mem|#s> [to <folder>]"
               " [symlink|hardlink|junction|shortcut] | unbridge <batch>" % (C["b"], C["x"]))
+        print("          keep <mem [#s|@word]|#s> [to <folder>] [by <rule>|flat]   (copy, check, originals to the Bin)")
+        print("          layout [source|type|date|year|day|drive|label|ext|flat|{type}/{yyyy}|reset]   (default sub-folders)")
         print("%sLimit   %s  add  limit [t|b] [s|a|d|n|f] [n]  to any list: ls limit t s 10 | inactive 2y limit b a 5"
               " (help limit)" % (C["b"], C["x"]))
         print("%sColours %s  colours | colours set <element> <#hex|name> | colours preview <palette> | colours load/save <file>"
@@ -10916,13 +11541,14 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
     def _help_basic(self, print):
         """Chokepoint Labs: plain help shows only the everyday commands and controls; help adv shows them all."""
         b, x = C["b"], C["x"]
-        builtins.print("dsize %s - TreeSize-style disk auditor - the common commands" % VERSION)
+        builtins.print("dsize %s - disk space auditor - the common commands" % VERSION)
         print("%sDrives  %s  drives | drive <#|letter> | or type a path on its own:  D:\\Photos" % (b, x))
         print("%sNavigate%s  ls | cd <#|name> | 3 or .. on its own | up | home | tree | rescan" % (b, x))
         print("%sAnalyse %s  top [n] | old [2y] | find <pattern>" % (b, x))
         print("%sClean   %s  dupes | empty | inactive <12m|2y>" % (b, x))
         print("%sOpen    %s  open <#> | show <#>   (from any numbered list)" % (b, x))
-        print("%sMemory  %s  mem | mem add <#s> | mem paste | mem trace" % (b, x))
+        print("%sMemory  %s  mem | mem add <#s> | mem label <#s> <word> | mem paste | mem trace" % (b, x))
+        print("%sKeep    %s  keep mem @<word> to <folder> [by type|by date|flat]   (copy, check, originals to the Bin)" % (b, x))
         print("%sBin     %s  bin (Recycle Bin) | bin restore <#s> | bin flush" % (b, x))
         print("%sChange  %s  delete <#s> | move <#s> | restore | rename <#> <new name> | mkdir <name>" % (b, x))
         print("%sGo back %s  goto <code>   (the code in the prompt)" % (b, x))
@@ -10936,7 +11562,7 @@ VERSION_WORDS = ("version", "--version", "-v", "dsize --version", "dsize -v", "d
 
 def version_text():
     """'dsize 1.9.1' plus which Python and which copy of dsize.py is running."""
-    return "dsize %s\n  Python %s (%d-bit), %s\n  running %s" % (
+    return "dsize %s\n  Python %s (%d-bit), %s\n  running %s\n  Chokepoint Labs. Dee can't swim, and won't say who he is." % (
         VERSION, platform.python_version(), 64 if sys.maxsize > 2 ** 32 else 32, platform.system() or "unknown OS",
         os.path.abspath(__file__))
 
@@ -11670,7 +12296,7 @@ def scan_header(sc):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Lightweight TreeSize-style disk auditor.")
+    ap = argparse.ArgumentParser(description="Lightweight disk space auditor.")
     ap.add_argument("path", nargs="*", help="drive(s) or folder(s) to scan; leave out to pick from a list")
     ap.add_argument("--load", action="store_true", help="reuse the last saved scan instead of rescanning")
     ap.add_argument("--min", type=float, default=None, help="index files >= this many MB (default 10)")

@@ -1,5 +1,15 @@
-dsize 1.14 - portable disk auditor for Windows
-==============================================
+dsize 1.14.1 - portable disk space auditor for Windows
+======================================================
+
+REVIEW AND KEEP (1.14.1)
+  mem add 4  |  mem add D:\Old\Trip  folders can go in mem too
+  mem label 1-3 keep               label what you want (keep, maybe, ...);  mem label 2 -  takes it off
+  mem @keep                        show only those;  @keep works wherever mem takes numbers
+  mem keep @keep to D:\Managed     copy + check every byte, then originals to the Recycle Bin (KEEP n)
+                                   mem then points at the kept copies; next time 'to' can be left out
+  ... by type | by date | by source (default) | by {type}/{yyyy} | flat     sub-folders at the destination
+  layout type                      remember a default layout (layout reset = by source)
+  collect move mem to D:\Managed   move the originals instead (MOVE phrase, restore undoes)
 
 RECYCLE BIN AND HELP (1.14)
   bin                              the Recycle Bin: newest first, size, when deleted, where from
