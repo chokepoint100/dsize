@@ -1,8 +1,17 @@
-dsize 1.12.6 - portable disk auditor for Windows
+dsize 1.12.7 - portable disk auditor for Windows
 ================================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
+
+CMD WINDOW LOOK AND WINDOWS TERMINAL (1.12.7)
+  console dark | reader | campbell | large   font, size and colours of the classic cmd window, for that
+                                   window only while dsize runs (nothing saved to Windows). Remembered for
+                                   the next starts; console off stops it, console reset puts the window back.
+  console fonttest                 shows every fixed-width font on this PC with Dee's eyes and box lines,
+                                   and says which draw them all.
+  wt test                          why a double-click stayed in cmd instead of Windows Terminal.
+  wt now                           open dsize here in Windows Terminal (this window stays).
 
 SYSTEM AND APP FILES ARE LEFT OUT (1.12.6)
   dupes, similar, empty, inactive and old skip files that could break
@@ -90,6 +99,7 @@ LOOK AND FEEL (new in 1.10)
     --glyphs ascii / --glyphs unicode
     --no-anim      no animation (anim on inside dsize brings it back)
     --no-wt        stay in the normal console window (no Windows Terminal)
+    --console dark use a console preset (dark, reader, campbell, large, off)
     --tab / --no-tab   Tab completion on/off
   To keep an option for double-click starts, run once in Command Prompt:
     setx DSIZE_OPTIONS "--no-splash"       (setx DSIZE_OPTIONS "" to clear)
