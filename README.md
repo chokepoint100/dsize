@@ -34,6 +34,7 @@ Run as Administrator for a complete scan (`admin` inside dsize, or `dsize-admin.
 | Rescan | `rescan` (1.12: the folder you are in and everything under it; alias `refresh`), `rescan all` (the whole scan), `rescan drive` |
 | Navigate | `ls [n]`, `ls files [n] [name\|new\|old]`, `cd <#\|#,#,#\|name\|path\|..\|home>`, a number or `..` on its own, `up [n]`, `home`, `open` |
 | Tree | `tree` (1.12.1: 3 levels below the folder you are in, every folder numbered; a number goes in, `..` goes up), `tree levels <1-6>`, `xtree` (1.12.2: back to the ls view), `tree all`, `tree deep [depth] [minGB]` |
+| Limit | `limit [t\|b] [s\|a\|d\|n\|f\|p] [n]` on any list (1.12.5): `inactive 2y limit t s 15`, `ls limit b s 5`, `dupes all limit t s 3`; `help limit` |
 | Colours | `colours` (1.12.4): row numbers sky blue, group numbers yellow, view codes white-on-purple badge, sizes mint, counts orange, dates periwinkle; off with `--plain` / `plain on` (and NO_COLOR, piped) |
 | Go back | `goto <code>` (1.12.1: every list gets a 3-character code for the run, shown in the prompt as `(f7b)`; goto brings that list back with its numbers), `goto` lists recent codes |
 | Analyse | `top [n]`, `old [6m\|2y] [n]`, `find <pattern>`, `ext`, `age`, `hogs`, `offenders` (alias `big`), `info`, `diff [n]` |
