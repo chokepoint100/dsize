@@ -1,9 +1,17 @@
-# dsize – project handover (v1.12, 2026-12-05)
+# dsize – project handover (v1.12.1, 2026-12-06)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.12.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.12.1.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.12.1 (view codes and goto, 3-level tree, dupes keep rules, elapsed time)
+- View codes: `Browser.onecmd` swaps `sys.stdout` for a `_Capture` (passes everything through, keeps a copy of plain lines from the main thread; live lines with `\r`/cursor moves are not kept) and `builtins.input` for one that talks to the real stdout. After the command, `_after_cmd` gives a new code (`_new_code`: 3 chars from `CODE_ALPHABET`, never reused in the run, `codes_used`) when `last_rows` changed; delete/move/restore and `dupes clean/move` clear it. `self.views` (OrderedDict, newest `VIEWS_KEPT` = 200) stores scan, folder node + path, view mode, last_list, last_rows, nav_desc, a copy of the dupes stars, `_view_render` (`("ls", arg)` / `("tree", limit, depth)`), the captured lines and `gen`. `set_prompt` shows `(code)`.
+- `do_goto` / `_goto`: switches back to the view's scan (or the newer scan of the same root), resolves the folder (`_alive()` = still attached to an open scan's tree, else `find_node` by path, else nearest parent with a note and a new code). ls/tree are drawn again from the scan as it is now; dupes are re-printed from the saved stars; other lists replay the captured lines and restore the rows. `gen` goes up in `_after` (delete/move) and `do_rescan`: an older view then gets a warning. `_go` refuses a number whose folder is gone. `norm_code` maps o/i/l/s/z to 0/1/1/5/2. `default()` hints `goto x` when a code is typed alone. The first `ls` in `main` goes through `onecmd` so it has a code too.
+- Tree: `_tree_rows(node, depth, every)` walks `tree_depth` levels (default `TREE_DEPTH` 3, `tree levels n`), `TREE_PER_LEVEL` (25, 5, 3) biggest per folder, `TREE_MAX_ROWS` 200, "… n more folders" lines; numbering is top to bottom over all shown folders (no longer the ls order). Names end in `\` when every subfolder is shown below, `\…` when some are hidden.
+- Dupes: `_dupes_keep` (row, `G.C`, `group G copy|row N`, `KEEP_RULES` new/old/short/long with optional groups, `in <text>`); `self.dupes["rule"]` names the rule in the footer; group headers show their row range.
+- `clock(started, frac)` = "elapsed mm:ss · ETA mm:ss"; used by the scan, refresh, `Job` (`Live.t0`), hash and bench lines.
+- `_confirm`: an empty folder's size column says "empty"; "1 item".
 
 ## New in 1.12 (find and clean, tree view, rescan here)
 - Browser navigation: `_set_nav(nodes, desc, rows)` marks a folder list (ls, tree, scour, empty, inactive) so a bare number works (`onecmd` -> `_bare`: number, `..`, or a path/drive -> `_jump`, which cds inside the scan, switches to another of this session's scans, else `do_drive`). `_go(arg)` resolves cd/tree targets. `self.view` ("ls"/"tree") picks what `_show_here` draws after cd/up/home/numbers. `default()` prints "Unknown command".
@@ -106,11 +114,12 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
   - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 110 tests in 1.12). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest 2026-12-05: all OK except `anim off` during scans (fixed in 1.10.3) and boxes for the eyes in classic cmd (ASCII fallback in 1.10.3). 1.10.3 retest: `docs/windows-retest-1.10.3.md`.
+- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 119 tests in 1.12.1). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest 2026-12-05: all OK except `anim off` during scans (fixed in 1.10.3) and boxes for the eyes in classic cmd (ASCII fallback in 1.10.3). 1.10.3 retest: `docs/windows-retest-1.10.3.md`.
 - Animation stays on with a screen reader (user's choice); `--plain`/`anim off` give screen-reader-friendly output.
 - 1.11 built 2026-12-05 on top of 1.10.3 before its retest came back; 1.10.3 behaviour unchanged. Windows test: `docs/windows-retest-1.11.md` (section 2 = thread benchmark that decides the local-drive default).
 - 1.11 Windows test 2026-12-05: all OK. bench_scan "TOTALS DIFFER" on C:\Users was the profile changing between runs (fixed wording in 1.12). Threads: NVMe best 1.44x at 4, Storage Spaces SSD 0.5x, USB no change -> local default stays 1.
-- 1.12 built 2026-12-05: find & clean + tree view + rescan-here. Windows test: `docs/windows-retest-1.12.md`.
+- 1.12 built 2026-12-05: find & clean + tree view + rescan-here. Windows test 2026-12-06: all OK (`docs/windows-retest-1.12-results.md`).
+- 1.12.1 built 2026-12-06: view codes + goto, 3-level tree, dupes keep rules, elapsed time. Windows test: `docs/windows-retest-1.12.1.md`.
 - Next per the plan: 1.13 gather (`collect`, `bridge`), then reports.
 
 ## Backlog

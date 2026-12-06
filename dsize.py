@@ -14,6 +14,7 @@ deleted by the 'move' and 'delete' commands, after you type a confirmation.
 """
 import argparse
 import base64
+import builtins
 import cmd
 import collections
 import csv
@@ -25,6 +26,7 @@ import json
 import os
 import pickle
 import platform
+import random
 import re
 import shutil
 import stat
@@ -35,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.12"
+VERSION = "1.12.1"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -644,6 +646,7 @@ class Live(object):
         self.last = 0.0
         self._stop = threading.Event()
         self.th = None
+        self.t0 = time.time()             # 1.12.1: elapsed time on the progress line
 
     def __enter__(self):
         return self.start()
@@ -653,6 +656,7 @@ class Live(object):
         return False
 
     def start(self):
+        self.t0 = time.time()
         if self.mode == "anim":
             sys.stdout.write("\033[?25l")
             with self.lock:
@@ -779,7 +783,8 @@ class Job(Live):
             face = "" if still else T.face("thinking", None, tick // 2)
             count = "{:,}".format(self.n) if self.n else ""
         head = " ".join(x for x in (face, self.label, count) if x)
-        parts = [head] + [x for x in (self.extra, T.c("meta", self.text) if self.text else "") if x]
+        tm = T.c("meta", clock(self.t0, (self.n / float(self.total)) if self.total else None))
+        parts = [head] + [x for x in (self.extra, T.c("meta", self.text) if self.text else "", tm) if x]
         return ["  " + dot.join(parts)]
 
 
@@ -815,6 +820,16 @@ def hms(sec):
     h, r = divmod(sec, 3600)
     m, s = divmod(r, 60)
     return "%d:%02d:%02d" % (h, m, s) if h else "%02d:%02d" % (m, s)
+
+
+def clock(started, frac=None):
+    """1.12.1 (Chokepoint Labs): 'elapsed 00:12 · ETA 00:30' for every progress line; ETA only when the share done is known."""
+    el = max(time.time() - started, 0.0)
+    out = "elapsed %s" % hms(el)
+    if frac is not None:
+        eta = (el / frac - el) if 0.02 < frac < 1 else 0
+        out += " %s ETA %s" % (T.g("dot"), hms(eta) if eta else "--:--")
+    return out
 
 
 def bar(frac, width=20):
@@ -1230,17 +1245,16 @@ class Scanner(object):
         at = getattr(self, "_at", "") or ""
         if self.target:
             frac = min(done_b / float(self.target), 1.0)
-            eta = (el / frac - el) if 0.02 < frac < 1 else 0
             # anim off (1.10.3): the word "scanning" instead of a bar, so nothing moves and screen readers say words
             lead = T.dee_bar(frac, 24, tick) if T.animate else "scanning"
             line1 = "  %s  %s  %s  %s" % (lead, T.c("eyes", "%3.0f%%" % (frac * 100)),
                                           T.c("value", "%s / %s" % (hs(done_b), hs(self.target))),
-                                          T.c("meta", "ETA %s" % (hms(eta) if eta else "--:--")))
+                                          T.c("meta", clock(self.started, frac)))
             return [line1, "  " + T.c("meta", "%s files%s%s/s%s%s" % ("{:,}".format(done_f), dot,
                                                                       "{:,.0f}".format(rate), dot, at))]
         face = T.face("thinking", None, tick // 2) if T.animate else ""
         return ["  " + (face + " " if face else "") + "scanning" + dot + T.c("value", hs(done_b)) + dot
-                + "%s files" % "{:,}".format(done_f) + dot + T.c("meta", at)]
+                + "%s files" % "{:,}".format(done_f) + dot + T.c("meta", clock(self.started)) + dot + T.c("meta", at)]
 
     def _totals(self):
         """(bytes, files) so far; during a threaded scan the workers' tallies are added up (approximate)."""
@@ -3675,6 +3689,49 @@ def meta_matches(meta, filters):
     return True
 
 
+
+# ---------- 1.12.1: view codes (Chokepoint Labs) ----------
+# Every list or view gets a 3-character code for this run, shown in the prompt: goto <code> brings it back.
+CODE_ALPHABET = "0123456789abcdefghjkmnpqrtuvwxy"      # 31 characters: no i l o s z (they look like 1 1 0 5 2)
+CODE_LOOKALIKE = {"o": "0", "i": "1", "l": "1", "s": "5", "z": "2"}
+VIEWS_KEPT = 200                                       # the newest 200 views can be recalled; codes are never reused
+_MOTION_RE = re.compile(r"\033\[(\?25[hl]|\d*[A-HJKF])")
+
+
+def norm_code(text):
+    """'F7B' -> 'f7b'; look-alike letters that codes never use become their digit ('o' -> '0')."""
+    t = text.strip().lower()
+    return "".join(CODE_LOOKALIKE.get(ch, ch) for ch in t)
+
+
+class _Capture(object):
+    """sys.stdout while a command runs: passes everything through and keeps a copy of the plain printed lines
+    (not the live progress lines, which redraw with \\r and cursor moves), so goto can show a list again."""
+    MAX = 400000
+
+    def __init__(self, real):
+        self.real = real
+        self.parts = []
+        self.size = 0
+        self.cut = False
+
+    def write(self, text):
+        if text and "\r" not in text and not _MOTION_RE.search(text) and \
+                threading.current_thread() is threading.main_thread():
+            if self.size + len(text) <= self.MAX:
+                self.parts.append(text)
+                self.size += len(text)
+            else:
+                self.cut = True
+        return self.real.write(text)
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    def lines(self):
+        return "".join(self.parts).splitlines()
+
+
 class Browser(cmd.Cmd):
     intro = None
 
@@ -3683,6 +3740,12 @@ class Browser(cmd.Cmd):
         self.min_mb = min_mb
         self.scans = {}               # this session's scans: normcase(root) -> (root, sc, cache_file)
         self.drive_list = None
+        self.views = collections.OrderedDict()   # 1.12.1: code -> saved view (newest VIEWS_KEPT)
+        self.codes_used = set()                  # every code given out in this run (never reused)
+        self.view_code = None                    # the code of the list the numbers refer to now
+        self.gen = 0                             # goes up after delete/move/rescan: saved views may be out of date
+        self._view_render = None
+        self._in_goto = False
         self._switch(root, sc, cache_file)
 
     def _switch(self, root, sc, cache_file):
@@ -3695,6 +3758,7 @@ class Browser(cmd.Cmd):
         self.last_rows = (None, [])   # (description, [(type, size, mtime, path)])
         self.nav_desc = None          # 1.12: last_rows description while last_list is a folder list (bare numbers)
         self.dupes = None             # 1.12: the last dupes result (groups, keepers)
+        self.view_code = None
         if not hasattr(self, "view"):
             self.view = "ls"          # 1.12: what cd/up/numbers show afterwards: "ls" or "tree"
         self.set_prompt()
@@ -3749,6 +3813,7 @@ rescan all     the whole scan again (what rescan did before 1.12)
 rescan drive   the whole drive this folder is on
                refresh is the same as rescan. diff keeps comparing with the last full scan."""
         a = arg.strip().lower()
+        self.gen += 1
         if a in ("all", "full", "root", "scan", "everything", "whole") or (not a and self.cur is self.top_node):
             self._switch(*open_scan(self.sc.root, False, self.min_mb))
             return self._show_new()
@@ -3881,7 +3946,8 @@ rescan drive   the whole drive this folder is on
             pct = ("%3.0f%%" % (frac * 100)) if frac is not None else ""
             dot = " %s " % T.g("dot")
             if not T.animate:
-                return ["  refreshing %s%s%s%s files" % (name, dot + pct if pct else "", dot, "{:,}".format(done_f))]
+                return ["  refreshing %s%s%s%s files%s%s" % (name, dot + pct if pct else "", dot, "{:,}".format(done_f), dot,
+                                                         clock(sub.started, frac))]
             w = 12
             if frac is not None:
                 pos = int(round((1 - frac) * w))
@@ -3890,8 +3956,8 @@ rescan drive   the whole drive this folder is on
             ahead = T.c("dust", T.g("stale") * pos)
             behind = "".join(T.brand(i, w, T.g("clean")) for i in range(w - pos))
             face = T.face("working", None, tick)
-            return ["  %s %s  %s%s%s  %s" % (T.c("brand.1", T.g("refresh")), T.c("eyes", name), ahead, face, behind,
-                                             T.c("meta", pct))]
+            return ["  %s %s  %s%s%s  %s  %s" % (T.c("brand.1", T.g("refresh")), T.c("eyes", name), ahead, face, behind,
+                                                 T.c("meta", pct), T.c("meta", clock(sub.started, frac)))]
         return render
 
     def set_prompt(self):
@@ -3906,6 +3972,8 @@ rescan drive   the whole drive this folder is on
             # numbers in 256/24-bit codes as background colours)
             pc, gc = "\033[36m", "\033[32m"
         mem = " %s[mem %d]%s" % (gc, nmem, xc) if nmem else ""
+        code = getattr(self, "view_code", None)
+        mem += " (%s)" % code if code else ""
         self.prompt = "%s%s%s [%s]%s > " % (pc, self.cur.path(), xc, hs(self.cur.size), mem)
         if not IS_WIN and self.completekey and "readline" in sys.modules:
             self.prompt = _ANSI_RE.sub(lambda m: "\001" + m.group(0) + "\002", self.prompt)   # GNU readline widths
@@ -4088,6 +4156,10 @@ rescan drive   the whole drive this folder is on
         pass
 
     def default(self, line):
+        w = norm_code(line.split()[0]) if line.split() else ""
+        if w in self.views:
+            print("%s is a view code - type  goto %s  to go back to it." % (w, w))
+            return
         print("Unknown command: %s   (help lists the commands; a folder path or a list number works on its own)"
               % line.split()[0] if line.split() else line)
 
@@ -4099,6 +4171,18 @@ rescan drive   the whole drive this folder is on
         # one bad command must not end the session
         if line.strip().lower() in VERSION_WORDS:
             return self.do_version("")
+        before = self.last_rows
+        self._view_render = None
+        real, real_input = sys.stdout, builtins.input
+        cap = _Capture(real)
+
+        def plain_input(prompt=""):       # questions (confirmations...) talk to the real console, not the copy
+            sys.stdout = real
+            try:
+                return real_input(prompt)
+            finally:
+                sys.stdout = cap
+        sys.stdout, builtins.input = cap, plain_input
         try:
             if line.strip() and self._bare(line.strip()):     # 1.12: 3, .., f:\ or a path on its own
                 return None
@@ -4107,6 +4191,166 @@ rescan drive   the whole drive this folder is on
             print("\n(cancelled)")
         except Exception as ex:
             print("%sError: %s%s" % (C["r"], ex, C["x"]))
+        finally:
+            sys.stdout, builtins.input = real, real_input
+            try:
+                self._after_cmd(line, before, cap)
+            except Exception:
+                pass
+
+    # --- 1.12.1: view codes and goto (Chokepoint Labs) ---
+    CHANGE_WORDS = ("delete", "move", "restore")
+
+    def _after_cmd(self, line, before, cap):
+        """A command that put a new list on screen gets a new code for this run (shown in the prompt)."""
+        if self._in_goto or self.last_rows is before:
+            return
+        words = line.strip().lower().split()
+        if words[:1] == ["goto"]:
+            return                         # goto sets the code itself
+        if not words or words[0] in self.CHANGE_WORDS or (words[0] == "dupes" and words[1:2] and
+                                                          words[1] in ("clean", "move", "delete")):
+            self.view_code = None          # a confirmation changed the selection: no saved view for it
+            self.set_prompt()
+            return
+        desc, rows = self.last_rows
+        if desc is None:
+            self.view_code = None
+            self.set_prompt()
+            return
+        code = self._new_code()
+        d = self.dupes if self.dupes and desc == self.dupes.get("desc") else None
+        self.views[code] = {
+            "code": code, "line": line.strip(), "time": time.time(), "sc": self.sc, "cur": self.cur,
+            "path": self.cur.path(), "view": getattr(self, "view", "ls"), "last_list": list(self.last_list),
+            "last_rows": self.last_rows, "nav_desc": self.nav_desc, "render": self._view_render, "gen": self.gen,
+            "dupes": dict(d, groups=[dict(g) for g in d["groups"]]) if d else None,
+            "lines": cap.lines(), "cut": cap.cut}
+        while len(self.views) > VIEWS_KEPT:
+            self.views.popitem(last=False)
+        self.view_code = code
+        self.set_prompt()
+
+    def _new_code(self):
+        if len(self.codes_used) >= len(CODE_ALPHABET) ** 3:
+            self.codes_used = set(self.views)      # 29,791 views in one run: start over, keeping the live ones
+        while True:
+            code = "".join(random.choice(CODE_ALPHABET) for _ in range(3))
+            if code not in self.codes_used:
+                self.codes_used.add(code)
+                return code
+
+    def _alive(self, node):
+        """Is this folder still part of a scan that is open (not deleted, moved, or replaced by a rescan)?"""
+        n = node
+        while n.parent is not None:
+            if n.parent.children.get(n.name) is not n:
+                return False
+            n = n.parent
+        return any(n is e[0] for e in self.scans.values())
+
+    def do_goto(self, arg):
+        """goto <code>   go back to a list or view from earlier in this run: the same folder and the same
+                 numbered list, so  3,  open 3,  delete 3 ... work on it again. The code is in the prompt:
+                 C:\\dsize-test [113.6 MB] (f7b) >      Codes last until dsize closes; the last 200 views are kept.
+                 ls and tree views are drawn again from the scan as it is now; other lists are shown as they were.
+goto            the most recent codes, newest first"""
+        a = norm_code(arg)
+        if not a or a in ("list", "?", "all"):
+            return self._goto_list(30 if a == "all" else 12)
+        if not re.match(r"^[%s]{3}$" % CODE_ALPHABET, a):
+            print("A view code has 3 characters, e.g.  goto f7b  (it is in the prompt in brackets). goto on its own"
+                  " lists the recent ones.")
+            return
+        snap = self.views.get(a)
+        if snap is None:
+            if a in self.codes_used:
+                print("View %s is too old: only the last %d views are kept. goto lists the recent ones." % (a, VIEWS_KEPT))
+            else:
+                print("No view %s in this run. Codes only last until dsize closes. goto lists the recent ones." % a)
+            return
+        self._in_goto = True
+        try:
+            self._goto(snap)
+        finally:
+            self._in_goto = False
+
+    def _goto_list(self, n):
+        if not self.views:
+            print("No views yet. Every list (ls, tree, top, scour, dupes ...) gets a code in the prompt, e.g. (f7b).")
+            return
+        print("%sRecent views (goto <code>):%s" % (C["b"], C["x"]))
+        for code, v in list(reversed(self.views.items()))[:n]:
+            here = "  %s" % T.c("eyes", "< now") if code == self.view_code else ""
+            print("  %s  %s  %-28s %s%s" % (T.c("value", code), time.strftime("%H:%M", time.localtime(v["time"])),
+                                            fit(v["line"], 28), T.c("meta", v["path"]), here))
+
+    def _goto(self, snap):
+        sc, stale = snap["sc"], snap["gen"] != self.gen
+        if sc is not self.sc:
+            entry = next((e for e in self.scans.values() if e[1] is sc), None)
+            if entry is None:
+                entry = self.scans.get(os.path.normcase(sc.root))
+                stale = True
+            if entry is None:
+                print("That view was on a scan that is no longer open (%s). Type the path to open it again." % sc.root)
+                return
+            self._switch(*entry)
+        node = snap["cur"] if self._alive(snap["cur"]) else find_node(self.top_node, snap["path"])
+        note = None
+        if node is None:
+            p = snap["path"]
+            while node is None and os.path.dirname(p.rstrip("\\/")) not in ("", p):
+                p = os.path.dirname(p.rstrip("\\/"))
+                node = find_node(self.top_node, p)
+            node = node or self.top_node
+            note = "%s is gone since then - showing %s instead." % (snap["path"], node.path())
+        self.cur = node
+        print(T.c("meta", "%s %s %s %s %s %s" % (T.g("arrow"), snap["code"], T.g("dot"), snap["line"] or "(view)",
+                                                 T.g("dot"), time.strftime("%H:%M", time.localtime(snap["time"])))))
+        if note:
+            print("  %s %s" % (T.mark("warn"), note))
+        render = snap["render"]
+        if render and not note:
+            self.view = render[0]
+            if render[0] == "tree":
+                self._tree_view(render[1], render[2])
+            else:
+                self._ls_view(render[1])
+        elif snap["dupes"] is not None and not note:
+            self.view = snap["view"]
+            self.dupes = dict(snap["dupes"], groups=[dict(g) for g in snap["dupes"]["groups"]])
+            if stale:
+                self._goto_stale()
+            self._dupes_print()
+        elif note:
+            self._show_here()
+        else:
+            self.view = snap["view"]
+            for ln in snap["lines"]:
+                print(ln)
+            if snap["cut"]:
+                print(T.c("meta", "  (the rest was too long to keep - run %s again to see all of it)" % snap["line"]))
+            self.last_list = [k if self._alive(k) else (find_node(self.top_node, k.path()) or k)
+                              for k in snap["last_list"]]
+            self.last_rows = snap["last_rows"]
+            self.nav_desc = snap["nav_desc"]
+            if stale:
+                self._goto_stale()
+        if note:                           # the folder is gone: the view shown is a new one, with its own code
+            self._in_goto = False
+            self._after_cmd(self.view, None, _Capture(sys.stdout))
+            return
+        snap.update(cur=self.cur, path=self.cur.path(), sc=self.sc, gen=self.gen, last_list=list(self.last_list),
+                    last_rows=self.last_rows, nav_desc=self.nav_desc)
+        self.views.move_to_end(snap["code"])
+        self.view_code = snap["code"]
+        self.set_prompt()
+
+    def _goto_stale(self):
+        print("  %s %s" % (T.mark("warn"), "Files were deleted, moved or rescanned since this view was made. The numbers"
+                           " point at the same items; delete and move check each one again and leave out anything"
+                           " that changed or is gone."))
 
     # --- navigation ---
     def _set_nav(self, nodes, desc, rows):
@@ -4134,6 +4378,7 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
 
     def _ls_view(self, arg):
         n = int(arg) if arg.strip().isdigit() else 25
+        self._view_render = ("ls", arg)
         kids = sorted(self.cur.children.values(), key=lambda k: k.size, reverse=True)
         self._set_nav(kids[:n], 'ls %s' % self.cur.path(), [('folder', k.size, k.newest, k.path()) for k in kids[:n]])
         total = self.cur.size or 1
@@ -4216,7 +4461,13 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
         if arg.lower() in ("/", "\\", "~", "root", "home", "top"):
             return self.top_node
         if arg.isdigit() and 0 < int(arg) <= len(self.last_list):
-            return self.last_list[int(arg) - 1]
+            k = self.last_list[int(arg) - 1]
+            if not self._alive(k):
+                now = find_node(self.top_node, k.path())
+                if now is None:
+                    print("Folder %s is gone since this list was made (deleted, moved or rescanned)." % k.path())
+                return now
+            return k
         if os.path.isabs(arg) or (len(arg) > 1 and arg[1] == ":"):
             target = find_node(self.top_node, arg)
             if target is None:
@@ -4339,20 +4590,33 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
         self.set_prompt()
         self._show_here()
 
-    # --- 1.12: tree view (Chokepoint Labs' sketch): the branch you are in, numbered ---
+    # --- 1.12: tree view (Chokepoint Labs' sketch): the branch you are in, numbered; 1.12.1: 3 levels deep ---
+    TREE_DEPTH = 3
+    TREE_PER_LEVEL = (25, 5, 3, 3, 3)     # folders shown under one folder at level 1, 2, 3... (tree all: every one)
+    TREE_MAX_ROWS = 200
+
     def do_tree(self, arg):
-        """tree [#|name|path|..]   the folder you are in as a tree: its subfolders numbered (same order as ls),
-                 folders that have subfolders end in \\..., the levels above are shortened to ...\\
-                 3 or tree 3 goes into #3 (opens that branch), .. goes up (closes it), ls returns to the list view.
+        """tree [#|name|path|..]   the folder you are in as a tree, 3 levels deep (1.12.1), every folder numbered
+                 top to bottom. Level 1 shows up to 25 folders, level 2 the 5 biggest in each, level 3 the 3 biggest.
+                 Folders with more below than is shown end in \\...
+                 3 or tree 3 goes into #3 (opens that branch), .. goes up, ls returns to the list view.
                  While the tree view is on, cd / up / home and numbers show the tree.
-tree all        every subfolder here, not only the first 25
-tree deep [depth] [minGB]   the older many-level view (default 3 levels, folders >= 1 GB)"""
+tree all        every subfolder on every level (still 3 levels)
+tree levels <1-6>   how many levels to show (remembered until you quit), e.g.  tree levels 1  = 1.12's one level
+tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 levels, folders >= 1 GB)"""
         a = arg.split()
-        if a and a[0].lower() in ("deep", "levels"):
+        if a and a[0].lower() == "deep":
             return self._tree_deep(a[1:])
-        limit = 25
+        if a and a[0].lower() in ("levels", "level", "depth") and len(a) > 1 and a[1].isdigit():
+            self.tree_depth = max(1, min(6, int(a[1])))
+            print(T.c("meta", "  tree shows %d level%s" % (self.tree_depth, "" if self.tree_depth == 1 else "s")))
+            a = a[2:]
+        elif a and a[0].lower() in ("levels", "level", "depth"):
+            print("tree levels takes a number from 1 to 6, e.g.  tree levels 2")
+            return
+        limit = None
         if a and a[0].lower() in ("all", "full", "more"):
-            limit, a = 10 ** 9, a[1:]
+            limit, a = "all", a[1:]
         if a:
             target = self._go(" ".join(a))
             if target is None:
@@ -4380,33 +4644,81 @@ tree deep [depth] [minGB]   the older many-level view (default 3 levels, folders
         dots = [ell] * hidden if hidden <= 8 else [ell, "(%d levels)" % hidden, ell]
         return root + sep.join(dots + named) + sep
 
-    def _tree_view(self, limit=25):
+    def _tree_rows(self, node, depth, every):
+        """[(prefix, node or None, hidden count)]: the folders below node, depth levels, biggest first.
+        None = a '... n more folders' line."""
+        rows = []
+        cap = None if every else self.TREE_MAX_ROWS
+        pipe = "\u2502  " if T.unicode else "|  "
+
+        def walk(n, level, pre):
+            kids = sorted(n.children.values(), key=lambda k: k.size, reverse=True)
+            per = len(kids) if every else self.TREE_PER_LEVEL[min(level, len(self.TREE_PER_LEVEL)) - 1]
+            shown = kids[:per]
+            more = len(kids) - len(shown)
+            own = level == 1 and n.own > 0          # 'files directly here' closes level 1 only
+            for i, k in enumerate(shown):
+                if cap is not None and sum(1 for r in rows if r[1] is not None) >= cap:
+                    rows.append((pre, None, -1))
+                    return False
+                last = i == len(shown) - 1 and not more and not own
+                rows.append((pre + T.g("elbow" if last else "tee") + " ", k, 0))
+                if level < depth and k.children:
+                    if walk(k, level + 1, pre + ("   " if last else pipe)) is False:
+                        return False
+            if more:
+                rows.append((pre + T.g("tee" if own else "elbow") + " ", None, more))
+            return True
+        walk(node, 1, "")
+        return rows
+
+    def _tree_view(self, limit=None, depth=None):
         node = self.cur
-        kids = sorted(node.children.values(), key=lambda k: k.size, reverse=True)
-        shown = kids[:limit]
-        self._set_nav(shown, "tree %s" % node.path(), [("folder", k.size, k.newest, k.path()) for k in shown])
-        nf = len(kids)
+        depth = depth or getattr(self, "tree_depth", self.TREE_DEPTH)
+        every = limit == "all"
+        rows = self._tree_rows(node, depth, every)
+        nodes = [r[1] for r in rows if r[1] is not None]
+        self._set_nav(nodes, "tree %s" % node.path(), [("folder", k.size, k.newest, k.path()) for k in nodes])
+        self._view_render = ("tree", limit, depth)
+        nf = len(node.children)
         print("%s%s%s  %s  %s" % (C["b"], self.tree_head(node), C["x"], T.c("value", hs(node.size)),
                                   T.c("meta", "%d folder%s, %s file%s" % (nf, "" if nf == 1 else "s",
                                                                         "{:,}".format(node.files), "" if node.files == 1 else "s"))))
-        more = T.g("ell")
-        width = min(48, max([len(k.name) + (len(more) + 1 if k.children else 0) for k in shown] + [10]))
+        ell = T.g("ell")
+
+        shown_ids = set(id(k) for k in nodes)
+
+        def label(pre, k):
+            if k is None:
+                return pre
+            if not k.children:
+                tail = ""
+            elif all(id(c) in shown_ids for c in k.children.values()):
+                tail = os.sep
+            else:
+                tail = os.sep + ell        # has subfolders that are not shown here
+            return pre + k.name + tail
+        texts = [label(pre, k) for pre, k, _ in rows]
         own_line = node.own > 0
-        for i, k in enumerate(shown, 1):
-            last = i == len(shown) and not own_line and len(kids) <= limit
-            name = k.name + (os.sep + more if k.children else "")
-            print("%4d  %s %s  %s" % (i, T.c("dee", T.g("elbow" if last else "tee")), fit(name, width).ljust(width),
-                                      T.c("value", "%10s" % hs(k.size))))
-        if len(kids) > limit:
-            print("      %s %s" % (T.c("dee", T.g("tee") if own_line else T.g("elbow")),
-                                   T.c("meta", "%d more folders (tree all)" % (len(kids) - limit))))
+        width = min(64, max([len(t) for t in texts] + [len(T.g("elbow")) + 1 + len("files directly here")]))
+        num = 0
+        for (pre, k, hidden), text in zip(rows, texts):
+            if k is None:
+                what = ("%s more folder%s (tree all)" % (hidden, "" if hidden == 1 else "s")) if hidden > 0 else \
+                    "%s stopped at %d folders (tree all shows every one)" % (ell, self.TREE_MAX_ROWS)
+                print("      %s%s" % (T.c("dee", pre), T.c("meta", "%s %s" % (ell, what) if hidden > 0 else what)))
+                continue
+            num += 1
+            print("%4d  %s%s  %s" % (num, T.c("dee", pre), fit(text[len(pre):], max(10, width - len(pre))).ljust(
+                width - len(pre)), T.c("value", "%10s" % hs(k.size))))
         if own_line:
-            print("      %s %s  %s" % (T.c("dee", T.g("elbow")), T.c("meta", "files directly here".ljust(width)),
+            pre = T.g("elbow") + " "
+            print("      %s%s  %s" % (T.c("dee", pre), T.c("meta", "files directly here".ljust(width - len(pre))),
                                        T.c("value", "%10s" % hs(node.own))))
-        if not kids:
+        if not node.children:
             print("      %s" % T.c("meta", "(no subfolders here%s)" % (" - ls files lists the files" if node.own else "")))
         hints = []
-        if shown:
+        if nodes:
             hints.append("type a number to go in")
         if node.parent is not None:
             hints.append(".. goes up to %s" % (node.parent.name if node.parent.parent else node.parent.path()))
@@ -4821,7 +5133,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             if p in ro:
                 tag = "  %s[READ-ONLY%s]%s" % (C["danger"], "" if t == "file" else ": %s file%s" % (
                     "{:,}".format(ro[p]), "" if ro[p] == 1 else "s"), C["x"])
-            print("  %3d  %-10s %-6s %s%s" % (i, hs(sz), t, p, tag))
+            size = hs(sz)
+            if t == "folder" and sz == 0:
+                size = "empty"            # 1.12.1: an empty folder says so (it was "0 B")
+            print("  %3d  %-10s %-6s %s%s" % (i, size, t, p, tag))
         if bad:
             print("%sLeft out for safety (%d):%s" % (C["y"], len(bad), C["x"]))
             for p, why in bad:
@@ -4829,7 +5144,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if not items:
             print("Nothing left to do.")
             return False
-        print("%sTotal: %d items, %s%s" % (C["b"], len(items), hs(sum(r[1] for r in items)), C["x"]))
+        print("%sTotal: %d item%s, %s%s" % (C["b"], len(items), "" if len(items) == 1 else "s",
+                                           hs(sum(r[1] for r in items)), C["x"]))
         for n in notes:
             print("  %s" % n)
         for w in warnings:
@@ -4874,6 +5190,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         self.sc.changes.append((action, sz, path))
 
     def _after(self):
+        self.gen += 1
         self.dupes = None
         self.last_rows = (None, [])
         self.last_list = []
@@ -6103,6 +6420,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("  %s no %s in %s%s" % (T.mark("done"), what, scope.path(),
                                          (dot + "; ".join(notes)) if notes else ""))
             return
+        if len(found) == 1:
+            what = what.replace("folders", "folder")
         print("  %s %d %s in %s%s" % (T.mark("idle") or "", len(found), what, scope.path(),
                                       T.c("meta", "  (checked on disk just now)")))
         rows = []
@@ -6340,6 +6659,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  Default: the folder you are in, files of 1 MB or more. Biggest saving first; n = groups shown.
                  In each group one copy is kept: the newest, marked with a star. Nothing is selected for you.
 dupes keep <#>              keep row # instead (its group's star moves there)
+dupes keep group 2 copy 3   copy 3 of group 2 (also: group 2 row 7 = row 7 on screen, or 2.3)
+dupes keep old|new [groups]     the oldest / newest copy in every group (or groups 2-4)
+dupes keep short|long [groups]  the copy with the shortest / longest path (short = usually the original name)
+dupes keep in <folder or text> [group ...]   the copy whose path contains it, e.g.  dupes keep in D:\\Photos
 dupes clean [groups]        every copy except the starred ones goes to the delete confirmation
                             (Recycle Bin, typed phrase); e.g.  dupes clean   or   dupes clean 1-3
 dupes move [groups] [to <folder>]   the same, but moved to a holding folder (restore undoes it)"""
@@ -6417,11 +6740,12 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         d = self.dupes
         rows, star = [], T.g("star")
         for gi, g in enumerate(d["groups"], 1):
-            show = gi <= d["shown"] and (only is None or gi == only)
+            show = gi <= d["shown"] if only is None else gi == only
             if show:
                 n = len(g["files"])
-                print("%sGroup %d%s  %d copies of %s %s %s back%s" % (
-                    C["b"], gi, C["x"], n, hs(g["size"]), T.g("dot"), T.c("value", hs(g["size"] * (n - 1))), ""))
+                print("%sGroup %d%s  %d copies of %s %s %s back %s %s" % (
+                    C["b"], gi, C["x"], n, hs(g["size"]), T.g("dot"), T.c("value", hs(g["size"] * (n - 1))),
+                    T.g("dot"), T.c("meta", "rows %d-%d" % (len(rows) + 1, len(rows) + n))))
             for ci, (p, sz, mt) in enumerate(g["files"]):
                 rows.append(("file", sz, mt, p))
                 if show:
@@ -6431,8 +6755,9 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
             print("%s  ... %d more groups (dupes ... %d shows more; print saves every row)%s" % (
                 C["d"], len(d["groups"]) - d["shown"], len(d["groups"]), C["x"]))
         self.remember(d["desc"], rows)
-        print("%s%s = kept (the newest copy). dupes keep 3 keeps row 3 instead | dupes clean | dupes move | show 2%s"
-              % (C["d"], star, C["x"]))
+        print("%s%s = kept (%s). Change it: dupes keep 3 (row) | keep group 2 copy 3 | keep old | keep new 2-4 |"
+              " keep in <folder>%s" % (C["d"], star, d.get("rule", "the newest copy"), C["x"]))
+        print("%sThen: dupes clean [groups] | dupes move [groups] | show 2%s" % (C["d"], C["x"]))
 
     def _dupes_action(self, verb, arg):
         d = self.dupes
@@ -6441,30 +6766,7 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
             return
         groups = d["groups"]
         if verb == "keep":
-            m = re.match(r"^\s*(\d+)(?:\.(\d+))?\s*$", arg)
-            if not m:
-                print("Say which row to keep, e.g.  dupes keep 3  (row 3 of the dupes list), or  dupes keep 2.1")
-                return
-            if m.group(2):
-                gi, ci = int(m.group(1)) - 1, int(m.group(2)) - 1
-                if not (0 <= gi < len(groups) and 0 <= ci < len(groups[gi]["files"])):
-                    print("There is no copy %s." % arg.strip())
-                    return
-            else:
-                r, gi, ci = int(m.group(1)), None, None
-                k = 0
-                for i, g in enumerate(groups):
-                    if r <= k + len(g["files"]):
-                        gi, ci = i, r - k - 1
-                        break
-                    k += len(g["files"])
-                if gi is None:
-                    print("There is no row %d in the dupes list." % r)
-                    return
-            groups[gi]["keep"] = ci
-            print("  Group %d now keeps %s" % (gi + 1, groups[gi]["files"][ci][0]))
-            self._dupes_print(only=gi + 1)
-            return
+            return self._dupes_keep(arg)
         perm = "--permanent" in arg.split()
         arg = " ".join(w for w in arg.split() if w != "--permanent")
         dest = ""
@@ -6502,6 +6804,122 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         if verb == "move":
             return self.do_move("all" + (" " + dest if dest else ""))
         return self.do_delete("all" + (" --permanent" if perm else ""))
+
+    KEEP_RULES = {
+        "new": ("newest", lambda f: (-f[2], f[0].lower())), "newest": ("newest", None),
+        "old": ("oldest", lambda f: (f[2], f[0].lower())), "oldest": ("oldest", None),
+        "short": ("shortest path", lambda f: (len(f[0]), f[0].lower())), "shortest": ("shortest path", None),
+        "long": ("longest path", lambda f: (-len(f[0]), f[0].lower())), "longest": ("longest path", None),
+    }
+
+    def _dupes_keep(self, arg):
+        """1.12.1 (Chokepoint Labs): dupes keep <row> | <group>.<copy> | group G row R | new/old/short/long [groups]
+        | in <folder or text> [groups]. Moves the star; deletes nothing."""
+        groups = self.dupes["groups"]
+        a = arg.strip()
+        low = a.lower()
+        sizes = [len(g["files"]) for g in groups]
+
+        def where(r):                      # row number on screen -> (group, copy)
+            k = 0
+            for gi, n in enumerate(sizes):
+                if r <= k + n:
+                    return gi, r - k - 1
+                k += n
+            return None, None
+
+        def groups_of(text):
+            text = re.sub(r"^(groups?|g)\s*", "", text.strip(), flags=re.I)
+            if not text or text.lower() == "all":
+                return list(range(len(groups)))
+            return parse_sel(text, len(groups))
+
+        def moved(changes, rule):
+            n = sum(1 for gi, ci in changes if groups[gi]["keep"] != ci)
+            for gi, ci in changes:
+                groups[gi]["keep"] = ci
+            self.dupes["rule"] = rule
+            return n
+        w = low.split()
+        rule = self.KEEP_RULES.get(w[0]) if w else None
+        if rule:
+            name, key = rule
+            key = key or self.KEEP_RULES[{"newest": "new", "oldest": "old", "shortest": "short",
+                                          "longest": "long"}[w[0]]][1]
+            try:
+                pick = groups_of(" ".join(w[1:]))
+            except ValueError as ex:
+                print("%s (there are %d groups)." % (str(ex).capitalize(), len(groups)))
+                return
+            changes = []
+            for gi in pick:
+                fs = groups[gi]["files"]
+                changes.append((gi, min(range(len(fs)), key=lambda ci: key(fs[ci]))))
+            n = moved(changes, "the %s copy" % name)
+            print("  The %s copy is now kept in %s%s (the star moved in %d)." % (
+                name, "every group" if len(pick) == len(groups) else "group%s %s" % (
+                    "" if len(pick) == 1 else "s", ", ".join(str(g + 1) for g in pick)), "", n))
+            return self._dupes_print(only=pick[0] + 1 if len(pick) == 1 else None)
+        if w and w[0] in ("in", "path", "where", "under"):
+            m = re.match(r"^(?:in|path|where|under)\s+(.+?)(?:\s+(?:groups?|g)\s*([\d,\s-]+|all))?$", a, re.I)
+            text = (m.group(1) if m else "").strip().strip('"')
+            if not text:
+                print("Say which folder or name to prefer, e.g.  dupes keep in D:\\Photos   or   dupes keep in originals")
+                return
+            try:
+                pick = groups_of(m.group(2) or "")
+            except ValueError as ex:
+                print("%s (there are %d groups)." % (str(ex).capitalize(), len(groups)))
+                return
+            needle = os.path.normcase(text)
+            changes, missing = [], []
+            for gi in pick:
+                fs = groups[gi]["files"]
+                hits = [ci for ci, f in enumerate(fs) if needle in os.path.normcase(f[0])]
+                if hits:
+                    changes.append((gi, min(hits, key=lambda ci: (-fs[ci][2], fs[ci][0].lower()))))
+                else:
+                    missing.append(gi + 1)
+            if not changes:
+                print("No copy in %s has '%s' in its path. Nothing changed." % (
+                    "these groups" if len(pick) > 1 else "group %d" % (pick[0] + 1), text))
+                return
+            n = moved(changes, "the copy in '%s'" % text)
+            print("  Kept the copy whose path has '%s' in %d group%s (the star moved in %d)." % (
+                text, len(changes), "" if len(changes) == 1 else "s", n))
+            if missing:
+                print(T.c("meta", "  No copy matched in group%s %s - those keep their star." % (
+                    "" if len(missing) == 1 else "s", ", ".join(map(str, missing[:20])) + (" ..." if len(missing) > 20 else ""))))
+            return self._dupes_print(only=changes[0][0] + 1 if len(changes) == 1 else None)
+        m = re.match(r"^(?:group|g)\s*(\d+)\s*[,.]?\s*(?:(row|copy|file|c|r|#)\s*)?(\d+)$", low) or \
+            re.match(r"^(\d+)\s*\.\s*(?:()(\d+))$", low)
+        if m:
+            gi, word, r = int(m.group(1)) - 1, (m.group(2) or "copy"), int(m.group(3))
+            if not 0 <= gi < len(groups):
+                print("There is no group %d (there are %d)." % (gi + 1, len(groups)))
+                return
+            n = sizes[gi]
+            rg, rc = where(r)
+            if word in ("row", "r", "#") and rg == gi:
+                ci = rc                                   # the row number on screen, inside that group
+            elif 1 <= r <= n:
+                ci = r - 1                                # copy r of the group
+            else:
+                print("Group %d has %d copies (copy 1-%d, or its rows on screen). Nothing changed." % (gi + 1, n, n))
+                return
+        elif re.match(r"^\d+$", low):
+            gi, ci = where(int(low))
+            if gi is None:
+                print("There is no row %s in the dupes list." % low)
+                return
+        else:
+            print("dupes keep takes: a row (dupes keep 5), a group and copy (dupes keep group 2 copy 3, or 2.3),\n"
+                  "  new / old / short / long [groups] (dupes keep old, dupes keep new 2-4),\n"
+                  "  or in <folder or text> [group ...] (dupes keep in D:\\Photos)")
+            return
+        moved([(gi, ci)], "your choice")
+        print("  Group %d now keeps %s" % (gi + 1, groups[gi]["files"][ci][0]))
+        self._dupes_print(only=gi + 1)
 
     def _dupes_guard(self, items):
         """delete/move picked rows straight from a dupes list: never every copy of a group."""
@@ -6698,9 +7116,12 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
 
             def render(tick):
                 frac = state["n"] / float(size or 1)
-                return ["  %s  %s  %s  %s" % (T.dee_bar(frac, 24, tick), T.c("eyes", "%3.0f%%" % (frac * 100)),
-                                              T.c("value", "%s / %s" % (hs(state["n"]), hs(size))), T.c("meta", name))]
-            live = Live(render).start()
+                return ["  %s  %s  %s  %s  %s" % (
+                    T.dee_bar(frac, 24, tick), T.c("eyes", "%3.0f%%" % (frac * 100)),
+                    T.c("value", "%s / %s" % (hs(state["n"]), hs(size))), T.c("meta", clock(live.t0, frac)),
+                    T.c("meta", name))]
+            live = Live(render)
+            live.start()
 
             def progress(n):
                 state["n"] = n
@@ -6843,9 +7264,10 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         state = {"test": "seq_write", "frac": 0.0, "mbs": 0.0}
 
         def render(tick):
-            return ["  %-10s %s  %s  %s" % (names[state["test"]], T.speed_bar(state["frac"], 24, tick),
-                                            T.c("meta", "%3.0f%%" % (state["frac"] * 100)),
-                                            T.c("eyes", "%7s MB/s" % "{:,.0f}".format(state["mbs"])))]
+            return ["  %-10s %s  %s  %s  %s" % (names[state["test"]], T.speed_bar(state["frac"], 24, tick),
+                                                T.c("meta", "%3.0f%%" % (state["frac"] * 100)),
+                                                T.c("eyes", "%7s MB/s" % "{:,.0f}".format(state["mbs"])),
+                                                T.c("meta", clock(live.t0)))]
 
         def progress(test, frac, mbs):
             state.update(test=test, frac=min(frac, 1.0), mbs=mbs)
@@ -6967,13 +7389,16 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sRescan  %s  rescan (this folder and below; same as refresh) | rescan all | rescan drive" % (C["b"], C["x"]))
         print("%sNavigate%s  ls [n] | ls files | cd <#|#,#,#|name|path|..> | 3 or .. on its own | up [n] | home"
               % (C["b"], C["x"]))
-        print("%sTree    %s  tree (numbered branch view; 3 goes in, .. goes up) | tree all | tree deep [depth] [minGB]"
+        print("%sTree    %s  tree (3 levels, numbered; 3 goes in, .. goes up) | tree all | tree levels <1-6> | tree deep"
+              % (C["b"], C["x"]))
+        print("%sGo back %s  goto <code> (the code in the prompt, e.g. (f7b): that list again, numbers working) | goto"
               % (C["b"], C["x"]))
         print("%sAnalyse %s  top [n] | old [6m|2y] [n] | find <pattern> | ext | age | hogs | offenders | info | diff [n]"
               % (C["b"], C["x"]))
         print("%sFind    %s  scour <name words> [exact] [in here|#|folder] (folders by name) | inactive <12m|2y> [all]"
               % (C["b"], C["x"]))
-        print("%sClean   %s  empty [all] [near] [apps] | dupes [all] [min 1MB] | dupes keep/clean/move | similar [all]"
+        print("%sClean   %s  empty [all] [near] [apps] | dupes [all] [min 1MB] | dupes keep <#|old|new|in ..> | dupes"
+              " clean/move | similar [all]"
               % (C["b"], C["x"]))
         print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
         print("%sMemory  %s  mem | mem add <#s|path> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
@@ -7813,7 +8238,7 @@ def main():
         print("\n%sScanned: %s. Showing %s - switch with:  drive <letter>   (drives lists them all)%s"
               % (C["g"], ", ".join(o[1].root for o in opened), opened[0][1].root, C["x"]))
     print("\nType 'help' for commands.\n")
-    b.do_ls("")
+    b.onecmd("ls")                 # 1.12.1: through onecmd, so the first list gets its view code
     try:
         b.cmdloop()
     except KeyboardInterrupt:

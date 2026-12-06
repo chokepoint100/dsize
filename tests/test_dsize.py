@@ -12,6 +12,7 @@ import glob
 import importlib.util
 import io
 import os
+import re
 import shutil
 import stat
 import sys
@@ -724,9 +725,10 @@ class TestTheme(Base):
         j = dsize.Job("comparing", total=4)
         j.n = 2
         frames = {dsize._ANSI_RE.sub("", j._render(k)[0]) for k in range(8)}
-        self.assertEqual(frames, {"  comparing 2/4 (50%)"})
+        self.assertEqual(len(frames), 1, frames)
+        self.assertRegex(frames.pop(), r"^  comparing 2/4 \(50%\) · elapsed 00:00 · ETA \d\d:\d\d$")
         j = dsize.Job("checking files")
-        self.assertEqual({dsize._ANSI_RE.sub("", j._render(k)[0]) for k in range(8)}, {"  checking files"})
+        self.assertEqual({dsize._ANSI_RE.sub("", j._render(k)[0]) for k in range(8)}, {"  checking files · elapsed 00:00"})
         self.assertEqual(dsize._ANSI_RE.sub("", t.mark("done")), "(◕‿◕)✓")     # verdict still Dee
         t.animate = True
         self.assertIn("◑", dsize._ANSI_RE.sub("", t.dee_bar(0.5, 10)))
@@ -1238,11 +1240,21 @@ class TestTree(Base):
         out = self.run_cmd(b, "tree")
         self.assertEqual(b.view, "tree")
         names = [k.name for k in b.last_list]
-        self.run_cmd(b, "ls")
-        self.assertEqual(names, [k.name for k in b.last_list])        # same numbers as ls
-        self.assertIn("|-- a", out.replace("├─", "|--"))
-        self.assertIn("b" + os.sep + "...", out)                        # b has subfolders
-        self.assertNotIn("a" + os.sep + "...", out)                     # a has none
+        # 1.12.1: 3 levels, numbered top to bottom: b, then deep inside b; u, sam, dl (dl's x is level 4)
+        for n in ("a", "b", "deep", "u", "sam", "dl"):
+            self.assertIn(n, names)
+        self.assertNotIn("x", names)
+        self.assertEqual(names.index("deep"), names.index("b") + 1)
+        self.assertEqual(names[names.index("u"):names.index("u") + 3], ["u", "sam", "dl"])
+        plain = out.replace("├─", "|--").replace("└─", "`--").replace("│", "|").replace("…", "...")
+        self.assertIn("|-- a", plain)
+        self.assertIn("b" + os.sep + " ", plain)                         # b's subfolder is shown below it
+        self.assertIn("dl" + os.sep + "...", plain)                      # dl has subfolders that are not shown
+        self.assertNotIn("-- a" + os.sep, plain)                         # a has none
+        self.assertRegex(plain, r"\n +5     `-- sam")                   # indented one level under u (last branch)
+        self.run_cmd(b, "tree levels 1")
+        self.assertEqual(sorted(k.name for k in b.last_list), sorted(b.top_node.children))
+        self.run_cmd(b, "tree levels 3")
         self.run_cmd(b, "tree")
         out = self.run_cmd(b, str(names.index("u") + 1))                 # a number on its own goes in
         self.assertEqual(b.cur.name, "u")
@@ -1552,3 +1564,181 @@ class TestBenchScanTool(unittest.TestCase):
             self.assertNotIn("please report", out.getvalue())
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------- 1.12.1: view codes, goto, dupes keep rules, elapsed time ----------
+class TestViewCodes(Base):
+    def code(self, b):
+        m = re.search(r"\(([0-9a-z]{3})\) > $", dsize._ANSI_RE.sub("", b.prompt.replace("\001", "").replace("\002", "")))
+        return m.group(1) if m else None
+
+    def test_codes_in_prompt_and_unique(self):
+        b = self.browser()
+        self.assertIsNone(self.code(b))
+        self.run_cmd(b, "ls")
+        c1 = self.code(b)
+        self.assertRegex(c1, "^[%s]{3}$" % dsize.CODE_ALPHABET)
+        self.assertEqual(len(dsize.CODE_ALPHABET), 31)
+        self.assertEqual(len(dsize.CODE_ALPHABET) ** 3, 29791)
+        for ch in "ilosz":
+            self.assertNotIn(ch, dsize.CODE_ALPHABET)
+        self.run_cmd(b, "info")                       # not a list: the code stays
+        self.assertEqual(self.code(b), c1)
+        self.run_cmd(b, "ls")
+        self.assertNotEqual(self.code(b), c1)         # every view gets its own code
+        codes = set(b._new_code() for _ in range(3000))
+        self.assertEqual(len(codes), 3000)
+        self.assertEqual(dsize.norm_code(" F7B "), "f7b")
+        self.assertEqual(dsize.norm_code("o1s"), "015")
+
+    def test_goto_brings_back_list_and_numbers(self):
+        b = self.browser()
+        self.run_cmd(b, "cd a")
+        self.run_cmd(b, "top")
+        top_code, rows = self.code(b), b.last_rows
+        first = rows[1][0][3]
+        self.run_cmd(b, "home")
+        self.run_cmd(b, "ls")
+        ls_code = self.code(b)
+        self.run_cmd(b, "scour deep")
+        out = self.run_cmd(b, "goto %s" % top_code.upper())
+        self.assertEqual(b.cur.name, "a")
+        self.assertIs(b.last_rows, rows)
+        self.assertIn("big1.bin", out)                # the list is shown again
+        self.assertEqual(self.code(b), top_code)      # same view, same code
+        opened = []
+        with mock.patch.object(dsize, "launch", lambda p: opened.append(p)):
+            self.run_cmd(b, "open 1")
+        self.assertEqual(opened, [first])
+        self.run_cmd(b, "goto " + ls_code)             # ls view: drawn again, bare numbers go in
+        self.assertIs(b.cur, b.top_node)
+        self.assertEqual(self.code(b), ls_code)
+        self.run_cmd(b, str(self.ls_index(b, "b")))
+        self.assertEqual(b.cur.name, "b")
+        out = self.run_cmd(b, "goto")
+        self.assertIn(top_code, out)
+        self.assertIn(ls_code, out)
+
+    def test_goto_tree_view_and_unknown_codes(self):
+        b = self.browser()
+        self.run_cmd(b, "cd b")
+        self.run_cmd(b, "tree")
+        tree_code = self.code(b)
+        self.run_cmd(b, "home")
+        self.run_cmd(b, "ls")
+        out = self.run_cmd(b, "goto " + tree_code)
+        self.assertEqual(b.view, "tree")
+        self.assertEqual(b.cur.name, "b")
+        self.assertIn("deep", out)
+        bad = next(c for c in ("abc", "xyz", "777", "123") if c not in b.views and c != tree_code)
+        self.assertIn("No view %s" % bad, self.run_cmd(b, "goto " + bad))
+        self.assertIn("3 characters", self.run_cmd(b, "goto toolong"))
+        self.assertIn("goto %s" % tree_code, self.run_cmd(b, tree_code))   # a code on its own: a hint
+
+    def test_goto_after_delete_warns(self):
+        b = self.browser()
+        self.run_cmd(b, "cd a")
+        self.run_cmd(b, "top")
+        code = self.code(b)
+        self.run_cmd(b, "delete %d --permanent" % self.top_index(b, self.big2), "PERMANENTLY DELETE 1")
+        self.assertIsNone(self.code(b))                # list cleared after a delete
+        out = self.run_cmd(b, "goto " + code)
+        self.assertIn("deleted, moved or rescanned", out)
+        out = self.run_cmd(b, "delete %d --permanent" % self.top_index(b, self.big2), "PERMANENTLY DELETE 1")
+        self.assertIn("no longer exists", out)
+
+    def test_goto_folder_gone(self):
+        b = self.browser()
+        self.run_cmd(b, "cd b")
+        self.run_cmd(b, "ls")
+        code = self.code(b)
+        self.run_cmd(b, "home")
+        self.run_cmd(b, "ls")
+        self.run_cmd(b, "delete %d --permanent" % self.ls_index(b, "b"), "PERMANENTLY DELETE 1")
+        out = self.run_cmd(b, "goto " + code)
+        self.assertIn("is gone since then", out)
+        self.assertIs(b.cur, b.top_node)
+
+    def test_dupes_views_keep_their_stars(self):
+        data = os.urandom(2 * MB)
+        for p in ("d1/x.bin", "d2/x.bin"):
+            write(os.path.join(self.root, p), 0)
+            with open(os.path.join(self.root, p), "wb") as f:
+                f.write(data)
+        b = self.browser()
+        self.run_cmd(b, "dupes all")
+        code = self.code(b)
+        keep = b.dupes["groups"][0]["keep"]
+        self.run_cmd(b, "dupes keep %d" % (2 - keep))
+        self.run_cmd(b, "ls")
+        self.run_cmd(b, "goto " + code)
+        self.assertEqual(b.dupes["groups"][0]["keep"], keep)
+
+
+class TestDupesKeep(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.groups = []
+        for gi in range(3):
+            data = os.urandom(MB + gi)
+            paths = []
+            for ci, folder in enumerate(("orig", "backup", "x" * 12)):
+                p = os.path.join(self.root, folder, "f%d%s.bin" % (gi, "" if ci == 0 else " - Copy"))
+                write(p, 0)
+                with open(p, "wb") as f:
+                    f.write(data)
+                age(p, 3600 * (ci + 1) + gi)       # orig is the newest, the x... copy the oldest
+                paths.append(p)
+            self.groups.append(paths)
+
+    def kept(self, b):
+        return [os.path.normcase(g["files"][g["keep"]][0]) for g in b.dupes["groups"]]
+
+    def group_of(self, b, path):
+        return [i for i, g in enumerate(b.dupes["groups"])
+                if os.path.normcase(path) in [os.path.normcase(f[0]) for f in g["files"]]][0]
+
+    def test_keep_old_new_short_long(self):
+        b = self.browser()
+        self.run_cmd(b, "dupes all")
+        self.assertEqual(sorted(self.kept(b)), sorted(os.path.normcase(g[0]) for g in self.groups))
+        out = self.run_cmd(b, "dupes keep old")
+        self.assertEqual(sorted(self.kept(b)), sorted(os.path.normcase(g[2]) for g in self.groups))
+        self.assertIn("the oldest copy", out)
+        gi = self.group_of(b, self.groups[1][0])
+        self.run_cmd(b, "dupes keep new %d" % (gi + 1))
+        self.assertEqual(self.kept(b)[gi], os.path.normcase(self.groups[1][0]))
+        self.assertEqual(sum(1 for k in self.kept(b) if "xxxx" in k), 2)   # other groups untouched
+        self.run_cmd(b, "dupes keep short")
+        self.assertTrue(all("orig" in k for k in self.kept(b)))
+        self.run_cmd(b, "dupes keep long groups 1-2")
+        self.assertEqual(sum(1 for k in self.kept(b) if "xxxx" in k), 2)
+
+    def test_keep_in_folder_and_group_copy(self):
+        b = self.browser()
+        self.run_cmd(b, "dupes all")
+        out = self.run_cmd(b, "dupes keep in backup")
+        self.assertTrue(all("backup" in k for k in self.kept(b)))
+        self.assertIn("3 groups", out)
+        self.assertIn("No copy", self.run_cmd(b, "dupes keep in nowhere"))
+        self.run_cmd(b, "dupes keep group 2 copy 3")
+        g = b.dupes["groups"][1]
+        self.assertEqual(g["keep"], 2)
+        self.run_cmd(b, "dupes keep 2.1")
+        self.assertEqual(g["keep"], 0)
+        self.run_cmd(b, "dupes keep group 2 row 5")      # row 5 on screen = group 2, copy 2
+        self.assertEqual(g["keep"], 1)
+        self.assertIn("has 3 copies", self.run_cmd(b, "dupes keep group 2 copy 9"))
+        self.assertIn("no group 7", self.run_cmd(b, "dupes keep group 7 copy 1"))
+        self.assertIn("rows 4-6", self.run_cmd(b, "dupes keep 4"))
+        out = self.run_cmd(b, "dupes clean 2 --permanent", "PERMANENTLY DELETE 2")
+        self.assertIn("2 of 2 done", out)
+        self.assertTrue(os.path.exists(g["files"][0][0]))
+
+
+class TestElapsed(unittest.TestCase):
+    def test_clock(self):
+        t = time.time() - 65
+        self.assertTrue(dsize.clock(t).startswith("elapsed 01:05"))
+        self.assertRegex(dsize.clock(t, 0.5), r"^elapsed 01:0\d . ETA 01:0\d$")
+        self.assertTrue(dsize.clock(t, 0.01).endswith("ETA --:--"))

@@ -1,5 +1,5 @@
-dsize 1.12 - portable disk auditor for Windows
-==============================================
+dsize 1.12.1 - portable disk auditor for Windows
+================================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
@@ -104,9 +104,15 @@ Inside dsize type  help . Main commands:
   3  or  ..              a list number on its own goes into that folder; .. goes up
   ls files               the files directly in this folder, numbered (open 3,
                          show 3, hash 3 work on them); ls files name = A to Z
-  tree                   the folder you are in as a numbered tree; folders with
-                         subfolders end in \... ; type a number to go in, .. to go
-                         up, ls to go back to the size list. tree deep = old view
+  tree                   the folder you are in as a tree, 3 levels deep, every
+                         folder numbered top to bottom; folders with more below
+                         end in \... ; type a number to go in, .. to go up, ls to
+                         go back to the size list. tree levels 2 = 2 levels,
+                         tree all = every folder, tree deep = the old view
+  goto f7b               every list gets a 3-character code for this run, shown
+                         in the prompt:  C:\dsize-test [113.6 MB] (f7b) >
+                         goto f7b brings that list back with its numbers working.
+                         goto on its own lists the recent codes.
 
 FIND AND CLEAN (new in 1.12)
   scour tax              folders whose NAME contains "tax", in the whole scan
@@ -121,6 +127,11 @@ FIND AND CLEAN (new in 1.12)
                          The newest copy in each group is kept (star).
     dupes all min 50MB     whole scan, 50 MB and up
     dupes keep 3           keep row 3 instead
+    dupes keep group 2 copy 3    copy 3 of group 2 (or: dupes keep 2.3)
+    dupes keep old         keep the oldest copy in every group (new = newest,
+                           short = shortest path, long = longest path)
+    dupes keep new 2-4     ... only in groups 2 to 4
+    dupes keep in D:\Photos   keep the copy in that folder (any part of the path)
     dupes clean            send the other copies to the delete confirmation
   similar                files that look like copies by name: Report (1).pdf,
                          Copy of Report.pdf ... nothing is selected for you
