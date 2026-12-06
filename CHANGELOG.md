@@ -6,6 +6,54 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-12-06
+
+Chokepoint Labs' requests from the 1.12 Windows test (every line of that test was OK, results in `docs/windows-retest-1.12-results.md`): view codes with `goto`, a 3-level tree, more control over which duplicate is kept, and the elapsed time on every progress line. Built on 1.12.
+
+### Added
+- **View codes and `goto`** (Chokepoint Labs' request). Every list or view (ls, tree, top, find, scour, empty, inactive, offenders, dupes, ls files, media, docs, diff ...) gets a 3-character code for this run, shown in the prompt:
+  ```
+  C:\dsize-test [113.6 MB] [mem 1] (f7b) > scour download
+  ```
+  - Codes use the 31 characters `0123456789abcdefghjkmnpqrtuvwxy` (no i, l, o, s, z), so there are 29,791 of them; a code is never given out twice in one run. Typing `o`, `i`, `l`, `s` or `z` in a code is read as `0`, `1`, `1`, `5`, `2`, and capitals are fine.
+  - `goto f7b` goes back to that view: the same scan and folder, the same list on screen, and the same numbers working again (`3`, `open 3`, `show 3`, `delete 3` ...). The prompt shows the same code again.
+  - ls and tree views are drawn again from the scan as it is now (they are quick and always right); dupes are shown again with the stars as they were; other lists are shown exactly as they were printed.
+  - `goto` on its own lists the 12 most recent codes with the time, the command and the folder (`goto all`: 30).
+  - The last 200 views are kept. An older code says it is too old; a code that was never given out says "No view f7b in this run" (codes end when dsize closes). A code typed on its own gets a hint to use `goto`.
+  - After a delete, move or rescan, an older view shows a warning that files changed since. Its numbers still point at the same items, and delete/move check each one again as always (anything gone or changed is left out). A folder that no longer exists cannot be entered from an old list; if the view's own folder is gone, goto shows the nearest folder above it instead, with a new code.
+  - The prompt has no code right after a delete or move, because the list is cleared then.
+- **`dupes keep` choices for many groups** (Chokepoint Labs: "dupes keep old/new ... or dupes keep group 2, for enhanced control"):
+  - `dupes keep old` / `dupes keep new`: the oldest / newest copy in every group; `dupes keep old 2-4` (or `groups 2-4`) only in those groups.
+  - `dupes keep short` / `dupes keep long`: the copy with the shortest / longest path (short is usually the original, without "- Copy").
+  - `dupes keep in D:\Photos` (or any part of a path, e.g. `dupes keep in originals`): in each group, the copy whose path contains it; groups without such a copy keep their star and are named.
+  - `dupes keep group 2 copy 3` (or `2.3`): copy 3 of group 2. `dupes keep group 2 row 7`: row 7 as numbered on screen, which must be in group 2. `dupes keep 5`: row 5, as before.
+  - Group headers show their rows (`rows 4-6`), and the line under the list says which rule is in use ("kept (the oldest copy)").
+- **`tree levels <1-6>`** sets how many levels `tree` shows until you quit (`tree levels 1` = the 1.12 view).
+
+### Changed
+- **`tree` shows 3 levels below the folder you are in** (Chokepoint Labs' request), indented with branch lines, and every folder shown is numbered from top to bottom, so a number goes straight into a folder two or three levels down:
+  ```
+  C:\…\Sam\Downloads\  14.2 GB  3 folders, 412 files
+     1  ├─ old\                       8.1 GB
+     2  │  ├─ 2023\                   5.0 GB
+     3  │  │  ├─ isos                 4.0 GB
+     4  │  │  └─ misc\…               1.0 GB
+     5  │  └─ 2022                    3.1 GB
+     6  ├─ Videos\…                   3.0 GB
+        └─ files directly here        2.0 GB
+  ```
+  Level 1 shows up to 25 folders, level 2 the 5 biggest in each, level 3 the 3 biggest; a line "… 4 more folders" says what was left out, and at most 200 numbered rows are shown (`tree all` shows every folder on the 3 levels). A name ends in `\` when all its subfolders are shown below it and in `\…` when some or all are not. **The tree numbers are no longer the same as `ls`** (they follow the tree from top to bottom). ASCII look: `|--`, `` `-- ``, `|`.
+- **Every progress line shows the elapsed time next to the ETA** (Chokepoint Labs' request): scans (`elapsed 01:12 · ETA 03:40`), folder scans and `rescan`/`refresh` (`elapsed 00:04`), `dupes`, `empty`, `mem check`, `match`, `docs`/`meta` reading, `hash` of big files and `bench`. With `anim off` the plain line has it too: `scanning · 4.3 GB · 66,840 files · elapsed 00:12 · C:\Users\...`.
+- Delete/move confirmation: an empty folder shows `empty` in the size column instead of `0 B`, and the total line says `1 item` instead of `1 items`. `empty` says `1 empty folder` instead of `1 empty folders`. The typed phrases and the red styling are unchanged.
+
+### Notes
+- **"<< no phrase!" next to the empty-folder delete (1.12 sheet, section 4).** The pasted output shows the normal phrase, `Type  DELETE 1  to go ahead`, and the code takes empty folders through exactly the same confirmation as every other delete (same list, same checks, same phrase rules: `DELETE n`, `PERMANENTLY DELETE n` on drives without a Recycle Bin, `READ-ONLY`, `EVERYWHERE`). So it was already consistent. The sheet's wording ("type the phrase") did not say which phrase to expect, and a 0 B folder row looked like nothing would happen; the row now says `empty`. If the note meant that empty folders should not need a typed phrase at all, that is a change to the confirmation rules and was not made without asking.
+- Also seen in the 1.12 log: `empty` listed `empty1` with "2 empty subfolders" and no separate `empty2`, which happens when `empty2\inside` was made inside `empty1`. The 1.12.1 sheet repeats the step with exact paths.
+- How view codes work: while a command runs, dsize keeps a copy of what it prints (the live progress lines are not kept), so a list can be shown again exactly. Questions such as the delete confirmation talk to the console directly, as before. Memory use is small (at most 200 views, 400 KB of text each at the very most).
+- Not in this release (planned for 1.13): mem basket, collect, bridge, rename, mkdir, Recycle Bin view.
+- Tested on Linux with Python 3.9, 3.11, 3.12 and 3.13: 115 tests pass (4 skipped: 3 Windows-only, 1 needs a non-root user). New tests: code alphabet and count, codes unique over 3,000 views, codes in the prompt (a non-list command keeps the code), `goto` brings back a `top` list (same rows, same code, `open 1` opens the same file), an ls view (bare numbers go in again) and a tree view, `goto` list, unknown and malformed codes, a code typed alone, the warning after a delete and "no longer exists" on the deleted item, a deleted folder falls back to its parent, dupes stars restored by goto; tree 3 levels (numbering top to bottom, level-4 folder not shown, indentation, `\` vs `\…`, `tree levels 1`); dupes keep old/new/short/long with and without groups, `in <folder>` and no match, `group G copy C`, `G.C`, `group G row R`, out-of-range group and copy, `dupes clean 2` after a keep change keeps the starred copy; `clock()` wording; the anim-off job line with elapsed and ETA. Checked in a pseudo-terminal: prompt codes after ls/cd/rescan/top, `goto` list, the animated and anim-off scan lines with elapsed time, `dupes` progress, and the empty-folder delete confirmation with a typed phrase (input still goes through the console's line editing).
+- **Not testable on Linux, to check on Windows** (`docs/windows-retest-1.12.1.md`): the prompt code with pyreadline3 Tab completion, confirmations typed while dsize keeps its copy of the screen, how the deeper tree reads with a screen reader, and the elapsed time on a long C: scan.
+
 ## [1.12] - 2026-12-05
 
 The "find and clean" release of the 2.0 plan, plus Chokepoint Labs' requests from the 1.11 test: `rescan` works on the folder you are in, a numbered tree view, `ls files`, empty and inactive folders, and typing a drive or path on its own. Built on 1.11, which passed its Windows test on 2026-12-05.
