@@ -1407,7 +1407,7 @@ class TestEmptyInactive(Base):
         got = [os.path.basename(r[3]) for r in b.last_rows[1]]
         self.assertEqual(got, ["e2"])                    # e1 has a file now; in1/in2 go with e2; j has files
         self.assertIn("2 empty subfolders", out)
-        self.assertIn("left out (add apps)", out)
+        self.assertIn("system/app folder skipped - add  system  to include them", out)
         self.run_cmd(b, "empty all apps")
         self.assertIn("AppData", [os.path.basename(r[3]) for r in b.last_rows[1]])   # holds only empty folders
         self.run_cmd(b, "empty all near")
@@ -1922,3 +1922,86 @@ class TestLimit(Base):
         self.assertEqual(self.names(b), ["x.bin"])
         self.run_cmd(b, "1")
         self.assertEqual(b.cur.name, "f2")
+
+
+# ---------- 1.12.6: system and app files left out by default ----------
+class TestSystemFiles(Base):
+    def test_rule(self):
+        f = dsize.system_reason
+        self.assertIn("windows", f(r"C:\Windows\System32\x.dll", True, False).lower())
+        self.assertIsNotNone(f(r"C:\Program Files\App\data.bin", True, False))
+        self.assertIsNotNone(f(r"C:\ProgramData\x\y.bin", True, False))
+        self.assertIsNotNone(f(r"C:\Users\A\AppData\Roaming\x.bin", True, False))
+        self.assertIsNotNone(f(r"C:\$Recycle.Bin\S-1\x.bin", True, False))
+        self.assertIsNotNone(f(r"C:\System Volume Information\x", True, False))
+        self.assertIsNotNone(f(r"D:\Games\x.dll", True, False))
+        self.assertIsNotNone(f(r"D:\x\app.config", True, False))
+        self.assertIsNotNone(f(r"C:\Users\A\NTUSER.DAT", True, False))
+        self.assertIsNotNone(f(r"D:\dev\node_modules\x.bin", True, False))
+        self.assertIsNone(f(r"C:\Users\A\Videos\clip.mp4", True, False))
+        self.assertIsNone(f(r"C:\Users\A\Documents", False, False))
+        self.assertEqual(dsize.skip_note(1, "system/app files"), "1 system/app file skipped - add  system  to include them")
+
+    def test_program_folder_on_disk(self):
+        app = os.path.join(self.root, "Tools", "MyApp")
+        write(os.path.join(app, "myapp.exe"), 10)
+        write(os.path.join(app, "core.dll"), 10)
+        res = write(os.path.join(app, "res", "pack.bin"), 10)
+        self.assertIn("program", dsize.system_reason(res, True))
+        self.assertIsNone(dsize.system_reason(self.big1, True))
+
+    def make_dupes(self, folder, name):
+        data = os.urandom(2 * MB)
+        out = []
+        for i in range(2):
+            p = write(os.path.join(self.root, folder, "c%d" % i, name), 0)
+            with open(p, "wb") as fh:
+                fh.write(data)
+            out.append(p)
+        return out
+
+    def test_dupes_and_similar_skip_by_default(self):
+        self.make_dupes("libs", "shared.dll")
+        self.make_dupes(os.path.join("Users", "A", "AppData", "Local", "app"), "cache.bin")
+        mine = self.make_dupes("photos", "pic.jpg")
+        b = self.browser()
+        out = self.run_cmd(b, "dupes all")
+        self.assertEqual(len(b.dupes["groups"]), 1)
+        self.assertIn("pic.jpg", b.dupes["groups"][0]["files"][0][0])
+        self.assertIn("4 system/app files skipped - add  system  to include them", out)
+        out = self.run_cmd(b, "dupes all system")
+        self.assertEqual(len(b.dupes["groups"]), 3)
+        self.assertNotIn("skipped", out)
+        # including them still goes through the typed confirmation, with a red warning
+        dll_group = [i for i, g in enumerate(b.dupes["groups"], 1) if g["files"][0][0].endswith(".dll")][0]
+        out = self.run_cmd(b, "dupes clean %d --permanent" % dll_group, "no")
+        self.assertIn("SYSTEM/APP FILE", out)
+        self.assertIn("Cancelled", out)
+        self.assertTrue(all(os.path.exists(p) for p in mine))
+        self.assertIn("skipped", self.run_cmd(b, "similar all"))
+
+    def test_inactive_old_empty(self):
+        p = write(os.path.join(self.root, "AppData", "old", "x.bin"), 100)
+        age(p, 1000 * 86400)
+        q = write(os.path.join(self.root, "keep", "old.bin"), 100)
+        age(q, 1000 * 86400)
+        os.makedirs(os.path.join(self.root, "node_modules", "pkg", "empty"))
+        b = self.browser()
+        out = self.run_cmd(b, "inactive 2y all")
+        names = [r[3] for r in b.last_rows[1]]
+        self.assertTrue(any(n.endswith("keep") for n in names))
+        self.assertFalse(any("AppData" in n for n in names))
+        self.assertIn("system/app folder", out)
+        self.run_cmd(b, "inactive 2y all system")
+        self.assertTrue(any("AppData" in r[3] for r in b.last_rows[1]))
+        out = self.run_cmd(b, "empty all")
+        self.assertFalse(any("node_modules" in r[3] for r in b.last_rows[1]))
+        self.run_cmd(b, "empty all system")
+        self.assertTrue(any("node_modules" in r[3] for r in b.last_rows[1]))
+        dat = write(os.path.join(self.root, "a", "game.dat"), 11 * MB)
+        age(dat, 1000 * 86400)
+        b = self.browser()
+        out = self.run_cmd(b, "old 2y")
+        self.assertNotIn("game.dat", out)
+        self.assertIn("1 system/app file skipped", out)
+        self.assertIn("game.dat", self.run_cmd(b, "old 2y system"))

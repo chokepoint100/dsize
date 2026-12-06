@@ -6,6 +6,25 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.12.6] - 2026-12-06
+
+Chokepoint Labs' request: "we need to have a default protection on identifying dupes or anything similar from sys/app config files, that could break the app... a separate additional switch to include such files required". Built on 1.12.5.
+
+### Changed
+- **`dupes`, `similar`, `empty`, `inactive` and `old` leave out system and app files by default**, so they never suggest removing a copy that Windows or a program needs. One shared rule decides for every command (`system_reason`):
+  - **Folders**: Windows, Program Files, Program Files (x86), ProgramData, $Recycle.Bin, System Volume Information, Windows.old, Recovery, Boot, $WinREAgent, MSOCache, PerfLogs and other top-level Windows folders; anywhere in the path: AppData, WinSxS, System32, SysWOW64, DriverStore, node_modules, site-packages, __pycache__, .git, .venv and similar developer/package folders; dsize's own folder.
+  - **Program folders anywhere**: a folder that holds an .exe next to a .dll (an installed or portable program, such as a game in D:\Games or the portable dsize itself), and everything up to 3 levels below it.
+  - **Files by type**: .dll .sys .exe .com .drv .ocx .cpl .scr .efi .ax .tlb .mui .msi .msp .msu .cab .cat .inf .pnf .manifest .config .ini .reg .pol .dat (registry hives such as NTUSER.DAT) .blf .etl .evtx .pyd .so .jar .winmd, plus desktop.ini, Thumbs.db and IconCache.db.
+  - On Linux/macOS: /bin, /etc, /usr, /var and the other system folders, and ~/.config, ~/.local, ~/.cache.
+- The summary line says what was left out: `(412 system/app files skipped - add  system  to include them)`; `inactive` and `empty` count folders.
+- **`system` includes them**: `dupes all system`, `similar all system`, `empty all system`, `inactive 2y system`, `old 2y system` (`apps`, the 1.12 word on `empty`, does the same).
+- **Deleting or moving one still needs the usual typed phrase**, and the confirmation now adds a red line: `! SYSTEM/APP FILE: D:\Games\x\core.dll: program or settings file (.dll). Deleting it can break Windows or a program; only go ahead if you know it is not needed.` The line also appears when such a file comes from a list that doesn't filter (top, find, ls files). The phrase itself is unchanged. Windows, Program Files, user profile folders and the other `protected` places stay impossible to delete or move, as before.
+
+### Notes
+- Installers you downloaded (setup.exe, .msi in Downloads) count as program files, so duplicate installers now need `dupes ... system`; that is the safe side of the rule.
+- `top`, `find`, `ls`, `ls files`, `scour`, `offenders` and `diff` still show everything (they are for seeing where space goes); `media` and `docs` keep their own `all` switch for program folders.
+- Tested on Linux with Python 3.9, 3.11, 3.12 and 3.13: 127 tests pass (4 skipped). New tests: the rule for Windows paths (Windows, Program Files, ProgramData, AppData, Recycle Bin, System Volume Information, .dll, .config, NTUSER.DAT, node_modules) and for ordinary user files; a program folder on disk (exe + dll) covers files below it; dupes leaves out .dll copies and AppData copies with "4 system/app files skipped", `system` brings them back; cleaning a .dll group shows the SYSTEM/APP FILE warning and still needs the phrase; similar reports skipped files; inactive leaves out AppData unless `system`; empty leaves out node_modules unless `system`; old leaves out a .dat file unless `system`.
+
 ## [1.12.5] - 2026-12-06
 
 Chokepoint Labs' request: "need common limiter for ANY lists", e.g. `inactive 2y limit t s 15`. Built on 1.12.4.

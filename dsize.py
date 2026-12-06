@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.12.5"
+VERSION = "1.12.6"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -72,7 +72,9 @@ MEDIA_WORDS = {"video": "video", "videos": "video", "movie": "video", "movies": 
                "image": "image", "images": "image", "photo": "image", "photos": "image", "picture": "image",
                "pictures": "image", "pics": "image"}
 APP_TOP = {"windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
-           "system volume information", "windows.old", "$windows.~bt", "$windows.~ws"}
+           "system volume information", "windows.old", "$windows.~bt", "$windows.~ws",
+           # 1.12.6: more top-level system folders
+           "recovery", "boot", "$winreagent", "msocache", "perflogs", "$sysreset", "$getcurrent", "esd", "drivers"}
 RUNNABLE = {".exe", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msi", ".msp",
             ".scr", ".pif", ".lnk", ".hta", ".cpl", ".reg", ".jar", ".url", ".appref-ms"}
 
@@ -85,6 +87,90 @@ def in_app_folder(path):
     """True for program/system folders and AppData (game assets, caches, app icons)."""
     parts = [x for x in os.path.splitdrive(path.lower())[1].replace("/", "\\").split("\\") if x]
     return bool(parts) and (parts[0] in APP_TOP or "appdata" in parts[:-1])
+
+
+# ---------- 1.12.6: system and app files (Chokepoint Labs: "default protection ... from sys/app config files") ----------
+# dupes, similar, empty, inactive and old leave these out unless the word  system  is added; delete/move of one
+# gets an extra red warning. ONE place decides, for every command: system_reason().
+SYSTEM_EXTS = {
+    ".dll", ".sys", ".exe", ".com", ".drv", ".ocx", ".cpl", ".scr", ".efi", ".ax", ".tlb", ".mui", ".mun",
+    ".msi", ".msp", ".msu", ".cab", ".cat", ".inf", ".pnf", ".manifest", ".config", ".ini", ".reg", ".pol",
+    ".dat", ".hve", ".regtrans-ms", ".blf", ".etl", ".evtx", ".pyd", ".so", ".dylib", ".node", ".jar", ".winmd"}
+SYSTEM_DIR_NAMES = {"appdata", "node_modules", "site-packages", "dist-packages", "__pycache__", ".git", ".svn",
+                    ".venv", "venv", ".gradle", ".m2", ".nuget", ".cargo", ".rustup", ".npm", ".conda", "winsxs",
+                    "system32", "syswow64", "driverstore"}
+UNIX_SYSTEM_TOP = {"bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32", "proc", "sbin", "sys", "usr", "var",
+                   "opt", "snap", "run", "srv"}
+_app_dir_cache = {}
+
+
+def _is_app_dir(folder):
+    """A folder holding an .exe next to a .dll (an installed or portable program, dsize's own folder too)."""
+    key = os.path.normcase(folder)
+    hit = _app_dir_cache.get(key)
+    if hit is None:
+        exe = dll = False
+        try:
+            with os.scandir(lp(folder)) as it:
+                for e in it:
+                    ext = os.path.splitext(e.name)[1].lower()
+                    exe = exe or ext == ".exe"
+                    dll = dll or ext in (".dll", ".pyd")
+                    if exe and dll:
+                        break
+        except OSError:
+            pass
+        hit = _app_dir_cache[key] = exe and dll
+    return hit
+
+
+def system_reason(path, is_file=None, deep=True):
+    """Why a file or folder counts as a system/app file that dsize leaves out by default, or None.
+    deep=False skips the on-disk 'program folder' check (only names and locations are used)."""
+    full = disp(path)
+    p = os.path.normcase(full).rstrip("\\/")
+    rest = re.sub(r"^(\\\\\?\\)?[a-z]:", "", full.lower())          # works for Windows paths on any OS (tests)
+    parts = [x for x in rest.replace("/", "\\").split("\\") if x]
+    if not parts:
+        return None
+    if is_file is None:
+        is_file = os.path.isfile(lp(full))
+    dirs = parts[:-1] if is_file else parts
+    if IS_WIN or "\\" in full:
+        if dirs and dirs[0] in APP_TOP:
+            return "Windows or program folder (%s)" % dirs[0]
+    elif dirs and dirs[0] in UNIX_SYSTEM_TOP:
+        return "system folder (/%s)" % dirs[0]
+    for d in dirs:
+        if d in SYSTEM_DIR_NAMES or (not IS_WIN and d in (".config", ".local", ".cache", ".mozilla")):
+            return "app data or program files (%s)" % d
+    if is_file:
+        ext = os.path.splitext(parts[-1])[1]
+        if ext in SYSTEM_EXTS:
+            return "program or settings file (%s)" % ext
+        if parts[-1] in ("ntuser.dat", "usrclass.dat", "desktop.ini", "thumbs.db", "iconcache.db"):
+            return "Windows settings file"
+    here = os.path.normcase(os.path.dirname(os.path.abspath(sys.argv[0] or __file__)))
+    if p == here or p.startswith(here + os.sep):
+        return "dsize's own folder"
+    if deep:
+        d = os.path.dirname(full.rstrip("\\/")) if is_file else full.rstrip("\\/")
+        for _ in range(4):                       # the folder itself and up to 3 above it
+            if not d or os.path.dirname(d) == d:
+                break
+            if _is_app_dir(d):
+                return "inside a program's folder (%s)" % os.path.basename(d)
+            d = os.path.dirname(d)
+    return None
+
+
+def skip_note(n, what="system/app files"):
+    """'412 system/app files skipped - add  system  to include them' (empty string when n is 0)."""
+    if not n:
+        return ""
+    if n == 1:
+        what = what.replace("files", "file").replace("folders", "folder")
+    return "%s %s skipped - add  system  to include them" % ("{:,}".format(n), what)
 
 
 def parse_size(tok):
@@ -5064,12 +5150,15 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
             print("%s  %s %s  %s" % (T.num(i), T.size(hs(sz)), T.date(fd(mt)), p))
 
     def do_old(self, arg):
-        """old [age] [n]   largest files not modified for that long under current folder (default 2 years)
+        """old [age] [n] [system]   largest files not modified for that long under current folder (default 2 years)
+                 1.12.6: program, settings and app-data files are left out; add  system  to include them.
                  age: 2 or 2y (years), 6m or 18mo (months), 90d.   e.g.  old 6m   old 1y 50
 old folders <age>  folders where no file changed for that long (same as: inactive <age>)"""
         a = arg.split()
         if a and a[0].lower() in ("folders", "folder", "dirs"):
             return self.do_inactive(" ".join(a[1:]) or "2y")
+        with_sys = any(w.lower() in ("system", "sys", "apps") for w in a)
+        a = [w for w in a if w.lower() not in ("system", "sys", "apps")]
         secs = parse_age(a[0]) if a else 2 * YEAR
         if secs is None:
             print("old takes an age: 2 (years), 18m (months), 90d - e.g.  old 6m")
@@ -5077,10 +5166,15 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         n = self._cap(int(a[1]) if len(a) > 1 and a[1].isdigit() else 30)
         cutoff = time.time() - secs
         old = [b for b in self._big_here() if b[1] < cutoff]
+        skipped = 0
+        if not with_sys:                  # 1.12.6: program, settings and app-data files left out
+            keep = [b for b in old if system_reason(b[2], is_file=True) is None]
+            skipped, old = len(old) - len(keep), keep
         rows = heapq.nlargest(n, old)
         self.remember('old %s in %s' % (age_words(secs), self.cur.path()), [('file', a, b, c) for a, b, c in rows])
         print("%sFiles >= %s untouched for %s or more: %s total%s" % (C["b"], hs(self.sc.min_bytes), age_words(secs),
                                                                      hs(sum(b[0] for b in old)), C["x"]))
+        self._say_skipped(skipped)
         for i, (sz, mt, p) in enumerate(rows, 1):
             print("%s  %s %s  %s" % (T.num(i), T.size(hs(sz)), T.date(fd(mt)), p))
 
@@ -5389,6 +5483,18 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         self.readonly = [(p, n) for p, n in self.readonly if p in kept]
         return ok, bad
 
+    def _system_warning(self, items, verb):
+        """1.12.6: a red line when any selected item is a system/app file (shown only when  system  let one in,
+        or the item came from a list that doesn't filter, like top or find)."""
+        hits = [(p, system_reason(p, is_file=(t == "file"))) for t, sz, mt, p in items]
+        hits = [(p, why) for p, why in hits if why]
+        if not hits:
+            return None
+        first = "%s: %s" % (hits[0][0], hits[0][1])
+        more = "" if len(hits) == 1 else " (and %d more)" % (len(hits) - 1)
+        return ("SYSTEM/APP FILE%s: %s%s. %s %s can break Windows or a program; only go ahead if you know it is"
+                " not needed." % ("" if len(hits) == 1 else "S", first, more, verb, "it" if len(hits) == 1 else "them"))
+
     def _readonly_warning(self, total, verb):
         """Red warning for read-only files among the selected items (from _check), or None."""
         if not self.readonly:
@@ -5541,6 +5647,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if ro:
             warnings.append(ro)
             phrase += " READ-ONLY"
+        sw = self._system_warning(items, "Deleting")
+        if sw:
+            warnings.append(sw)
         if self.cloud:
             svcs = sorted(set(svc for _, svc in self.cloud))
             warnings.append("%s in a cloud-synced folder (%s). Deleting here also deletes it in the cloud and on every"
@@ -5603,6 +5712,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if ro:
             warnings.append(ro)
             phrase += " READ-ONLY"
+        sw = self._system_warning(items, "Moving")
+        if sw:
+            warnings.append(sw)
         leaving = [(p, svc) for p, svc in self.cloud if cloud_service(dest) != svc]
         if leaving:
             svcs = sorted(set(svc for _, svc in leaving))
@@ -6689,16 +6801,18 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return True
         top = node.parent is not None and node.parent.parent is None and \
             os.path.splitdrive(node.parent.path())[1] in ("\\", "/")
-        return top and nl in APP_TOP
+        if top and nl in APP_TOP:
+            return True
+        return system_reason(node.path(), is_file=False, deep=False) is not None   # 1.12.6: the shared rule
 
     def do_empty(self, arg):
-        """empty [here|all|in <#|folder>] [near] [apps] [n]   folders with no files in them (1.12)
+        """empty [here|all|in <#|folder>] [near] [system] [n]   folders with no files in them (1.12)
                  Also folders that hold only empty folders. Listed are the top-most ones; each is checked on disk
                  first, so a folder with online-only cloud files, links or unreadable parts is never listed.
                  near   also folders holding only junk (desktop.ini, Thumbs.db, .DS_Store, empty files)
                         or less than 4 KB in all
-                 apps   also look inside AppData, ProgramData and Windows folders (apps may expect their
-                        empty folders to exist - left out by default)
+                 system also look inside Windows, program, ProgramData and AppData folders and programs' own
+                        folders (apps may expect their empty folders to exist - left out by default; apps = same)
                  Default: the folder you are in. Clean up with  delete 1-5  or  delete all  (Recycle Bin,
                  the usual typed confirmation and safety checks)."""
         words = arg.split()
@@ -6743,6 +6857,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 if protected_reason(p):
                     protected += 1
                     continue
+                if not apps and system_reason(p, is_file=False):
+                    skipped_apps += 1     # 1.12.6: inside a program's own folder
+                    continue
                 kind, files, size, dirs, mt = self._empty_check(p)
                 if kind is None or (kind == "junk" and not near):
                     if n.files == 0:
@@ -6758,7 +6875,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         what = "empty or nearly empty folders" if near else "empty folders"
         notes = []
         if skipped_apps:
-            notes.append("AppData/ProgramData/Windows left out (add apps)")
+            notes.append(skip_note(skipped_apps, "system/app folders"))
         if protected:
             notes.append("%d protected left out" % protected)
         if notempty:
@@ -6789,18 +6906,21 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         print(T.hint("Next: show 1 | delete 1-5 or delete all (Recycle Bin, typed confirmation) | print"))
 
     def do_inactive(self, arg):
-        """inactive <age> [here|all|in <#|folder>] [n]   folders where no file changed for that long (1.12)
+        """inactive <age> [here|all|in <#|folder>] [system] [n]   folders where no file changed for that long (1.12)
+                 1.12.6: Windows, program and app-data folders are left out; add  system  to include them.
                  age: 6m or 18mo (months), 1y, 2y, 90d; a plain number means years.   e.g.  inactive 12m
                  Lists the top-most such folders, biggest first. Default: the folder you are in.
                  Uses the newest file date from the scan. Same as  old folders <age>."""
         scope, rest = self._scope_words(arg.split(), "here")
         if scope is None:
             return
-        secs, limit = None, 50
+        secs, limit, with_sys = None, 50, False
         for w in rest:
             a = parse_age(w)
             if a is not None and secs is None:
                 secs = a
+            elif w.lower() in ("system", "sys", "apps"):
+                with_sys = True
             elif w.isdigit():
                 limit = max(1, int(w))
             else:
@@ -6811,24 +6931,33 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("Say how long, e.g.  inactive 12m   inactive 2y   inactive 18m all")
             return
         cutoff = time.time() - secs
-        found, stack = [], list(scope.children.values())
+        found, stack, skipped = [], list(scope.children.values()), 0
         while stack:
             n = stack.pop()
             if n.files == 0:
                 continue                  # empty: see 'empty'
+            if not with_sys and system_reason(n.path(), is_file=False, deep=False):
+                skipped += 1              # 1.12.6: Windows, program and app-data folders left out
+                continue
             if 0 < n.newest < cutoff:
+                if not with_sys and system_reason(n.path(), is_file=False):
+                    skipped += 1          # inside a program's own folder
+                    continue
                 found.append(n)
                 continue
             stack.extend(n.children.values())
         found.sort(key=lambda n: (-n.size, n.path().lower()))
+        self._skipped_sys = skipped
         dot = " %s " % T.g("dot")
         if not found:
             print("  %s every folder in %s has a file changed in the last %s" % (T.mark("done"), scope.path(),
                                                                                age_words(secs)))
+            self._say_skipped(what="system/app folders")
             return
         total = sum(n.size for n in found)
         print("  %s folders where nothing changed for %s or more, in %s%s%s in %d folder%s" % (
             T.mark("idle") or "", age_words(secs), scope.path(), dot, T.c("value", hs(total)), len(found), "" if len(found) == 1 else "s"))
+        self._say_skipped(what="system/app folders")
         print("%s  #   %-10s %10s  %-10s  %s%s" % (C["b"], "Size", "Files", "Newest", "Folder", C["x"]))
         for i, n in enumerate(found[:limit], 1):
             print("%s  %s %s  %s  %s" % (T.num(i, 4), T.size(hs(n.size)), T.count(n.files, 10), T.date(fd(n.newest), -10),
@@ -6919,7 +7048,21 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             job.close()
         return out
 
+    def _say_skipped(self, n=None, what="system/app files"):
+        n = getattr(self, "_skipped_sys", 0) if n is None else n
+        self._skipped_sys = 0
+        if n:
+            print("  %s" % T.c("meta", "(%s)" % skip_note(n, what)))
+
+    def _drop_system(self, files):
+        """(kept, skipped count): files [(path, size, mtime)] without system/app files, unless  system  was given."""
+        if getattr(self, "_with_system", False):
+            return files, 0
+        kept = [f for f in files if system_reason(f[0], is_file=True) is None]
+        return kept, len(files) - len(kept)
+
     def _dupes_args(self, arg, default_min=1024 * 1024):
+        self._with_system = False
         words = arg.split()
         scope, rest = self._scope_words(words, "here")
         min_b, limit = default_min, None
@@ -6939,8 +7082,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 min_b = max(1, int(parse_size(w)))
             elif w.isdigit():
                 limit = max(1, int(w))
+            elif w in ("system", "sys", "apps"):
+                self._with_system = True          # 1.12.6: include system/app files
             else:
-                print("Unknown word '%s'. Use: here, all, in <#|folder>, min <size>, and a number." % rest[i])
+                print("Unknown word '%s'. Use: here, all, in <#|folder>, min <size>, system, and a number." % rest[i])
                 return None
             i += 1
         if scope is None:
@@ -7006,6 +7151,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  Compared by content (size, then a quick sample, then SHA-256), never by name.
                  Default: the folder you are in, files of 1 MB or more. Biggest saving first; n = groups shown.
                  In each group one copy is kept: the newest, marked with a star. Nothing is selected for you.
+                 1.12.6: system and app files (Windows, Program Files, ProgramData, AppData, programs' own folders,
+                 .dll .exe .sys .msi .ini .config .dat ...) are left out; add  system  to include them.
 dupes keep <#>              keep row # instead (its group's star moves there)
 dupes keep group 2 copy 3   copy 3 of group 2 (also: group 2 row 7 = row 7 on screen, or 2.3)
 dupes keep old|new [groups]     the oldest / newest copy in every group (or groups 2-4)
@@ -7025,6 +7172,8 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         t0 = time.time()
         try:
             files = self._files_in(scope, min_b, "listing files")
+            files, skipped_sys = self._drop_system(files)
+            self._skipped_sys = skipped_sys
             by_size = {}
             for f in files:
                 if f[1] > 0:
@@ -7077,10 +7226,12 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         if not groups:
             print("  %s no identical files in %s%s%s files compared%s%s" % (
                 T.mark("done"), where, dot, "{:,}".format(len(cands)), dot, took))
+            self._say_skipped()
             return
         back = sum(g["size"] * (len(g["files"]) - 1) for g in groups)
         print("  %s %d group%s of identical files in %s%s%s could be freed%s%s" % (
             T.mark("done"), len(groups), "" if len(groups) == 1 else "s", where, dot, T.c("value", hs(back)), dot, took))
+        self._say_skipped()
         found_groups = len(groups)
         spec = self._limit
         if spec and groups:                  # 1.12.5: limit picks whole groups
@@ -7339,6 +7490,8 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         limit = self._cap(limit or 30)
         try:
             files = self._files_in(scope, min_b, "listing files")
+            files, skipped_sys = self._drop_system(files)
+            self._skipped_sys = skipped_sys
         except KeyboardInterrupt:
             print("  %s similar stopped" % T.mark("warn"))
             return
@@ -7369,9 +7522,11 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         if not groups:
             print("  %s no similar names in %s%s%s files looked at" % (T.mark("done"), where, dot,
                                                                      "{:,}".format(len(files))))
+            self._say_skipped()
             return
         print("  %s %d possible group%s in %s%s%s files looked at" % (
             T.mark("idle") or "", len(groups), "" if len(groups) == 1 else "s", where, dot, "{:,}".format(len(files))))
+        self._say_skipped()
         rows = []
         for gi, g in enumerate(groups, 1):
             show = gi <= limit
@@ -7770,7 +7925,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               % (C["b"], C["x"]))
         print("%sFind    %s  scour <name words> [exact] [in here|#|folder] (folders by name) | inactive <12m|2y> [all]"
               % (C["b"], C["x"]))
-        print("%sClean   %s  empty [all] [near] [apps] | dupes [all] [min 1MB] | dupes keep <#|old|new|in ..> | dupes"
+        print("%sClean   %s  empty [all] [near] [system] | dupes [all] [min 1MB] [system] | dupes keep <#|old|new|in ..> | dupes"
               " clean/move | similar [all]"
               % (C["b"], C["x"]))
         print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
