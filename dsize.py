@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.12.8"
+VERSION = "1.12.9"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -280,7 +280,7 @@ class Theme(object):
         "meta": ((0x8B, 0x95, 0xA5), 245, "90", False),
         "ok": ((0x4A, 0xDE, 0x80), 78, "32", False),
         "warn": ((0xFB, 0xBF, 0x24), 214, "33", False),
-        "error": ((0xF8, 0x71, 0x71), 203, "31", False),
+        "error": ((0xF8, 0x71, 0x71), 203, "91", False),    # 1.12.9: 16-colour form bright red (31 was 3.5:1)
         # 1.12.2 (Chokepoint Labs): goto codes, dupes group numbers and row numbers each get their own colour.
         # 1.12.8: Chokepoint Labs' own picks from dsize-colours.html (the 1.12.7 values are the 'classic' palette).
         "code": ((0xC0, 0x84, 0xFC), 177, "95", True),       # not used as text colour since 1.12.4: see CODE_BADGE
@@ -1004,10 +1004,23 @@ def clock(started, frac=None):
     return out
 
 
-def bar(frac, width=20):
+def bar(frac, width=20, col=""):
+    """A share bar. col: a colour code (C["y"], C["r"]) so the bar follows its % colour (1.12.9, Chokepoint Labs);
+    without one it is in the bar colour."""
     frac = max(0.0, min(1.0, frac))
     full = int(frac * width)
-    return T.c("bar", T.g("full") * full + T.g("empty") * (width - full))
+    text = T.g("full") * full + T.g("empty") * (width - full)
+    return "%s%s%s" % (col, text, C["x"]) if col else T.c("bar", text)
+
+
+DRIVE_AMBER, DRIVE_RED = 0.75, 0.90       # 1.12.9 (Chokepoint Labs): drive 75% full or more amber, 90% or more red
+
+
+def drive_colour(frac):
+    """Colour code for a whole drive line by how full the drive is ('' below 75%). Goes by the % shown on the line
+    (rounded), so a drive that says 75% is amber."""
+    pct = round(frac * 100)
+    return C["r"] if pct >= DRIVE_RED * 100 else C["y"] if pct >= DRIVE_AMBER * 100 else ""
 
 
 def age_label(mtime):
@@ -1330,8 +1343,8 @@ COLOUR_ELEMENTS = collections.OrderedDict([     # element: (what it colours, sam
     ("count", ("file / folder counts", "7,753")), ("date", ("dates", "2026-12-06")),
     ("head", ("headings, column titles", "Size  Files  Name")), ("bar", ("share bars in ls / top", "██████░░░░")),
     ("dee", ("Dee, prompt folder", "(◕‿◕)")), ("eyes", ("Dee's eyes", "◕‿◕")), ("meta", ("hints and notes", "Next: show 3")),
-    ("ok", ("done, [mem 1]", "✓ done")), ("warn", ("warnings, 5-25% share", "! 19.5%")),
-    ("error", ("errors, over 25% share", "(x_x) 41.3%")), ("dust", ("Dee's unswept bar", "████")),
+    ("ok", ("done, [mem 1]", "✓ done")), ("warn", ("warnings, folder 5-25%, drive 75%+ full", "! 19.5%")),
+    ("error", ("errors, folder 25%+, drive 90%+ full", "(x_x) 41.3%")), ("dust", ("Dee's unswept bar", "████")),
     ("look", ("help: Look commands", "Navigate")), ("clean", ("help: Clean up commands", "Clean")),
     ("change", ("help: Change files commands", "Change")), ("tools", ("help: Tools commands", "Hash")),
     ("settings", ("help: Settings commands", "Settings")),
@@ -1466,6 +1479,8 @@ def parse_colour_file(text):
             else:
                 notes.append("code: badge colour not understood: %s" % val[:40])
             continue
+        if re.search(r"\bcurrent\b", val, re.I):
+            continue            # the chart's 'current' = keep dsize's own default (1.12.9)
         hm = re.search(r"#?\b([0-9A-Fa-f]{6})\b", val)
         if not hm:
             if "current" not in val.lower():
@@ -5519,7 +5534,7 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
         for i, k in enumerate(self.last_list, 1):
             frac = k.size / float(total)
             col = C["r"] if frac > 0.25 else C["y"] if frac > 0.05 else ""
-            print("%s  %s %s%5.1f%%  %s %s  %s  %s%s%s" % (T.num(i), T.size(hs(k.size)), col, frac * 100, bar(frac),
+            print("%s  %s %s%5.1f%%  %s %s  %s  %s%s%s" % (T.num(i), T.size(hs(k.size)), col, frac * 100, bar(frac, col=col),
                                                          T.count(k.files, 10), T.date(fd(k.newest, "-"), -10), col,
                                                          k.name, C["x"]))
         if self.cur.own:
@@ -5891,8 +5906,11 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
                                                  T.c("meta", "#%s 256:%s 16:%s %4.1f:1" % (h, n, s, contrast_on_black(h))),
                                                  "  " + T.c("warn", "! " + warn[0]) if warn else ""))
         print("   danger    %s  delete / move confirmations: always bold red" % (C["danger"] + "DELETE 3" + C["x"]))
-        print(T.c("meta", "  Command-family colours in help: %s. Big folders in ls: share and name turn warn colour "
-                          "above 5%%, error colour above 25%%." % ("on" if T.families else "off")))
+        print(T.c("meta", "  Command-family colours in help: %s." % ("on" if T.families else "off")))
+        print(T.c("meta", "  Folders in ls: share, bar and name turn ") + T.c("warn", "warn colour above 5%") +
+              T.c("meta", " and ") + T.c("error", "error colour above 25%") + T.c("meta", " of the folder they are in."))
+        print(T.c("meta", "  Drives: the whole line turns ") + T.c("warn", "warn colour at 75% full") +
+              T.c("meta", " and ") + T.c("error", "error colour at 90% full") + T.c("meta", "."))
         print(T.hint("Next: colours set row violet | colours preview classic | colours load <file> | colours save"))
 
     def _colours_set(self, w):
@@ -5939,7 +5957,7 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
                                                             (9.8, .031, 1920, "2025-06-02", "Games")), 1):
             col = C["r"] if frac > 0.25 else C["y"] if frac > 0.05 else ""
             L.append("%s  %s %s%5.1f%%%s  %s %s  %s  %s%s%s" % (
-                T.num(i), T.size("%.1f GB" % sz), col, frac * 100, C["x"], bar(frac), T.count(files, 10),
+                T.num(i), T.size("%.1f GB" % sz), col, frac * 100, C["x"], bar(frac, col=col), T.count(files, 10),
                 T.date(date, -10), col, name, C["x"]))
         L.append("%s  %s copies of %s %s %s to free" % (T.c("group", "Group 2"), T.count(3), T.c("value", "1.4 GB"),
                                                           T.g("dot"), T.c("value", "2.8 GB")))
@@ -9018,10 +9036,17 @@ def show_drives(drives, current=None):
         mark = "*" if current and os.path.normcase(root) == os.path.normcase(current) else " "
         if du:
             frac = du.used / float(du.total or 1)
-            col = C["r"] if frac > 0.9 else C["y"] if frac > 0.75 else ""
-            print("  %s%s  %s%-5s  %-20s %-13s %s %s %s  %s%s %3.0f%%  %s%s" % (
-                mark, T.num(i, 2), col, root, label[:20], kind, T.size(hs(du.total), 9), T.size(hs(du.used), 9),
-                T.size(hs(du.free), 9), col, bar(frac, 15), frac * 100, T.date(saved), C["x"]))
+            col = drive_colour(frac)
+            if col:         # 1.12.9 (Chokepoint Labs): the ENTIRE line amber at 75% full, red at 90%
+                text = "  %s%2d  %-5s  %-20s %-13s %9s %9s %9s  %s %3.0f%%  %s" % (
+                    mark, i, root, label[:20], kind, hs(du.total), hs(du.used), hs(du.free),
+                    T.g("full") * int(max(0.0, min(1.0, frac)) * 15) + T.g("empty") * (15 - int(max(0.0, min(1.0, frac)) * 15)),
+                    frac * 100, saved)
+                print("%s%s%s" % (col, text, C["x"]))
+            else:
+                print("  %s%s  %-5s  %-20s %-13s %s %s %s  %s %3.0f%%  %s" % (
+                    mark, T.num(i, 2), root, label[:20], kind, T.size(hs(du.total), 9), T.size(hs(du.used), 9),
+                    T.size(hs(du.free), 9), bar(frac, 15), frac * 100, T.date(saved)))
         else:
             print("  %s%s  %s%-5s  %-20s %-13s  (not ready - no disk inserted or no access)%s" % (
                 mark, T.num(i, 2), C["d"], root, label[:20], kind, C["x"]))
