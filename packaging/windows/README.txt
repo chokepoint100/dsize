@@ -1,8 +1,19 @@
-dsize 1.12.9 - portable disk auditor for Windows
-================================================
+dsize 1.13 - portable disk auditor for Windows
+==============================================
 
 No install needed. Python 3.11 is included in the "python" folder.
 Unzip anywhere (C:\myscripts\dsize, a USB stick, ...) and keep the folder together.
+
+GATHER FILES, MEM BASKET, MKDIR, RENAME (1.13)
+  mem add 1 3 5                    put files in the basket (kept until mem clear)
+  mem paste                        copy them into the folder you are in (every copy checked by SHA-256)
+  mem move   /  mem delete 2       move them here (MOVE phrase, restore undoes) / delete originals
+  mem trace                        where each one came from and is now; finds moved files by content
+  hash mem | open mem 2 | show mem 1   mem works as the input of any command
+  collect mem to D:\Trip           copy into one folder (move, tree, fast options); nothing is overwritten
+  bridge mem to D:\View            links to the originals (symbolic link, hard link, junction or
+                                   shortcut); symbolic links need Developer Mode or admin.  unbridge last
+  mkdir Trip 2024  |  rename 3 New name
 
 COLOURS (1.12.8)
   colours                          every colour dsize uses, with its values and readability on black

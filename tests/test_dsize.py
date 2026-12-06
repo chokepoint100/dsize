@@ -2334,3 +2334,224 @@ class TestUsageColours1129(Base):
             dsize.show_drives(self.drives(0.95, 0.8))
         self.assertNotIn("\033[", out.getvalue())
         self.assertIn("95%", out.getvalue())
+
+
+# ---------- 1.13: mem basket, collect, bridge, mkdir, rename ----------
+class TestGather113(Base):
+    def mem_add(self, b, *paths):
+        for p in paths:
+            self.run_cmd(b, 'mem add "%s"' % p)
+
+    def test_name_problem(self):
+        for bad in ("a:b", "CON", "con.txt", "x?", "end.", "end ", "", "..", "a\\b"):
+            self.assertIsNotNone(dsize.name_problem(bad), bad)
+        for ok in ("Trip 2024", "photo.jpg", "con2", ".hidden"):
+            self.assertIsNone(dsize.name_problem(ok), ok)
+
+    def test_unique_path(self):
+        d = os.path.join(self.tmp, "u")
+        write(os.path.join(d, "a.txt"), text="1")
+        write(os.path.join(d, "a (2).txt"), text="2")
+        self.assertEqual(dsize.unique_path(d, "a.txt"), os.path.join(d, "a (3).txt"))
+        self.assertEqual(dsize.unique_path(d, "b.txt"), os.path.join(d, "b.txt"))
+        write(os.path.join(d, "p.jpg.lnk"), text="x")
+        self.assertEqual(dsize.unique_path(d, "p.jpg.lnk"), os.path.join(d, "p (2).jpg.lnk"))
+
+    def test_copy_verified_never_overwrites_and_cleans_up(self):
+        dst = os.path.join(self.tmp, "c.bin")
+        self.assertEqual(dsize.copy_verified(self.big1, dst), dsize.full_hash(self.big1))
+        with self.assertRaises(FileExistsError):
+            dsize.copy_verified(self.big2, dst)
+        self.assertEqual(dsize.full_hash(dst), dsize.full_hash(self.big1))     # untouched
+        dst2 = os.path.join(self.tmp, "d.bin")
+        with self.assertRaises(dsize.CopyFailed):
+            dsize.copy_verified(self.big1, dst2, expect="0" * 64)              # original changed since mem add
+        self.assertFalse(os.path.exists(dst2))
+
+        def boom(n):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            dsize.copy_verified(self.big1, dst2, on_bytes=boom)
+        self.assertFalse(os.path.exists(dst2))                                  # half copy removed
+
+    def test_mem_paste_into_current_folder(self):
+        b = self.browser()
+        self.mem_add(b, self.big1, self.big2)
+        self.run_cmd(b, "cd b")
+        out = self.run_cmd(b, "mem paste", "y")
+        self.assertIn("2 of 2 collected", out)
+        for f in (self.big1, self.big2):
+            self.assertTrue(os.path.exists(f))                                  # originals stay
+            self.assertEqual(dsize.full_hash(os.path.join(self.folder_b, os.path.basename(f))), dsize.full_hash(f))
+        self.assertEqual(dsize.find_node(b.top_node, self.folder_b).size, 3000 + 23 * MB)   # tree follows
+        out = self.run_cmd(b, "mem paste", "y")                                 # again: same content already there
+        self.assertIn("2 already there", out)
+        self.assertFalse(os.path.exists(os.path.join(self.folder_b, "big1 (2).bin")))
+        with open(sorted(glob.glob(os.path.join(self.data, "dsize", "collect_*.csv")))[-1], encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(rows[0]["result"], "already there")
+
+    def test_collect_name_collision_and_cancel(self):
+        b = self.browser()
+        dest = os.path.join(self.tmp, "Trip")
+        write(os.path.join(dest, "big1.bin"), text="other content")
+        self.mem_add(b, self.big1)
+        out = self.run_cmd(b, 'collect mem to "%s"' % dest, "n")
+        self.assertIn("Cancelled", out)
+        self.assertFalse(os.path.exists(os.path.join(dest, "big1 (2).bin")))
+        out = self.run_cmd(b, 'collect mem to "%s"' % dest, "y")
+        self.assertTrue(os.path.exists(os.path.join(dest, "big1 (2).bin")))
+        with open(os.path.join(dest, "big1.bin")) as f:
+            self.assertEqual(f.read(), "other content")                         # never overwritten
+
+    def test_collect_folder_from_list_and_into_itself(self):
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        n = self.ls_index(b, "b")
+        dest = os.path.join(self.tmp, "Gathered")
+        out = self.run_cmd(b, "collect %d to %s" % (n, dest), "y")
+        self.assertTrue(os.path.exists(os.path.join(dest, "b", "deep", "y.bin")))
+        self.run_cmd(b, "ls")
+        out = self.run_cmd(b, "collect %d to %s" % (n, os.path.join(self.folder_b, "inner")), "y")
+        self.assertIn("into itself", out)
+        self.assertFalse(os.path.exists(os.path.join(self.folder_b, "inner")))
+
+    def test_collect_tree_layout_and_fast(self):
+        b = self.browser()
+        self.mem_add(b, self.big1)
+        dest = os.path.join(self.tmp, "T")
+        self.run_cmd(b, "collect mem to %s tree fast" % dest, "y")
+        self.assertTrue(os.path.exists(os.path.join(dest, os.path.splitdrive(self.big1)[1].lstrip("\\/"))))
+
+    def test_collect_not_enough_space(self):
+        b = self.browser()
+        self.mem_add(b, self.big1)
+        with mock.patch.object(dsize, "free_space", lambda p: 1000):
+            out = self.run_cmd(b, "collect mem to %s" % os.path.join(self.tmp, "X"), "y")
+        self.assertIn("Not enough free space", out)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "X")))
+
+    def test_collect_fat32_leaves_out_big_files(self):
+        b = self.browser()
+        self.mem_add(b, self.big1)
+        with mock.patch.object(dsize, "fs_name", lambda p: "FAT32"), mock.patch.object(dsize, "FAT_MAX", 1 * MB):
+            out = self.run_cmd(b, "collect mem to %s" % os.path.join(self.tmp, "U"), "y")
+        self.assertIn("can't hold a file over 4 GB", out)
+
+    def test_mem_move_needs_phrase_follows_and_restores(self):
+        b = self.browser()
+        self.mem_add(b, self.big2)
+        dest = os.path.join(self.tmp, "Moved")
+        out = self.run_cmd(b, "mem move to %s" % dest, "y")                    # y is not the phrase
+        self.assertIn("MOVE 1", out)
+        self.assertTrue(os.path.exists(self.big2))
+        out = self.run_cmd(b, "mem move to %s" % dest, "MOVE 1")
+        self.assertFalse(os.path.exists(self.big2))
+        moved = os.path.join(dest, "big2.bin")
+        self.assertTrue(os.path.exists(moved))
+        self.assertEqual(b._mem_load()[0]["path"], moved)                       # mem follows the file
+        self.assertIn("restore", out)
+        self.run_cmd(b, "restore last", "RESTORE 1")
+        self.assertTrue(os.path.exists(self.big2))
+
+    def test_mem_delete_and_trace(self):
+        b = self.browser()
+        self.mem_add(b, self.big1, self.big2)
+        out = self.run_cmd(b, "mem delete 2 --permanent", "PERMANENTLY DELETE 1")
+        self.assertFalse(os.path.exists(self.big2))
+        self.assertEqual(len(b._mem_load()), 1)                                 # taken out of mem
+        # a remembered file moved behind dsize's back: trace finds it by content
+        b = self.browser()
+        new = os.path.join(self.folder_b, "renamed.bin")
+        os.rename(self.big1, new)
+        b = self.browser()
+        out = self.run_cmd(b, "mem trace")
+        self.assertIn("missing", out)
+        self.assertIn("mem now points there", out)
+        self.assertEqual(b._mem_load()[0]["path"], new)
+        self.assertIn("came from", self.run_cmd(b, "mem trace"))
+
+    def test_mem_as_input(self):
+        b = self.browser()
+        self.mem_add(b, self.big1)
+        self.run_cmd(b, "top")
+        out = self.run_cmd(b, "hash mem")
+        self.assertIn(dsize.full_hash(self.big1), out)
+        with mock.patch.object(dsize, "explorer_select", lambda p: None):
+            out = self.run_cmd(b, "show mem 1")
+        self.assertIn("showing", out)
+        self.assertIn("outside", self.run_cmd(b, "hash mem 5"))
+
+    def test_bridge_and_unbridge(self):
+        b = self.browser()
+        self.mem_add(b, self.big1)
+        self.run_cmd(b, "ls")
+        dest = os.path.join(self.tmp, "View")
+        out = self.run_cmd(b, "bridge %d to %s" % (self.ls_index(b, "b"), dest), "y")
+        self.assertIn("1 link built", out)
+        link = os.path.join(dest, "b")
+        self.assertTrue(os.path.islink(link))
+        self.assertTrue(os.path.exists(os.path.join(link, "deep", "y.bin")))
+        out = self.run_cmd(b, "bridge mem to %s hardlink" % dest, "y")
+        hl = os.path.join(dest, "big1.bin")
+        self.assertEqual(os.stat(hl).st_ino, os.stat(self.big1).st_ino)
+        self.assertIn("Hard links are the same file", out)
+        self.assertIn("still work", self.run_cmd(b, "bridge"))
+        out = self.run_cmd(b, "unbridge last", "y")
+        self.assertFalse(os.path.exists(hl))
+        self.assertTrue(os.path.exists(self.big1))                               # original untouched
+        batches = sorted(glob.glob(os.path.join(self.data, "dsize", "bridges_*.csv")))
+        self.run_cmd(b, "unbridge %s" % os.path.basename(batches[0])[8:-4], "y")
+        self.assertFalse(os.path.lexists(link))
+        self.assertTrue(os.path.exists(os.path.join(self.folder_b, "deep", "y.bin")))
+
+    def test_unbridge_leaves_only_copy(self):
+        b = self.browser()
+        self.mem_add(b, self.big1)
+        dest = os.path.join(self.tmp, "V")
+        self.run_cmd(b, "bridge mem to %s hardlink" % dest, "y")
+        os.remove(self.big1)                                                      # original deleted since
+        out = self.run_cmd(b, "unbridge last", "y")
+        self.assertIn("only copy", out)
+        self.assertTrue(os.path.exists(os.path.join(dest, "big1.bin")))
+
+    def test_delete_link_keeps_target(self):
+        link = os.path.join(self.tmp, "lnk")
+        os.symlink(self.folder_b, link)
+        self.assertIsNone(dsize.remove_path(link))
+        self.assertFalse(os.path.lexists(link))
+        self.assertTrue(os.path.exists(os.path.join(self.folder_b, "x.bin")))
+
+    def test_mkdir(self):
+        b = self.browser()
+        out = self.run_cmd(b, "mkdir Trip 2024")
+        p = os.path.join(self.root, "Trip 2024")
+        self.assertTrue(os.path.isdir(p))
+        self.assertIsNotNone(dsize.find_node(b.top_node, p))
+        self.assertIn("already exists", self.run_cmd(b, "mkdir Trip 2024"))
+        self.assertIn("Can't use", self.run_cmd(b, "mkdir bad?name"))
+        self.assertIn("Can't use", self.run_cmd(b, "mkdir CON"))
+
+    def test_rename_file_and_folder(self):
+        b = self.browser()
+        self.mem_add(b, os.path.join(self.folder_b, "deep", "y.bin"))
+        self.run_cmd(b, "ls")
+        n = self.ls_index(b, "b")
+        out = self.run_cmd(b, "rename %d a" % n, "y")
+        self.assertIn("already in", out)                                         # name taken, nothing overwritten
+        out = self.run_cmd(b, "rename %d bee" % n, "n")
+        self.assertIn("Cancelled", out)
+        out = self.run_cmd(b, "rename %d bee" % n, "y")
+        self.assertIn("renamed to bee", out)
+        newp = os.path.join(self.root, "bee")
+        self.assertTrue(os.path.isdir(newp))
+        self.assertIsNotNone(dsize.find_node(b.top_node, newp))
+        self.assertIsNone(dsize.find_node(b.top_node, self.folder_b))
+        self.assertEqual(b._mem_load()[0]["path"], os.path.join(newp, "deep", "y.bin"))   # mem follows
+        self.run_cmd(b, "top")
+        i = self.top_index(b, self.big1)
+        out = self.run_cmd(b, "rename %d big1.iso" % i, "y")
+        self.assertIn("extension changes", out)
+        self.assertTrue(os.path.exists(os.path.join(self.root, "a", "big1.iso")))
+        self.assertIn(os.path.join(self.root, "a", "big1.iso"), [r[3] for r in b.last_rows[1]])
+        self.assertIn("Can't use", self.run_cmd(b, "rename 1 a|b"))

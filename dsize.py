@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.12.9"
+VERSION = "1.13"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -314,6 +314,8 @@ class Theme(object):
         "speed": ("≡", "="), "track": ("░", "-"),
         # 1.12: tree view and refresh
         "arrow": ("→", "->"), "tee": ("├─", "|--"), "elbow": ("└─", "`--"), "ell": ("…", "..."), "stale": ("░", "."), "star": ("★", "*"),
+        # 1.13: collect and bridge
+        "box": ("▤", "#"), "line": ("─", "-"), "head": ("▶", ">"), "bin": ("░", "."), "plank": ("═╤", "=+"),
     }
 
     def __init__(self):
@@ -2466,6 +2468,18 @@ def remove_path(p):
     """Permanently delete a file or folder (read-only items too). Returns None or an error text."""
     target = lp(p)
     is_dir = os.path.isdir(target) and not os.path.islink(target)
+    if is_link(p):                     # 1.13: a symbolic link or junction (e.g. from bridge): remove only the link
+        try:
+            if os.path.isdir(target) and not os.path.islink(target):
+                os.rmdir(target)       # a junction
+            else:
+                try:
+                    os.unlink(target)
+                except (IsADirectoryError, PermissionError):
+                    os.rmdir(target)   # a symbolic link to a folder on Windows
+            return None
+        except OSError as ex:
+            return str(ex)
     try:
         if is_dir:
             if sys.version_info >= (3, 12):
@@ -2569,6 +2583,387 @@ def recycle_bin_size(path):
         return q.i64Size, q.i64NumItems
     except Exception:
         return None
+
+
+# ---------- 1.13 gather: collect, bridge, mkdir, rename ----------
+WIN_RESERVED = set(["con", "prn", "aux", "nul"] + ["com%d" % i for i in range(1, 10)] + ["lpt%d" % i for i in range(1, 10)])
+BAD_NAME_CHARS = '<>:"/\\|?*'
+FAT_MAX = 4 * 1024 ** 3 - 1              # biggest file FAT32 can hold
+COPY_BLOCK = 1 << 20
+LINK_KINDS = ("symlink", "hardlink", "junction", "shortcut")
+LINK_WORDS = {"symlink": "symbolic link", "hardlink": "hard link", "junction": "junction", "shortcut": "shortcut"}
+
+
+def name_problem(name):
+    """Why `name` can't be a file or folder name on Windows, or None. (Windows rules on every system: dsize is
+    for Windows, and a name that works here but not there would surprise later.)"""
+    if not name or not name.strip():
+        return "the name is empty"
+    if name in (".", ".."):
+        return "'%s' is not a name" % name
+    bad = sorted(set(ch for ch in name if ch in BAD_NAME_CHARS or ord(ch) < 32))
+    if bad:
+        return "it contains %s, which Windows does not allow in names" % " ".join(
+            repr(ch) if ord(ch) < 32 else ch for ch in bad)
+    if name.endswith((" ", ".")):
+        return "Windows does not allow a name that ends in a space or a dot"
+    if name.split(".")[0].strip().lower() in WIN_RESERVED:
+        return "%s is a reserved device name in Windows" % name.split(".")[0].upper()
+    if len(name) > 255:
+        return "the name is longer than 255 characters"
+    return None
+
+
+def is_link(p):
+    """True for a symbolic link or a junction (the link itself, never what it points at)."""
+    try:
+        st = os.lstat(lp(p))
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & REPARSE) and \
+        getattr(st, "st_reparse_tag", 0) in (TAG_MOUNT_POINT, TAG_SYMLINK)
+
+
+def link_target(p):
+    """Where a symbolic link or junction points, or None."""
+    try:
+        t = os.readlink(lp(p))
+    except (OSError, ValueError, AttributeError, NotImplementedError):
+        return None
+    if t.startswith("\\??\\"):
+        t = t[4:]
+    return disp(t)
+
+
+def same_path(a, b):
+    return os.path.normcase(os.path.normpath(disp(a))).rstrip("\\/") == \
+        os.path.normcase(os.path.normpath(disp(b))).rstrip("\\/")
+
+
+def inside(p, folder):
+    """Is p the folder itself or somewhere below it?"""
+    a = os.path.normcase(os.path.normpath(disp(p))).rstrip("\\/")
+    f = os.path.normcase(os.path.normpath(disp(folder))).rstrip("\\/")
+    return a == f or a.startswith(f + os.sep)
+
+
+def unique_path(folder, name):
+    """folder\\name, or 'name (2).ext', 'name (3).ext'... when something already has that name. Never an existing path."""
+    p = os.path.join(folder, name)
+    if not os.path.lexists(lp(p)):
+        return p
+    stem, ext = os.path.splitext(name)
+    if ext.lower() == ".lnk":                      # photo.jpg.lnk -> photo (2).jpg.lnk
+        stem, ext2 = os.path.splitext(stem)
+        ext = ext2 + ext
+    n = 2
+    while True:
+        p = os.path.join(folder, "%s (%d)%s" % (stem, n, ext))
+        if not os.path.lexists(lp(p)):
+            return p
+        n += 1
+
+
+def existing_parent(p):
+    p = os.path.abspath(p)
+    while not os.path.exists(lp(p)):
+        up = os.path.dirname(p)
+        if up == p:
+            break
+        p = up
+    return p
+
+
+def free_space(path):
+    try:
+        return shutil.disk_usage(lp(existing_parent(path))).free
+    except OSError:
+        return None
+
+
+def fs_name(path):
+    """File system of the drive that holds path ('NTFS', 'FAT32', 'exFAT', ...), or None when it can't be told."""
+    if not IS_WIN:
+        return None
+    try:
+        import ctypes
+        root, _ = _win_volume(existing_parent(path))
+        fs = ctypes.create_unicode_buffer(261)
+        if ctypes.windll.kernel32.GetVolumeInformationW(root, None, 0, None, None, None, fs, 261):
+            return fs.value
+    except Exception:
+        pass
+    return None
+
+
+def same_volume(a, b):
+    """True when both paths are on the same drive (hard links only work there)."""
+    try:
+        return os.stat(lp(existing_parent(a))).st_dev == os.stat(lp(existing_parent(b))).st_dev
+    except OSError:
+        return False
+
+
+def on_network(path):
+    p = disp(os.path.abspath(disp(path)))
+    return p.startswith("\\\\") or no_recycle_bin(p) == "network drive"
+
+
+def new_stamp(*kinds):
+    """A date_time batch name no earlier batch of these kinds uses (two batches in one second get _2, _3...)."""
+    base = time.strftime("%Y%m%d_%H%M%S")
+    stamp, n = base, 2
+    while any(os.path.exists(os.path.join(data_dir(), "%s_%s.csv" % (k, stamp))) for k in kinds):
+        stamp, n = "%s_%d" % (base, n), n + 1
+    return stamp
+
+
+class CopyFailed(OSError):
+    pass
+
+
+def _drop_copy(dst):
+    try:
+        os.chmod(lp(dst), stat.S_IWRITE)
+    except OSError:
+        pass
+    try:
+        os.remove(lp(dst))
+    except OSError:
+        pass
+
+
+def copy_verified(src, dst, fast=False, expect=None, on_bytes=None):
+    """Copy one file to dst (which must not exist yet: nothing is ever overwritten). The source is hashed while it
+    is read; afterwards the copy is read back and its SHA-256 compared (fast: sizes only). Dates and the read-only
+    flag are kept. Returns the source's SHA-256 (None with fast). On any problem - also Ctrl+C - the copy is
+    removed and the error raised."""
+    h = None if fast else hashlib.sha256()
+    created = False
+    try:
+        with open(lp(src), "rb") as fi:
+            with open(lp(dst), "xb") as fo:
+                created = True
+                while True:
+                    b = fi.read(COPY_BLOCK)
+                    if not b:
+                        break
+                    fo.write(b)
+                    if h is not None:
+                        h.update(b)
+                    if on_bytes:
+                        on_bytes(len(b))
+        shutil.copystat(lp(src), lp(dst))
+        a, c = os.stat(lp(src)).st_size, os.stat(lp(dst)).st_size
+        if a != c:
+            raise CopyFailed("the copy is %s but the original is %s" % (hs(c), hs(a)))
+        if fast:
+            return None
+        digest = h.hexdigest()
+        if expect and digest != expect:
+            raise CopyFailed("the original changed since it was added to mem (its SHA-256 is not the fingerprint any"
+                             " more) - mem add it again")
+        if full_hash(dst) != digest:
+            raise CopyFailed("the copy does not match the original (SHA-256 differs) - the disk or USB stick may be"
+                             " failing")
+        return digest
+    except BaseException:
+        if created:
+            _drop_copy(dst)
+        raise
+
+
+def tree_files(folder):
+    """[(path, size)] of the files under folder, links and junctions left out (as the scanner does)."""
+    out, stack = [], [folder]
+    while stack:
+        d = stack.pop()
+        try:
+            it = os.scandir(lp(d))
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                p = os.path.join(d, e.name)
+                if is_link(p):
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(p)
+                    elif e.is_file(follow_symlinks=False):
+                        out.append((p, e.stat(follow_symlinks=False).st_size))
+                except OSError:
+                    pass
+    return out
+
+
+def copy_folder_verified(src, dst, fast=False, on_bytes=None, on_file=None):
+    """Copy a folder to dst (must not exist) file by file with copy_verified. Links inside are not followed or
+    copied. Returns ([(copied file, size)], [(source file, error)], links left out). Ctrl+C: what is done stays,
+    the half-written file is removed, KeyboardInterrupt goes on up."""
+    done, failed, links = [], [], 0
+    os.makedirs(lp(dst))
+    for d, dirs, files in os.walk(lp(src)):
+        rel = os.path.relpath(d, lp(src))
+        tgt = os.path.normpath(os.path.join(lp(dst), rel))
+        keep = []
+        for n in dirs:
+            if is_link(os.path.join(d, n)):
+                links += 1
+            else:
+                keep.append(n)
+                os.makedirs(os.path.join(tgt, n), exist_ok=True)
+        dirs[:] = keep
+        for n in files:
+            s, t = os.path.join(d, n), os.path.join(tgt, n)
+            if is_link(s):
+                links += 1
+                continue
+            if on_file:
+                on_file(disp(s))
+            try:
+                copy_verified(s, t, fast, on_bytes=on_bytes)
+                done.append((disp(t), os.stat(t).st_size))
+            except OSError as ex:
+                failed.append((disp(s), str(ex)))
+        try:
+            shutil.copystat(d, tgt)
+        except OSError:
+            pass
+    return done, failed, links
+
+
+def make_link(kind, target, link, is_dir):
+    """Create one link. Raises OSError (also NotImplementedError for a kind this system lacks)."""
+    if kind == "symlink":
+        # the link stores a plain path (no \\?\ prefix), so Explorer and every app can follow it
+        os.symlink(os.path.abspath(disp(target)), lp(link), target_is_directory=is_dir)
+    elif kind == "hardlink":
+        os.link(lp(target), lp(link))
+    elif kind == "junction":
+        if not IS_WIN:
+            raise NotImplementedError("junctions exist only on Windows")
+        import _winapi
+        _winapi.CreateJunction(os.path.abspath(disp(target)), os.path.abspath(disp(link)))
+    else:
+        raise NotImplementedError(kind)
+
+
+def can_symlink(folder):
+    """Try one symbolic link in folder (removed at once). True when Windows allows it (Administrator or
+    Developer Mode; anywhere on Linux/macOS)."""
+    probe = os.path.join(folder, ".dsize_linktest_%d" % os.getpid())
+    try:
+        os.symlink(os.path.abspath(sys.executable), lp(probe))
+    except (OSError, NotImplementedError, AttributeError):
+        return False
+    try:
+        os.remove(lp(probe))
+    except OSError:
+        pass
+    return True
+
+
+def make_shortcuts(pairs):
+    """Windows .lnk shortcuts through one PowerShell WScript.Shell call. pairs: [(target, link .lnk path)].
+    The paths go in a temporary JSON file, never on the command line. Returns {link: None or error text}."""
+    if not IS_WIN:
+        return dict((l, "shortcuts (.lnk) exist only on Windows") for _, l in pairs)
+    import subprocess
+    import tempfile
+    fd_, tmp = tempfile.mkstemp(prefix="dsize_lnk_", suffix=".json", dir=data_dir())
+    with os.fdopen(fd_, "w", encoding="utf-8") as f:
+        json.dump([{"target": t, "link": l, "dir": os.path.dirname(t.rstrip("\\/"))} for t, l in pairs], f)
+    ps = ("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+          "$j = Get-Content -Raw -Encoding UTF8 -LiteralPath '%s' | ConvertFrom-Json; "
+          "$s = New-Object -ComObject WScript.Shell; "
+          "foreach ($e in @($j)) { try { $l = $s.CreateShortcut($e.link); $l.TargetPath = $e.target; "
+          "$l.WorkingDirectory = $e.dir; $l.Save(); 'OK' } catch { 'ERR ' + $_.Exception.Message } }"
+          % tmp.replace("'", "''"))
+    res = {}
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                              "-Command", ps], capture_output=True, timeout=120 + 2 * len(pairs),
+                             creationflags=0x08000000).stdout.decode("utf-8", "replace").splitlines()
+    except (OSError, subprocess.SubprocessError) as ex:
+        out = ["ERR %s" % ex] * len(pairs)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    out = [l.strip().lstrip("﻿") for l in out if l.strip()]
+    for i, (t, l) in enumerate(pairs):
+        line = out[i] if i < len(out) else "ERR no answer from PowerShell"
+        if line == "OK" and os.path.exists(lp(l)):
+            res[l] = None
+        else:
+            res[l] = line[4:] if line.startswith("ERR ") else "the shortcut was not created"
+    return res
+
+
+class Carry(Live):
+    """1.13 collect: Dee carries items from a pile across to the destination bin; eyes fill with progress.
+    anim off: one plain line (collecting 3/8, 1.4 GB of 4.2 GB, name)."""
+    def __init__(self, verb, n, total_bytes):
+        self.verb, self.total, self.n, self.bytes, self.total_bytes, self.name = verb, n, 0, 0, total_bytes, ""
+        Live.__init__(self, self._render)
+
+    def add_bytes(self, k):
+        self.bytes += k
+        self.poke()
+
+    def item(self, i, name):
+        self.n, self.name = i, name
+        self.poke(True)
+
+    def _render(self, tick):
+        dot = " %s " % T.g("dot")
+        frac = (self.bytes / float(self.total_bytes)) if self.total_bytes else (self.n / float(self.total or 1))
+        frac = max(0.0, min(1.0, frac))
+        count = "%s/%s" % ("{:,}".format(self.n), "{:,}".format(self.total))
+        amount = "%s of %s" % (hs(self.bytes), hs(self.total_bytes))
+        tm = T.c("meta", clock(self.t0, frac))
+        if not T.animate:
+            return ["  " + dot.join(x for x in ("%s %s (%.0f%%)" % (self.verb, count, frac * 100), amount,
+                                                T.c("meta", self.name), tm) if x)]
+        box, line, head = T.g("box"), T.g("line"), T.g("head")
+        k = max(0, min(5, self.total - self.n))
+        pile = T.c("dust", box * k) + " " * (5 - k)
+        w = 8
+        track = T.c("meta", line * 7 + head)
+        filled = int(round(frac * w))
+        binbar = "[" + T.c("dee", box * filled) + T.c("dust", T.g("bin") * (w - filled)) + "]"
+        face = T.face("working", frac, tick) + T.c("eyes", box)
+        return ["  %s %s %s %s  %s  %s" % (pile, face, track, binbar, count, amount),
+                "  " + dot.join(x for x in (T.c("meta", self.name), tm) if x)]
+
+
+class Planks(Live):
+    """1.13 bridge: Dee lays one plank per link from the source side towards the destination."""
+    def __init__(self, n, src, dest):
+        self.total, self.n, self.src, self.dest = n, 0, src, dest
+        Live.__init__(self, self._render)
+
+    def step(self, i):
+        self.n = i
+        self.poke(True)
+
+    def _render(self, tick):
+        frac = self.n / float(self.total or 1)
+        count = "%s/%s" % ("{:,}".format(self.n), "{:,}".format(self.total))
+        tm = T.c("meta", clock(self.t0, frac))
+        if not T.animate:
+            return ["  bridging %s (%.0f%%) %s %s %s %s" % (count, frac * 100, T.g("dot"), self.dest, T.g("dot"), tm)]
+        w = 14
+        laid = int(round(frac * w))
+        planks = T.c("dee", (T.g("plank") * w)[:laid])
+        gap = " " * (w - laid)
+        src = fit(self.src, 14)
+        return ["  %s  %s%s%s %s   %s  %s" % (T.c("meta", src), planks, T.face("working", frac, tick), gap,
+                                           fit(self.dest, 30), count, tm)]
 
 
 # ---------- interactive browser ----------
@@ -5195,6 +5590,7 @@ rescan drive   the whole drive this folder is on
             return self.do_version("")
         before = self.last_rows
         self._view_render = None
+        self.pick_mem = False             # 1.13: set by _pick when a command takes mem as its input
         real, real_input = sys.stdout, builtins.input
         cap = _Capture(real)
 
@@ -5230,7 +5626,8 @@ rescan drive   the whole drive this folder is on
 
     # --- 1.12.5: limit for every list (Chokepoint Labs) ---
     LIMIT_REFUSE = ("delete", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
-                    "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console")
+                    "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
+                    "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren")
 
     def _cap(self, n):
         """A command's own row count, or all rows while a limit is in force (the limit then picks them)."""
@@ -6422,6 +6819,14 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
 
     # --- changes (the only commands that touch files) ---
     def _pick(self, arg, verb):
+        self.pick_mem = False
+        m = self._mem_word(arg)
+        if m is not None:            # 1.13: "delete mem 2", "move mem", "collect mem 1-3" act on remembered files
+            rows = self._mem_rows(m)
+            if rows is None:
+                return None
+            self.pick_desc, self.pick_mem = self.MEM_DESC, True
+            return rows
         desc, rows = self.last_rows
         if not rows:
             print("Nothing selected. List items first with ls, top, old, find, diff or ticked,"
@@ -6454,6 +6859,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                             why = "changed since the scan (modified %s) - rescan first" % fd(st.st_mtime)
                         elif is_read_only(st):
                             self.readonly.append((p, 1))
+                    elif t == "folder" and is_link(p):
+                        sz = 0                   # 1.13: a folder link: only the link goes, its target stays
                     elif t == "folder":
                         why, sz, online = self._folder_changed(p, mt, sz)
                 except OSError:
@@ -6475,6 +6882,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                                         % (p, hs(online[1]), online[0]))
         kept = set(r[3] for r in ok)
         self.readonly = [(p, n) for p, n in self.readonly if p in kept]
+        if getattr(self, "pick_mem", False):     # 1.13: mem dates are from when the file was added, not a scan
+            bad = [(p, why.replace("changed since the scan", "changed since it was added to mem")
+                    .replace("- rescan first", "- mem remove it and mem add it again")
+                    .replace("no longer exists", "no longer there - mem trace looks for it")) for p, why in bad]
         return ok, bad
 
     def _system_warning(self, items, verb):
@@ -6526,7 +6937,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             self.check_notes.append("%s: %d items inside could not be read, so the size may be higher." % (p, fsc.errors))
         return None, now.size, ((fsc.cloud_files, fsc.cloud_bytes) if fsc.cloud_files else 0)
 
-    def _confirm(self, title, items, bad, phrase, notes=(), source=None, warnings=()):
+    def _confirm(self, title, items, bad, phrase, notes=(), source=None, warnings=(), question=None, tags=None):
         if source:
             print("%sFrom the list: %s%s" % (C["d"], source, C["x"]))
         print("%s%s%s" % (C["b"], title, C["x"]))
@@ -6536,6 +6947,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             if p in ro:
                 tag = "  %s[READ-ONLY%s]%s" % (C["danger"], "" if t == "file" else ": %s file%s" % (
                     "{:,}".format(ro[p]), "" if ro[p] == 1 else "s"), C["x"])
+            if is_link(p):                  # 1.13: a link (e.g. made by bridge) - only the link is affected
+                tag += "  %s[LINK %s %s]%s" % (C["y"], T.g("arrow"), link_target(p) or "?", C["x"])
+            if tags and tags.get(p):
+                tag += "  " + tags[p]
             size = hs(sz)
             if t == "folder" and sz == 0:
                 size = "empty"            # 1.12.1: an empty folder says so (it was "0 B")
@@ -6553,6 +6968,15 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("  %s" % n)
         for w in warnings:
             print("%s  ! %s%s" % (C["danger"], w, C["x"]))
+        if question:                     # 1.13: nothing is destroyed (copy, link, rename): a plain y/N question
+            try:
+                ans = input("%s [y/N] " % question)
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans.strip().lower() not in ("y", "yes"):
+                print("Cancelled - nothing was changed.")
+                return False
+            return True
         try:
             ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
         except (EOFError, KeyboardInterrupt):
@@ -6651,7 +7075,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             phrase += " EVERYWHERE"
         if not self._confirm(title, items, bad, phrase, self.check_notes, getattr(self, "pick_desc", None), warnings):
             return
-        done = 0
+        done, gone = 0, []
         for t, sz, mt, p in items:
             perm = permanent or p in no_bin
             err = remove_path(p) if perm else recycle(p)
@@ -6661,8 +7085,13 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, err))
             else:
                 done += 1
+                gone.append(p)
                 print("  %sdone%s   %s" % (C["g"], C["x"], p))
                 self._forget(p, action, sz)
+        if gone and getattr(self, "pick_mem", False):
+            n = self._mem_drop(gone)
+            if n:
+                print("  %d deleted file%s taken out of mem too." % (n, "" if n == 1 else "s"))
         print("%d of %d done. Log: %s" % (done, len(items), os.path.join(data_dir(), "actions.log")))
         self._after()
 
@@ -6681,7 +7110,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return
         items = self._dupes_guard(items)
         items, bad = self._check(items)
-        stamp = time.strftime("%Y%m%d_%H%M%S")
+        stamp = new_stamp("moves", "collect")
         if dest is None:
             top = self.top_node.path()
             dest = os.path.join(os.path.splitdrive(top)[0] + os.sep if IS_WIN else top, "_dsize_moved", stamp)
@@ -6753,6 +7182,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                     mf.flush()
                     print("  %sdone%s   %s" % (C["g"], C["x"], p))
                     self._forget(p, "move", sz)
+                    self._mem_follow(p, target, quiet=False)
         print("%d of %d moved to %s\nWhen you're sure, delete that folder yourself in Explorer; or undo with: restore %s"
               % (done, len(items), dest, stamp))
         self._after()
@@ -6923,6 +7353,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
     def _file_arg(self, text):
         """'#' from the last list or a path -> list of file paths (or None)."""
         text = text.strip().strip('"')
+        m = self._mem_word(text)
+        if m is not None:                # 1.13: hash mem, hash mem 2, match mem 1
+            rows = self._mem_rows(m)
+            return None if rows is None else [r[3] for r in rows]
         desc, rows = self.last_rows
         if text and all(re.match(r"^(\d+(-\d+)?|all)$", t, re.I) for t in text.replace(",", " ").split()) \
                 and not os.path.exists(text):
@@ -7125,7 +7559,16 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                               list,  cd 1  or just  1  does the same.  mem 1  too.
                  The mem list is a normal numbered list: open 1, show 1, hash 1, print work on it.
                  Each file is fingerprinted (SHA-256) when added, so it can still be found later
-                 even if the original is moved, renamed or deleted."""
+                 even if the original is moved, renamed or deleted.
+             1.13 - mem is a basket kept on disk until you clear it:
+                 mem paste [#s] [fast|tree]       copy the files into the folder you are in (checked copy)
+                 mem copy [#s] to <folder>        the same, into another folder
+                 mem move [#s] [to <folder>]      move them here (typed MOVE phrase; restore undoes it)
+                 mem delete [#s] [--permanent]    delete the originals (typed DELETE phrase), then forget them
+                 mem trace [#s]                   where each file came from, where it is now, and whether it
+                                                  changed; a missing file is looked for by content in the scan
+                 Any command takes mem as its input:  hash mem | open mem 2 | show mem 1 | collect mem to D:\x
+                 | bridge mem | delete mem 3 | move mem | rename mem 2 <new name> | match mem 1"""
         words = arg.split(None, 1)
         sub = words[0].lower() if words else "list"
         rest = words[1] if len(words) > 1 else ""
@@ -7135,7 +7578,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return self._mem_cd(arg if sub.isdigit() else rest)
         if sub == "add":
             return self._mem_add(rest)
-        if sub in ("remove", "rm", "del", "forget"):
+        if sub in ("remove", "rm", "forget"):
             return self._mem_remove(rest)
         if sub == "clear":
             return self._mem_remove("all")
@@ -7143,7 +7586,17 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return self._mem_check(rest)
         if sub == "in" or sub.startswith(("here", "all")):
             return self._mem_check(arg)
-        print("Use: mem | mem add <#s|path> | mem cd <#> | mem check [in <folder>] | mem remove <#s> | mem clear")
+        # 1.13: the basket
+        if sub in ("paste", "copy", "cp"):
+            return self.do_collect("mem %s%s" % (rest, "" if " to " in " %s " % rest.lower() else " to here"))
+        if sub in ("move", "mv"):
+            return self.do_collect("move mem %s%s" % (rest, "" if " to " in " %s " % rest.lower() else " to here"))
+        if sub == "delete":
+            return self.do_delete("mem " + rest)
+        if sub in ("trace", "where", "origin", "status"):
+            return self._mem_trace(rest)
+        print("Use: mem | mem add <#s|path> | mem cd <#> | mem check [in <folder>] | mem remove <#s> | mem clear\n"
+              "     mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s> | mem trace")
 
     def _mem_list(self):
         items = self._mem_load()
@@ -7159,6 +7612,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         # 1.12.3 (Chokepoint Labs): the mem list is the current numbered list, so open/show/hash/cd/1 act on mem items
         self.remember(self.MEM_DESC, [("file", it["size"], it.get("mtime"), it["path"]) for it in items])
         print(T.hint("Next: 1 or cd 1 goes to its folder | open 1 | show 1 | hash 1 | mem remove 1"))
+        print(T.hint("Basket: mem paste (copy here) | mem move | mem trace | collect mem to <folder> | bridge mem"))
         print("%sCheck them all:  mem check  (here)  |  mem check in all  |  mem check in D:\\Backup%s" % (C["d"], C["x"]))
 
     MEM_DESC = "mem (remembered files)"
@@ -7225,7 +7679,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 print(" already in memory (same content)")
                 continue
             items.append({"path": p, "size": st.st_size, "mtime": st.st_mtime, "quick": quick_hash(p, st.st_size),
-                          "sha256": digest, "added": time.strftime("%Y-%m-%d %H:%M")})
+                          "sha256": digest, "added": time.strftime("%Y-%m-%d %H:%M"),
+                          "origin": os.path.dirname(p.rstrip("\\/"))})     # 1.13: where it came from (mem trace)
             have.add(digest)
             added += 1
             print(" done")
@@ -7276,6 +7731,916 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             self.remember("mem check in %s" % scope.path(), rows)
         else:
             print("No copies of any remembered file in %s." % scope.path())
+
+    # --- 1.13: mem as input for any command; the basket follows its files ---
+    @staticmethod
+    def _mem_word(text):
+        """'mem 1-3' -> '1-3', 'mem' -> '' (all), anything else -> None."""
+        w = (text or "").strip().split(None, 1)
+        if w and w[0].lower() in ("mem", "memory", "basket"):
+            return w[1] if len(w) > 1 else ""
+        return None
+
+    def _mem_rows(self, sel=""):
+        """Rows (type, size, mtime, path) of remembered files; sel picks some (1-3, all). Their mem numbers go in
+        self.mem_idx and their fingerprints in self.mem_sha. None = message printed."""
+        items = self._mem_load()
+        self.mem_idx, self.mem_sha = [], {}
+        if not items:
+            print("Memory is empty. Add files from any list first:  mem add 1 3   (or a path:  mem add \"D:\\x\\a.mp4\")")
+            return None
+        try:
+            idx = parse_sel(sel.strip() or "all", len(items))
+        except ValueError as ex:
+            print("%s (mem holds %d file%s - mem lists them)." % (str(ex).capitalize(), len(items),
+                                                              "" if len(items) == 1 else "s"))
+            return None
+        self.mem_idx = [i + 1 for i in idx]
+        self.mem_sha = dict((items[i]["path"], items[i].get("sha256")) for i in idx)
+        return [("file", items[i]["size"], items[i].get("mtime"), items[i]["path"]) for i in idx]
+
+    def _mem_follow(self, old, new, quiet=True):
+        """A file or folder moved/renamed: remembered files at (or under) old now live under new. Returns how many."""
+        items = self._mem_load()
+        n = 0
+        for it in items:
+            if inside(it["path"], old):
+                rest = os.path.normpath(it["path"])[len(os.path.normpath(old).rstrip("\\/")):].lstrip("\\/")
+                it["path"] = os.path.join(new, rest) if rest else new
+                it.setdefault("origin", os.path.dirname(old.rstrip("\\/")))
+                n += 1
+        if n:
+            self._mem_save(items)
+            if not quiet:
+                print("  %s" % T.c("meta", "mem follows it: %d remembered file%s now point%s at the new place"
+                                   % (n, "" if n == 1 else "s", "s" if n == 1 else "")))
+        return n
+
+    def _mem_drop(self, paths):
+        items = self._mem_load()
+        keep = [it for it in items if not any(inside(it["path"], p) for p in paths)]
+        if len(keep) != len(items):
+            self._mem_save(keep)
+        return len(items) - len(keep)
+
+    def _mem_trace(self, text):
+        """1.13: where each remembered file came from, where it is now, and whether it changed. Missing files are
+        looked for by content (size, then SHA-256) in the open scan; one exact match updates the entry."""
+        items = self._mem_load()
+        if not items:
+            print("Memory is empty - add files first:  mem add 1 3")
+            return
+        try:
+            idx = parse_sel(text.strip() or "all", len(items))
+        except ValueError as ex:
+            print("%s (mem holds %d files)." % (str(ex).capitalize(), len(items)))
+            return
+        print("%sWhere the remembered files are%s" % (C["b"], C["x"]))
+        lost = []
+        for i in idx:
+            it = items[i]
+            p = it["path"]
+            try:
+                st = os.stat(lp(p))
+            except OSError:
+                st = None
+            if st is None:
+                state = T.c("warn", "missing")
+                lost.append(i)
+            elif st.st_size != it["size"] or abs(st.st_mtime - (it.get("mtime") or st.st_mtime)) > 2:
+                state = T.c("warn", "changed since added (%s)" % fd(st.st_mtime))
+            else:
+                state = T.c("ok", "in place")
+            print("%s  %s  %s  %s" % (T.num(i + 1, 4), T.size(hs(it["size"])), p, state))
+            origin = it.get("origin")
+            if origin and not same_path(origin, os.path.dirname(p.rstrip("\\/"))):
+                print("        %s" % T.c("meta", "came from %s" % origin))
+            print("        %s" % T.c("meta", "added %s" % it.get("added", "?")))
+        self.remember(self.MEM_DESC, [("file", it["size"], it.get("mtime"), it["path"]) for it in items])
+        if not lost:
+            print(T.hint("Next: mem cd 1 goes to its folder | show mem 1 | mem paste copies them here"))
+            return
+        print("%sLooking for %d missing file%s by content in %s ...%s" % (
+            C["b"], len(lost), "" if len(lost) == 1 else "s", self.top_node.path(), C["x"]))
+        targets = [dict(items[i]) for i in lost]
+        found = self._find_copies(targets, self.top_node)
+        changed = 0
+        for k, i in enumerate(lost):
+            hits = found.get(k, [])
+            name = "mem %d (%s)" % (i + 1, os.path.basename(items[i]["path"]))
+            if len(hits) == 1:
+                items[i].setdefault("origin", os.path.dirname(items[i]["path"].rstrip("\\/")))
+                items[i]["path"] = hits[0]
+                try:
+                    items[i]["mtime"] = os.stat(lp(hits[0])).st_mtime
+                except OSError:
+                    pass
+                changed += 1
+                print("  %s %s found at %s - mem now points there" % (T.mark("done"), name, hits[0]))
+            elif hits:
+                print("  %s %s: %d identical copies found, so dsize did not pick one - mem check lists them"
+                      % (T.mark("warn"), name, len(hits)))
+            else:
+                print("  %s %s is not anywhere in this scan (deleted, or on another drive: open that drive and"
+                      " mem trace again)" % (T.mark("warn"), name))
+        if changed:
+            self._mem_save(items)
+            self.remember(self.MEM_DESC, [("file", it["size"], it.get("mtime"), it["path"]) for it in items])
+
+    # --- 1.13: collect (copy/move into one folder) and bridge (links into one folder) ---
+    GATHER_OPTS = ("fast", "tree", "flat", "move", "copy", "auto") + LINK_KINDS
+
+    def _gather_args(self, arg, verb):
+        """'[move] <mem [#s] | #s> [to <folder>] [options]' -> (options, source text, destination or None).
+        None = message printed."""
+        text = " %s " % arg.strip()
+        low = text.lower()
+        dest, tail = None, []
+        if " to " in low:
+            i = low.index(" to ")
+            src, rest = text[:i], text[i + 4:].strip()
+            if rest.startswith('"'):
+                j = rest.find('"', 1)
+                dest, tail = (rest[1:j], rest[j + 1:].split()) if j > 0 else (rest[1:], [])
+            else:
+                words = rest.split()
+                while len(words) > 1 and words[-1].lower() in self.GATHER_OPTS:
+                    tail.insert(0, words.pop())
+                dest = " ".join(words)
+            if not dest.strip():
+                print("Say where to:  %s mem to D:\\Trip" % verb)
+                return None
+            d = dest.strip().strip('"')
+            if d.lower() in ("here", "."):
+                dest = self.cur.path()
+            else:
+                dest = norm_root(d if os.path.isabs(d) or d[1:2] == ":" else os.path.join(self.cur.path(), d))
+        else:
+            src = text
+        unknown = [w for w in tail if w.lower() not in self.GATHER_OPTS]
+        if unknown:
+            print("Not understood: %s  (put a folder name with spaces in quotes: to \"D:\\My Trip\")" % " ".join(unknown))
+            return None
+        opts = set(w.lower() for w in src.split() + tail if w.lower() in self.GATHER_OPTS)
+        src = " ".join(w for w in src.split() if w.lower() not in self.GATHER_OPTS)
+        return opts, src, dest
+
+    def _default_base(self):
+        top = self.top_node.path()
+        return os.path.splitdrive(top)[0] + os.sep if IS_WIN else top
+
+    def _dest_problem(self, dest):
+        if os.path.exists(lp(dest)) and not os.path.isdir(lp(dest)):
+            return "%s is a file, not a folder" % dest
+        why = protected_reason(dest)
+        if why == "drive root":
+            return "%s is a drive root - name a folder, e.g. %s" % (dest, os.path.join(dest, "Collected"))
+        if why:
+            return "%s is protected (%s)" % (dest, why)
+        par = existing_parent(dest)
+        for part in os.path.relpath(dest, par).split(os.sep) if not same_path(par, dest) else []:
+            bad = name_problem(part)
+            if bad:
+                return "the folder name '%s' can't be used: %s" % (part, bad)
+        return None
+
+    def _tree_node_for(self, folder):
+        """The tree Node for a folder inside the scan, made (empty) if new. None when outside the scan."""
+        top = self.top_node
+        if not inside(folder, top.path()):
+            return None
+        rel = os.path.normpath(disp(folder))[len(os.path.normpath(top.path()).rstrip("\\/")):].strip("\\/")
+        n = top
+        for part in [x for x in rel.split(os.sep) if x]:
+            c = child_ci(n, part)
+            if c is None:
+                c = Node(part, n)
+                n.children[part] = c
+            n = c
+        return n
+
+    def _tree_add_file(self, path, size, mtime):
+        node = self._tree_node_for(os.path.dirname(path.rstrip("\\/")))
+        if node is None:
+            return False
+        node.own += size
+        n = node
+        while n is not None:
+            n.size += size
+            n.files += 1
+            n.newest = max(n.newest or 0, mtime or 0)
+            n = n.parent
+        if size >= self.sc.min_bytes:
+            self.sc.big.append((size, mtime, path))
+        self.sc.scanned_bytes += size
+        self.sc.scanned_files += 1
+        return True
+
+    def _tree_add(self, t, target):
+        """A copied or moved item arrived at target: count it in the open scan when it is inside it."""
+        if not inside(target, self.top_node.path()):
+            return False
+        files = tree_files(target) if t == "folder" else [(target, os.path.getsize(lp(target)))]
+        if t == "folder":
+            self._tree_node_for(target)
+        for f, sz in files:
+            try:
+                mt = os.stat(lp(f)).st_mtime
+            except OSError:
+                mt = 0
+            self._tree_add_file(f, sz, mt)
+        return True
+
+    def _gather_source(self, src, verb):
+        if not src.strip():
+            print("Say what: %s mem (the basket), or numbers from the last list:  %s 1-5,8 to D:\\Trip" % (verb, verb))
+            return None
+        self.mem_sha = {}
+        rows = self._pick(src, verb)
+        if rows is None:
+            return None
+        return rows, (dict(self.mem_sha) if self.pick_mem else {})
+
+    def _batches(self, kind):
+        files = sorted(glob.glob(os.path.join(data_dir(), "%s_*.csv" % kind)))
+        if not files:
+            print("No %s batches yet." % kind)
+            return
+        print("%s%s batches (newest last)%s" % (C["b"], kind, C["x"]))
+        for b in files[-15:]:
+            with open(b, newline="", encoding="utf-8-sig") as f:
+                rows = list(csv.DictReader(f))
+            stamp = os.path.basename(b)[len(kind) + 1:-4]
+            if kind == "bridges":
+                ok = sum(1 for r in rows if self._link_state(r)[0] == "ok")
+                where = os.path.dirname(rows[0]["link"]) if rows else "-"
+                print("  %s  %s links, %s still work   %s" % (stamp, T.count(len(rows)), T.count(ok), where))
+            else:
+                done = [r for r in rows if r["result"] in ("copied", "moved", "renamed", "already there")]
+                where = os.path.dirname(rows[0]["destination"]) if rows else "-"
+                print("  %s  %s items, %s   %s" % (stamp, T.count(len(done)), T.size(hs(sum(int(r["size_bytes"])
+                                                                                          for r in done)), 0), where))
+        if kind == "bridges":
+            print(T.hint("Undo one:  unbridge %s   (removes only the links, never the originals)"
+                         % os.path.basename(files[-1])[8:-4], "meta"))
+
+    def do_collect(self, arg):
+        r"""collect <mem [#s] | #s> [to <folder>] [move] [tree] [fast]   gather files and folders into one folder
+                 collect mem to D:\Trip      copy every file in the basket (mem) into D:\Trip (made if missing)
+                 collect 1-5,8 to D:\Trip    copy items (files or folders) from the last list
+                 collect move mem to D:\Trip move instead: typed MOVE phrase, 'restore' undoes it
+                 collect mem                 no folder given: <drive>\_dsize_collected\<date_time>
+                 tree   keep each item's original folder path under the destination (default: flat, side by side)
+                 fast   check sizes only after copying (default: every copy is read back and its SHA-256 compared;
+                        mem files are also checked against the fingerprint taken when they were added)
+                 collect                      list past batches
+                 Nothing in the destination is ever overwritten: the same content already there is skipped
+                 ("already there"), a different file with the same name arrives as 'name (2).ext'.
+                 Checked first: free space, FAT32's 4 GB file limit, protected folders, a folder into itself."""
+        if not arg.strip():
+            return self._batches("collect")
+        parsed = self._gather_args(arg, "collect")
+        if parsed is None:
+            return
+        opts, src, dest = parsed
+        if opts & set(LINK_KINDS):
+            print("Link types are for bridge, e.g.  bridge mem to D:\\View symlink")
+            return
+        got = self._gather_source(src, "collect")
+        if got is None:
+            return
+        rows, shas = got
+        from_mem = self.pick_mem
+        stamp = new_stamp("collect", "moves")
+        if dest is None:
+            dest = os.path.join(self._default_base(), "_dsize_collected", stamp)
+        why = self._dest_problem(dest)
+        if why:
+            print("Refusing: %s." % why)
+            return
+        self._collect(rows, shas, dest, "move" in opts, "fast" in opts, "tree" in opts, stamp, from_mem)
+
+    def _collect(self, rows, shas, dest, move, fast, layout_tree, stamp, from_mem):
+        verb = "Move" if move else "Copy"
+        if move:
+            rows, bad = self._check(rows)
+        else:
+            bad, ok = [], []
+            for r in rows:
+                if not os.path.exists(lp(r[3])):
+                    bad.append((r[3], "no longer there" + (" - mem trace looks for it" if from_mem else "")))
+                else:
+                    ok.append(r)
+            rows = ok
+        plan = []
+        for t, sz, mt, p in rows:
+            if t == "folder" and inside(dest, p):
+                bad.append((p, "the destination is inside this folder - it would %s into itself" % verb.lower()))
+                continue
+            if layout_tree:
+                target = os.path.join(dest, os.path.splitdrive(p)[1].lstrip("\\/"))
+            else:
+                target = os.path.join(dest, os.path.basename(p.rstrip("\\/")))
+            if same_path(target, p):
+                bad.append((p, "already in %s" % dest))
+                continue
+            plan.append((t, sz, mt, p, target))
+        fs = fs_name(dest) or ""
+        if fs.upper().startswith("FAT"):
+            keep = []
+            for x in plan:
+                if x[0] == "file" and x[1] > FAT_MAX:
+                    bad.append((x[3], "%s - a %s drive can't hold a file over 4 GB" % (hs(x[1]), fs)))
+                else:
+                    keep.append(x)
+            plan = keep
+        total = sum(x[1] for x in plan)
+        need = sum(x[1] for x in plan if not (move and same_volume(x[3], dest)))
+        free = free_space(dest)
+        if plan and free is not None and need * 1.01 > free:
+            print("%s Not enough free space at %s: needs %s, %s free (%s short). Nothing was copied."
+                  % (T.mark("warn"), dest, hs(need * 1.01), hs(free), hs(need * 1.01 - free)))
+            return
+        notes = ["Destination: %s%s" % (dest, "" if os.path.isdir(lp(dest)) else "  (new folder)"),
+                 "Layout: %s" % ("original folder paths kept under it (tree)" if layout_tree
+                                 else "flat - everything side by side (add tree to keep folder paths)")]
+        if fast:
+            notes.append("fast: copies are checked by size only.")
+        else:
+            notes.append("Every copy is read back and checked against the original (SHA-256)%s."
+                         % (", and mem files against their fingerprint" if from_mem else ""))
+            if need > 10 * 1024 ** 3:
+                notes.append("%sThat reads %s twice and can take a while; add  fast  to check sizes only.%s"
+                             % (C["y"], hs(need), C["x"]))
+        if fs.upper().startswith("FAT") and any(x[0] == "folder" for x in plan):
+            notes.append("%s drive: a file over 4 GB inside a folder will fail and be reported." % fs)
+        notes.append("Nothing at the destination is overwritten: same content is skipped, other files get 'name (2)'.")
+        notes += getattr(self, "check_notes", []) if move else []
+        source = self.MEM_DESC if from_mem else getattr(self, "pick_desc", None)
+        shown = [x[:4] for x in plan]
+        if move:
+            notes.append("Undo later with:  restore %s" % stamp)
+            phrase, warnings = "MOVE %d" % len(plan), []
+            ro = self._readonly_warning(len(plan), "moved")
+            if ro:
+                warnings.append(ro)
+                phrase += " READ-ONLY"
+            sw = self._system_warning(shown, "Moving")
+            if sw:
+                warnings.append(sw)
+            leaving = [(p, svc) for p, svc in self.cloud if cloud_service(dest) != svc]
+            if leaving:
+                warnings.append("%s in a cloud-synced folder (%s). Moving out removes it from the cloud and from"
+                                " every device that syncs it." % (_n_items(len(leaving), len(plan)),
+                                                                    ", ".join(sorted(set(s for _, s in leaving)))))
+                phrase += " OUT OF THE CLOUD"
+            if not self._confirm("Move into %s:" % dest, shown, bad, phrase, notes, source, warnings):
+                return
+        else:
+            q = "Copy %d item%s (%s) to %s?" % (len(plan), "" if len(plan) == 1 else "s", hs(total), dest)
+            if not self._confirm("Copy into %s:" % dest, shown, bad, None, notes, source, question=q):
+                return
+        try:
+            os.makedirs(lp(dest), exist_ok=True)
+        except OSError as ex:
+            print("%s Could not make %s: %s" % (T.mark("error"), dest, ex))
+            return
+        self._collect_run(plan, shas, dest, move, fast, stamp, total)
+
+    def _collect_one(self, t, p, target, move, fast, expect, job):
+        """Copy or move one item. Returns (result, final path, sha256 or '', note)."""
+        os.makedirs(lp(os.path.dirname(target)), exist_ok=True)
+        renamed = False
+        if os.path.lexists(lp(target)):
+            if t == "file" and os.path.isfile(lp(target)) and not is_link(target) and \
+                    os.path.getsize(lp(target)) == os.path.getsize(lp(p)):
+                digest = expect or full_hash(p)
+                if full_hash(target) == digest:
+                    job.add_bytes(os.path.getsize(lp(p)))
+                    return "already there", target, digest, ("the original was left in place" if move else "")
+            target = unique_path(os.path.dirname(target), os.path.basename(target))
+            renamed = True
+        if move and same_volume(p, os.path.dirname(target)):
+            os.rename(lp(p), lp(target))
+            job.add_bytes(os.path.getsize(lp(target)) if t == "file" else 0)
+            return ("renamed" if renamed else "moved"), target, "", ""
+        if t == "file":
+            digest = copy_verified(p, target, fast, expect, job.add_bytes)
+            note = ""
+        else:
+            done, failed, links = copy_folder_verified(p, target, fast, job.add_bytes,
+                                                       lambda f: setattr(job, "name", os.path.basename(f)))
+            digest = ""
+            note = "%d files" % len(done) + (", %d links inside not copied" % links if links else "")
+            if failed:
+                raise CopyFailed("%d of %d files failed (first: %s - %s); what was copied is in %s%s"
+                                 % (len(failed), len(failed) + len(done), failed[0][0], failed[0][1], target,
+                                    "; the original was left in place" if move else ""))
+        if move:
+            left = remove_path(p)
+            if left:
+                return "copied", target, digest or "", "copied and checked, but the original could not be removed: %s" % left
+            return ("renamed" if renamed else "moved"), target, digest or "", note
+        return ("renamed" if renamed else "copied"), target, digest or "", note
+
+    def _collect_run(self, plan, shas, dest, move, fast, stamp, total):
+        manifest = os.path.join(data_dir(), "collect_%s.csv" % stamp)
+        counts = collections.Counter()
+        moved_rows, stopped, added = [], False, False
+        job = Carry("moving" if move else "collecting", len(plan), total)
+        with open(manifest, "w", newline="", encoding="utf-8-sig") as mf:
+            w = csv.writer(mf)
+            w.writerow(["source", "destination", "size_bytes", "sha256", "result", "note"])
+            job.start()
+            try:
+                for i, (t, sz, mt, p, target) in enumerate(plan, 1):
+                    job.item(i, os.path.basename(p.rstrip("\\/")))
+                    try:
+                        res, final, digest, note = self._collect_one(t, p, target, move, fast, shas.get(p), job)
+                    except (OSError, shutil.Error) as ex:
+                        res, final, digest, note = "FAILED", target, "", str(ex)
+                    counts[res] += 1
+                    w.writerow([p, final, sz, digest, res, note])
+                    mf.flush()
+                    log_action("collect-move" if move else "collect", sz, p, "%s -> %s%s" % (res, final,
+                                                                                         " (%s)" % note if note else ""))
+                    line = "  %s  %s %s %s%s" % (T.c("error" if res == "FAILED" else "ok", "%-13s" % res), p,
+                                                 T.g("arrow"), final, T.c("meta", "  (%s)" % note) if note else "")
+                    job.say(line)
+                    if move and res in ("moved", "renamed"):       # the original is gone from its old place
+                        moved_rows.append((p, final, sz, t))
+                        self._forget(p, "move", sz)
+                        self._mem_follow(p, final)
+                    if res in ("copied", "moved", "renamed") and self._tree_add(t, final):
+                        added = True
+            except KeyboardInterrupt:
+                stopped = True
+            finally:
+                job.close()
+        if moved_rows:
+            with open(os.path.join(data_dir(), "moves_%s.csv" % stamp), "w", newline="", encoding="utf-8-sig") as f:
+                mw = csv.writer(f)
+                mw.writerow(["original", "moved_to", "size_bytes", "type"])
+                for p, final, sz, t in moved_rows:
+                    mw.writerow([p, final, sz, t])
+        ok = counts["copied"] + counts["moved"] + counts["renamed"] + counts["already there"]
+        parts = []
+        if counts["copied"]:
+            parts.append("%d copied%s" % (counts["copied"], "" if fast else " and verified"))
+        if counts["moved"]:
+            parts.append("%d moved" % counts["moved"])
+        if counts["renamed"]:
+            parts.append("%d arrived with a new name (2)" % counts["renamed"])
+        if counts["already there"]:
+            parts.append("%d already there" % counts["already there"])
+        if counts["FAILED"]:
+            parts.append("%d failed" % counts["FAILED"])
+        state = "warn" if counts["FAILED"] or stopped else "done"
+        print("%s %d of %d %s to %s   (%s)" % (T.mark(state), ok, len(plan), "moved" if move else "collected", dest,
+                                             ", ".join(parts) or "nothing done"))
+        if stopped:
+            print("  Stopped with Ctrl+C: the half-written copy was removed; everything listed above is complete.")
+        print("  %s" % T.c("meta", "List: %s" % manifest))
+        if moved_rows:
+            print("  %s" % T.c("meta", "Undo the move with:  restore %s" % stamp))
+        if move:
+            self._after()
+        elif added and self.cache_file:
+            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+            self.set_prompt()
+
+    def complete_collect(self, text, line, begidx, endidx):
+        """Tab after 'to': folders (a path, or names in the folder you are in); before it: mem and the options."""
+        try:
+            low = line[:endidx].lower()
+            if " to " not in low:
+                return [w + " " for w in ("mem", "to") + self.GATHER_OPTS if w.startswith(text.lower())]
+            arg = line[low.rindex(" to ") + 4:endidx].lstrip().lstrip('"')
+            if any(ch in arg for ch in ("\\", "/", ":")):
+                cands = self._path_cands(arg)
+            else:
+                cands = [k + os.sep for k in self.cur.children]
+            off = len(arg) - len(text)
+            return sorted(set(c[off:] for c in cands if c.lower().startswith(arg.lower())), key=str.lower)[:200]
+        except Exception:
+            return []
+
+    complete_bridge = complete_collect
+
+    def _link_plan(self, t, p, forced, sym_ok, dest, dest_fs, dest_net):
+        """(link kind or None, why the better kinds were not used)."""
+        is_dir = t == "folder"
+        fat = dest_fs.upper().startswith("FAT") or dest_fs.lower() == "exfat"
+        order = [forced] if forced else (["symlink", "junction", "shortcut"] if is_dir else ["symlink", "hardlink", "shortcut"])
+        why = []
+        for k in order:
+            if k == "symlink":
+                if fat:
+                    why.append("a %s drive can't hold symbolic links" % dest_fs)
+                elif dest_net:
+                    why.append("symbolic links on a network folder usually don't open")
+                elif not sym_ok:
+                    why.append("symbolic links need Developer Mode or admin")
+                else:
+                    return k, why
+            elif k == "hardlink":
+                if is_dir:
+                    why.append("hard links are for files only")
+                elif fat or dest_net or not same_volume(p, dest):
+                    why.append("a hard link needs the same NTFS drive")
+                else:
+                    return k, why
+            elif k == "junction":
+                if not is_dir:
+                    why.append("junctions are for folders only")
+                elif not IS_WIN:
+                    why.append("junctions exist only on Windows")
+                elif fat or dest_net or on_network(p):
+                    why.append("a junction needs local NTFS drives")
+                else:
+                    return k, why
+            elif k == "shortcut":
+                if not IS_WIN:
+                    why.append("shortcuts (.lnk) exist only on Windows")
+                else:
+                    return k, why
+        return None, why
+
+    def do_bridge(self, arg):
+        r"""bridge <mem [#s] | #s> [to <folder>] [symlink|hardlink|junction|shortcut]
+                 make links in one folder that point at the originals - they show up there without using
+                 more disk space. The originals are never opened for writing, renamed or deleted.
+                 bridge mem to D:\View     link every basket file into D:\View (made if missing)
+                 bridge 1-5 to D:\View     link items (files or folders) from the last list
+                 bridge mem                no folder given: <drive>\_dsize_bridges\<date_time>
+                 Auto order - files: symbolic link, then hard link (same NTFS drive), then shortcut (.lnk);
+                 folders: symbolic link, then junction, then shortcut. Symbolic links need Developer Mode
+                 (Settings > System > For developers) or 'admin'. Name a type to use only that one.
+                 bridge                    list batches and how many links still work
+                 unbridge <batch|last>     remove a batch's links again (never the originals)"""
+        if not arg.strip():
+            return self._batches("bridges")
+        parsed = self._gather_args(arg, "bridge")
+        if parsed is None:
+            return
+        opts, src, dest = parsed
+        if opts & {"fast", "tree", "move"}:
+            print("bridge only makes links; fast/tree/move are for collect.")
+            return
+        forced = [k for k in LINK_KINDS if k in opts]
+        if len(forced) > 1:
+            print("Pick one link type (or none for auto).")
+            return
+        forced = forced[0] if forced else None
+        got = self._gather_source(src, "bridge")
+        if got is None:
+            return
+        rows, _ = got
+        from_mem = self.pick_mem
+        stamp = new_stamp("bridges")
+        if dest is None:
+            dest = os.path.join(self._default_base(), "_dsize_bridges", stamp)
+        why = self._dest_problem(dest)
+        if why:
+            print("Refusing: %s." % why)
+            return
+        bad, ok = [], []
+        for t, sz, mt, p in rows:
+            if not os.path.lexists(lp(p)):
+                bad.append((p, "no longer there" + (" - mem trace looks for it" if from_mem else "")))
+            elif t == "folder" and inside(dest, p):
+                bad.append((p, "the destination is inside this folder - the link would loop"))
+            elif same_path(os.path.dirname(p.rstrip("\\/")), dest):
+                bad.append((p, "already in %s" % dest))
+            else:
+                ok.append(("folder" if os.path.isdir(lp(p)) else "file", sz, mt, p))
+        made_dest = not os.path.isdir(lp(dest))
+        try:
+            os.makedirs(lp(dest), exist_ok=True)
+        except OSError as ex:
+            print("%s Could not make %s: %s" % (T.mark("error"), dest, ex))
+            return
+        dest_fs, dest_net = fs_name(dest) or "", on_network(dest)
+        sym_ok = can_symlink(dest)
+        plan, tags, taken, kinds, reasons = [], {}, set(), collections.Counter(), []
+        for t, sz, mt, p in ok:
+            kind, why = self._link_plan(t, p, forced, sym_ok, dest, dest_fs, dest_net)
+            if kind is None:
+                bad.append((p, "; ".join(why)))
+                continue
+            name = os.path.basename(p.rstrip("\\/")) + (".lnk" if kind == "shortcut" else "")
+            link = unique_path(dest, name)
+            n = 2
+            while os.path.normcase(link) in taken:            # two items with the same name in one batch
+                stem, ext = os.path.splitext(name)
+                link = unique_path(dest, "%s (%d)%s" % (stem, n, ext))
+                n += 1
+            taken.add(os.path.normcase(link))
+            plan.append((t, sz, mt, p, kind, link))
+            kinds[kind] += 1
+            tags[p] = T.c("meta", "%s %s %s" % (LINK_WORDS[kind], T.g("arrow"), os.path.basename(link)))
+            reasons += why
+        notes = ["Destination: %s" % dest,
+                 "%d link%s: %s" % (len(plan), "" if len(plan) == 1 else "s", ", ".join(
+                     "%d %s%s" % (kinds[k], LINK_WORDS[k], "" if kinds[k] == 1 else "s") for k in LINK_KINDS if kinds[k]))]
+        if not sym_ok and not forced and plan and IS_WIN:
+            notes.append("%sSymbolic links need Developer Mode (Settings > System > For developers) or admin. Using %s"
+                         " instead.%s" % (C["y"], " and ".join(LINK_WORDS[k] + "s" for k in ("hardlink", "junction",
+                                                                                           "shortcut") if kinds[k]),
+                                          C["x"]))
+        if dest_fs.upper().startswith("FAT") or dest_fs.lower() == "exfat" or dest_net:
+            notes.append("%s allows shortcuts only." % ("A network folder" if dest_net else "A %s drive" % dest_fs))
+        warnings = []
+        if kinds["hardlink"]:
+            warnings.append("Hard links are the same file under a second name, not a pointer: editing one edits both,"
+                            " deleting the link frees nothing, and an app that saves by replacing the file leaves the"
+                            " link on the old version. A scan counts each hard link at full size.")
+        if not plan:
+            self._confirm("Link into %s:" % dest, [], bad, None, notes)
+            if made_dest:
+                _rmdir_quiet(dest)
+            return
+        q = "Make %d link%s in %s?" % (len(plan), "" if len(plan) == 1 else "s", dest)
+        shown = [x[:4] for x in plan]
+        if not self._confirm("Link into %s:" % dest, shown, bad, None, notes,
+                             self.MEM_DESC if from_mem else getattr(self, "pick_desc", None), warnings, question=q,
+                             tags=tags):
+            if made_dest:
+                _rmdir_quiet(dest)
+            return
+        fallback = ""
+        if not sym_ok and not forced and IS_WIN and any(k != "symlink" for k in kinds):
+            fallback = "Not as symbolic links: they need Developer Mode (Settings > System > For developers) or admin."
+        self._bridge_run(plan, dest, stamp, fallback)
+
+    def _bridge_run(self, plan, dest, stamp, fallback=""):
+        manifest = os.path.join(data_dir(), "bridges_%s.csv" % stamp)
+        done, failed, counts = [], [], collections.Counter()
+        src = os.path.dirname(plan[0][3].rstrip("\\/"))
+        job = Planks(len(plan), src, dest).start()
+        lnk = []
+        try:
+            for i, (t, sz, mt, p, kind, link) in enumerate(plan, 1):
+                if kind == "shortcut":
+                    lnk.append((t, sz, p, link))
+                    continue
+                try:
+                    make_link(kind, p, link, t == "folder")
+                    done.append((link, p, kind, sz))
+                except (OSError, NotImplementedError) as ex:
+                    failed.append((p, str(ex)))
+                job.step(i - len(lnk))
+            if lnk:
+                job.say("  %s" % T.c("meta", "making %d shortcut%s ..." % (len(lnk), "" if len(lnk) == 1 else "s")))
+                res = make_shortcuts([(p, link) for t, sz, p, link in lnk])
+                for t, sz, p, link in lnk:
+                    if res.get(link):
+                        failed.append((p, res[link]))
+                    else:
+                        done.append((link, p, "shortcut", sz))
+                job.step(len(plan))
+        except KeyboardInterrupt:
+            job.say("  (stopped with Ctrl+C - the links made so far are listed)")
+        finally:
+            job.close()
+        with open(manifest, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            w.writerow(["link", "target", "type", "file_id", "size_bytes"])
+            for link, p, kind, sz in done:
+                fid = ""
+                if kind == "hardlink":
+                    try:
+                        fid = os.stat(lp(link)).st_ino
+                    except OSError:
+                        pass
+                w.writerow([link, p, kind, fid, sz])
+                counts[kind] += 1
+                log_action("bridge", 0, link, "%s -> %s" % (kind, p))
+        for p, err in failed:
+            log_action("bridge", 0, p, "FAILED %s" % err)
+            print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, err))
+        kinds = ", ".join("%d %s" % (counts[k], LINK_WORDS[k].split()[0] if k in ("symlink", "hardlink") else
+                                     LINK_WORDS[k] + ("s" if counts[k] != 1 else "")) for k in LINK_KINDS if counts[k])
+        print("%s %d link%s built to %s   (%s)" % (T.mark("warn" if failed or fallback else "done"), len(done),
+                                                 "" if len(done) == 1 else "s", dest, kinds or "none"))
+        if fallback and done:
+            print("  %s" % fallback)
+        if failed:
+            print("  %d could not be made (listed above)." % len(failed))
+        print("  %s" % T.c("meta", "List: %s   Undo:  unbridge %s" % (manifest, stamp)))
+
+    def _link_state(self, r):
+        """('ok' | 'broken' | 'gone' | 'other', why) for one row of a bridges csv."""
+        link, target, kind = r["link"], r["target"], r["type"]
+        if not os.path.lexists(lp(link)):
+            return "gone", "the link is not there any more"
+        if kind in ("symlink", "junction"):
+            if not is_link(link):
+                return "other", "something else has this name now - left alone"
+            if not same_path(link_target(link) or "", target):
+                return "other", "this link now points somewhere else - left alone"
+            return ("ok" if os.path.exists(lp(target)) else "broken"), "the original is gone"
+        if kind == "hardlink":
+            try:
+                st = os.stat(lp(link))
+            except OSError as ex:
+                return "other", str(ex)
+            if is_link(link) or str(st.st_ino) != str(r.get("file_id") or ""):
+                return "other", "a different file has this name now - left alone"
+            if st.st_nlink <= 1:
+                return "only", "the original was deleted, so this hard link is now the only copy - left alone"
+            return "ok", ""
+        if kind == "shortcut":
+            if not link.lower().endswith(".lnk") or not os.path.isfile(lp(link)):
+                return "other", "not a shortcut file - left alone"
+            return ("ok" if os.path.exists(lp(target)) else "broken"), "the original is gone"
+        return "other", "unknown link type"
+
+    def do_unbridge(self, arg):
+        """unbridge <batch|last>   remove the links a bridge made (bridge lists the batches). Only entries that are
+                 still the link dsize made are removed; originals are never touched. A hard link whose original
+                 was deleted since is now the only copy, so it stays."""
+        name = arg.strip()
+        files = sorted(glob.glob(os.path.join(data_dir(), "bridges_*.csv")))
+        if not name:
+            return self._batches("bridges")
+        fn = files[-1] if name == "last" and files else os.path.join(data_dir(), "bridges_%s.csv" % name)
+        if not os.path.exists(fn):
+            print("No bridge batch '%s'. Type bridge to list them." % name)
+            return
+        with open(fn, newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        items, bad, rmap = [], [], {}
+        for r in rows:
+            state, why = self._link_state(r)
+            if state in ("ok", "broken"):
+                items.append(("link", 0, None, r["link"]))
+                rmap[r["link"]] = r
+            elif state != "gone":
+                bad.append((r["link"], why))
+        tags = dict((p, T.c("meta", "%s %s %s" % (LINK_WORDS.get(rmap[p]["type"], "?"), T.g("arrow"), rmap[p]["target"])))
+                    for _, _, _, p in items)
+        q = "Remove %d link%s? (the originals stay)" % (len(items), "" if len(items) == 1 else "s")
+        if not self._confirm("Remove these links:", items, bad, None, question=q, tags=tags):
+            return
+        done = 0
+        for _, _, _, p in items:
+            err = remove_path(p)
+            log_action("unbridge", 0, p, err or "ok")
+            if err:
+                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, err))
+            else:
+                done += 1
+        folders = set(os.path.dirname(p) for _, _, _, p in items)
+        for d in folders:
+            if os.path.basename(os.path.dirname(d)) == "_dsize_bridges":
+                _rmdir_quiet(d)
+        print("%s %d of %d links removed. The originals were not touched." % (T.mark("done"), done, len(items)))
+
+    # --- 1.13: mkdir and rename ---
+    def do_mkdir(self, arg):
+        r"""mkdir <name|path>   make a new folder in the folder you are in (or at a full path; missing folders on
+                 the way are made too). Refuses names Windows can't use and protected places."""
+        text = arg.strip().strip('"')
+        if not text:
+            print("Say the name:  mkdir Trip 2024   or   mkdir \"D:\\Sorted\\Trip\"")
+            return
+        p = norm_root(text if os.path.isabs(text) or text[1:2] == ":" else os.path.join(self.cur.path(), text))
+        if os.path.lexists(lp(p)):
+            print("%s already exists." % p)
+            return
+        par = existing_parent(p)
+        for part in os.path.relpath(p, par).split(os.sep):
+            why = name_problem(part)
+            if why:
+                print("Can't use the name '%s': %s." % (part, why))
+                return
+        why = protected_reason(p)
+        if why and why != "drive root":
+            print("Refusing to make a folder in a protected place (%s)." % why)
+            return
+        try:
+            os.makedirs(lp(p))
+        except OSError as ex:
+            print("%s Could not make %s: %s" % (T.mark("error"), p, ex))
+            return
+        log_action("mkdir", 0, p, "ok")
+        self._tree_node_for(p)
+        print("%s made folder %s" % (T.mark("done"), p))
+        here = same_path(os.path.dirname(p), self.cur.path())
+        print(T.hint("Next: %s | mem paste copies the basket into it | collect mem to \"%s\""
+                     % ("cd %s" % os.path.basename(p) if here else "cd \"%s\"" % p, p)))
+        if self.cache_file:
+            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+
+    do_md = do_mkdir
+
+    def _repath(self, old, new):
+        """After a rename: every remembered path at or under old now starts with new (lists, file index, mem)."""
+        o = os.path.normpath(old).rstrip("\\/")
+
+        def fix(p):
+            if not inside(p, old):
+                return p
+            rest = os.path.normpath(p)[len(o):].lstrip("\\/")
+            return os.path.join(new, rest) if rest else new
+        for attr in ("big", "media", "docs"):
+            lst = getattr(self.sc, attr, None)
+            if lst:
+                setattr(self.sc, attr, [tuple(b[:2]) + (fix(b[2]),) + tuple(b[3:]) for b in lst])
+        desc, rows = self.last_rows
+        if rows:
+            self.last_rows = (desc, [(t, sz, mt, fix(p)) for t, sz, mt, p in rows])
+        self._mem_follow(old, new, quiet=False)
+
+    def do_rename(self, arg):
+        r"""rename <#> <new name>   rename a file or folder from the last list (ls, top, find, mem ...)
+                 rename mem <#> <new name>   rename a remembered file
+                 Shows old -> new and asks first. Refuses names Windows can't use, a name that is already
+                 taken (nothing is overwritten) and protected items. The scan, the list and mem follow."""
+        m = re.match(r"^\s*(mem\s+)?(\d+)\s+(.+?)\s*$", arg, re.I)
+        if not m:
+            print("Use:  rename <#> <new name>   e.g.  rename 3 Holiday 2024   (or  rename mem 2 new.jpg)")
+            return
+        num, new = int(m.group(2)), m.group(3).strip().strip('"')
+        if m.group(1):
+            rows = self._mem_rows(str(num))
+            if rows is None:
+                return
+            row = rows[0]
+        else:
+            desc, rows = self.last_rows
+            if not rows:
+                print("No list yet - list items first (ls, top, find, mem ...), then  rename 3 <new name>")
+                return
+            if not 1 <= num <= len(rows):
+                print("There is no item %d in the last list (1-%d)." % (num, len(rows)))
+                return
+            row = rows[num - 1]
+        p = row[3].rstrip("\\/")
+        if not os.path.lexists(lp(p)):
+            self._gone(num, p)
+            return
+        t = "folder" if os.path.isdir(lp(p)) and not is_link(p) else "file"
+        why = name_problem(new)
+        if why:
+            print("Can't use the name '%s': %s." % (new, why))
+            return
+        why = protected_reason(p)
+        if why:
+            print("Refusing to rename %s (%s)." % (p, why))
+            return
+        if same_path(p, self.top_node.path()):
+            print("That is the folder this scan starts at - rename it in Explorer, then scan it again.")
+            return
+        target = os.path.join(os.path.dirname(p), new)
+        if os.path.basename(p) == new:
+            print("It is already called %s." % new)
+            return
+        if os.path.lexists(lp(target)) and not same_path(target, p):
+            print("Refusing: something called %s is already in %s - nothing is overwritten. Pick another name."
+                  % (new, os.path.dirname(p)))
+            return
+        print("%sRename %s:%s" % (C["b"], t, C["x"]))
+        print("  %s" % p)
+        print("  %s %s" % (T.g("arrow"), target))
+        if t == "file":
+            a, b = os.path.splitext(p)[1].lower(), os.path.splitext(new)[1].lower()
+            if a != b:
+                print("%s  ! The extension changes from %s to %s: Windows may open it with another app, or not at"
+                      " all.%s" % (C["y"], a or "(none)", b or "(none)", C["x"]))
+        else:
+            print("  %s" % T.c("meta", "Shortcuts, playlists and recent-file lists that point inside it will not find"
+                                       " those files any more."))
+        if cloud_service(p):
+            print("  %s" % T.c("meta", "It is in %s: the name changes in the cloud too." % cloud_service(p)))
+        try:
+            ans = input("Rename it? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip().lower() not in ("y", "yes"):
+            print("Cancelled - nothing was changed.")
+            return
+        try:
+            os.rename(lp(p), lp(target))
+        except OSError as ex:
+            log_action("rename", 0, p, str(ex))
+            print("%s Could not rename it: %s%s" % (T.mark("error"), ex, "  (is it open in a program?)" if IS_WIN else ""))
+            return
+        log_action("rename", row[1], p, "-> %s" % target)
+        node = find_node(self.top_node, p) if t == "folder" else None
+        if node is not None and node.parent is not None:
+            node.parent.children.pop(node.name, None)
+            node.name = new
+            node.parent.children[new] = node
+        self._repath(p, target)
+        self.gen += 1
+        if self.cache_file:
+            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+        self.set_prompt()
+        print("%s renamed to %s" % (T.mark("done"), new))
+
+    do_ren = do_rename
 
     # --- metadata ---
     def _split_meta(self, arg):
@@ -7543,6 +8908,12 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
     def _targets(self, arg, verb):
         """[(number or None, type, path)] from numbers in the last list, or one path typed in. None = nothing."""
         text = arg.strip().strip('"')
+        m = self._mem_word(text)
+        if m is not None:                # 1.13: open mem 2, show mem
+            rows = self._mem_rows(m)
+            if rows is None:
+                return None
+            return [(i + 1, r[0], r[3]) for i, r in zip(self.mem_idx, rows)]
         if self.SEL_RE.match(text) and not os.path.exists(text):
             desc, rows = self.last_rows
             if not rows:
@@ -8905,7 +10276,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         fam = {"Drives": "look", "Rescan": "look", "Navigate": "look", "Tree": "look", "Analyse": "look",
                "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
                "Meta": "look", "Docs": "look", "Media": "look", "Open": "look", "Hash": "tools", "Disk": "tools",
-               "Change": "change", "Limit": "look", "Colours": "settings", "Settings": "settings"}
+               "Change": "change", "Gather": "change", "Limit": "look", "Colours": "settings", "Settings": "settings"}
 
         def print(line):                   # 1.12.2: numbers in the guide have the list-number colour
             if T.families and C["b"] and line.startswith(C["b"]):     # 1.12.8: command-family colours
@@ -8934,6 +10305,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
         print("%sMemory  %s  mem | mem add <#s|path> | mem cd <#> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
               % (C["b"], C["x"]))
+        print("          basket (kept until cleared): mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s>"
+              " | mem trace   - and  mem  works as input anywhere: hash mem, open mem 2, collect mem")
         print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [file.csv]" % (C["b"], C["x"]))
         print("%sMeta    %s  meta <#s> | media/docs ... with artist=x camera=y author=z year>=2019 duration>10m | details"
               % (C["b"], C["x"]))
@@ -8948,6 +10321,9 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sDisk    %s  diskinfo [folder] | bench [quick|full] | bench history | threads [n|auto]"
               % (C["b"], C["x"]))
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
+        print("          mkdir <name> | rename <#> <new name>")
+        print("%sGather  %s  collect <mem|#s> [to <folder>] [move] [tree] [fast] | bridge <mem|#s> [to <folder>]"
+              " [symlink|hardlink|junction|shortcut] | unbridge <batch>" % (C["b"], C["x"]))
         print("%sLimit   %s  add  limit [t|b] [s|a|d|n|f] [n]  to any list: ls limit t s 10 | inactive 2y limit b a 5"
               " (help limit)" % (C["b"], C["x"]))
         print("%sColours %s  colours | colours set <element> <#hex|name> | colours preview <palette> | colours load/save <file>"

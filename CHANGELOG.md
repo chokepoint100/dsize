@@ -6,6 +6,93 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.13] - 2026-12-06
+
+The "gather" release from the 2.0 plan (specs 15 and 16 of the 2026-12-05 addendum) plus Chokepoint Labs' 2026-12-06 requests for a real `mem` basket, `mkdir` and `rename`. Built on 1.12.9. The plan's open questions are still unanswered, so the plan's recommended defaults are used (listed under Notes).
+
+### Added
+- **`mem` is a basket.** It was already saved to disk (`%LOCALAPPDATA%\dsize\memory.json`) and kept until cleared; now it can act on its files:
+  - `mem paste [#s] [fast|tree]` copies the remembered files into the folder you are in (checked copy, see `collect`).
+  - `mem copy [#s] to <folder>` copies them into another folder.
+  - `mem move [#s] [to <folder>]` moves them here or there. It uses the typed `MOVE n` phrase, and `restore` undoes it.
+  - `mem delete [#s] [--permanent]` deletes the originals with the normal delete screen and typed phrase, then takes them out of mem.
+  - `mem trace [#s]` shows, for each file, where it came from, where it is now, when it was added, and whether it is in place, changed or missing. A missing file is looked for by content (size, then SHA-256) in the open scan. If exactly one match is found, mem points there; if several are found, `mem check` lists them.
+  - New entries remember the folder they came from (`origin`).
+  - mem follows its files: after `move`, `collect move`, `mem move` or `rename`, the entries point at the new place.
+- **`mem` as the input of any command:** `hash mem`, `hash mem 2`, `open mem 1`, `show mem 1`, `match mem 1`, `delete mem 3`, `move mem`, `collect mem`, `bridge mem`, `rename mem 2 <new name>`. The numbers are mem's own numbers.
+- **`collect <mem [#s] | #s> [to <folder>] [move] [tree] [fast]`** gathers files and folders into one folder.
+  - The default is copy. The originals are never changed.
+  - The destination is made if it is missing. With no destination given: `<drive>\_dsize_collected\<date_time>`.
+  - **Verified copy:** dsize copies with its own loop and hashes the source while reading. It then reads the copy back and compares SHA-256. mem files are also checked against the fingerprint taken when they were added, which catches an original that changed since. A bad or half-written copy is removed and the item marked FAILED.
+  - `fast` checks sizes only. Dates and the read-only flag are kept.
+  - **Nothing in the destination is overwritten.** A file with the same content already there is skipped as "already there". A different file with the same name arrives as `name (2).ext`. A folder with a taken name arrives as `name (2)`.
+  - **Checked before anything is copied:**
+    - free space (total + 1%, refused with the shortfall)
+    - a FAT32 destination leaves out files over 4 GB, with the reason
+    - protected folders and drive roots are refused as a destination
+    - a folder can't be collected into itself
+    - mem files whose original is gone are left out ("mem trace looks for it")
+  - Copy asks a plain `[y/N]`, because nothing is destroyed. `collect move` uses the full move screen with `MOVE n` (plus `READ-ONLY`, `OUT OF THE CLOUD` and the system-file warning, as `move`).
+  - Moves on the same drive are a rename. On another drive, the copy is verified first, and the original is removed only after the check passes. Moves are logged in `moves_<stamp>.csv`, so `restore <stamp>` puts them back.
+  - `tree` keeps each item's original folder path under the destination; the default is flat.
+  - Afterwards: `collect_<stamp>.csv` (source, destination, size, sha256, result), one line per item in actions.log, and a summary such as "8 of 8 collected (7 copied and verified, 1 already there)". Ctrl+C stops after removing the half-written copy.
+  - Copies and moves into a folder inside the open scan are counted in the tree straight away (sizes, `top`).
+  - `collect` alone lists past batches.
+- **`bridge <mem [#s] | #s> [to <folder>] [symlink|hardlink|junction|shortcut]`** makes links in one folder that point at the originals, without using more disk space. The originals are never opened for writing, renamed or deleted.
+  - Auto order for files: symbolic link, then hard link (same NTFS drive only), then shortcut (.lnk). For folders: symbolic link, then junction (local NTFS), then shortcut.
+  - dsize tests once whether it may make a symbolic link in the destination. That needs Developer Mode or admin. If it can't, it says so and uses the next kind.
+  - FAT32/exFAT and network destinations get shortcuts only.
+  - Shortcuts are made in one PowerShell `WScript.Shell` call per batch. The paths go in a temporary JSON file, not on the command line.
+  - The confirmation lists every item with the kind of link it gets and a count such as "24 links: 20 symbolic links, 3 hard links, 1 shortcut". It asks `[y/N]`.
+  - When hard links are in the plan, one line warns that a hard link is the same file, not a pointer.
+  - Names that are taken get `name (2)`. Nothing is overwritten.
+  - `bridge` alone lists batches and how many links still work.
+  - **`unbridge <batch|last>`** removes a batch's links. An entry is removed only if it is still the link dsize made: a symbolic link or junction still pointing at the recorded target, a .lnk file, or a hard link with the recorded file ID. If a hard link's original was deleted since, that link is now the only copy, so it stays.
+- **`mkdir <name|path>`** (also `md`) makes a folder in the folder you are in, or at a full path. Missing folders on the way are made too. It refuses names Windows can't use (`< > : " / \ | ? *`, names ending in a space or dot, CON/PRN/AUX/NUL/COM1-9/LPT1-9) and protected places. The new folder appears in the scan tree at once.
+- **`rename <#> <new name>`** (also `ren`; `rename mem <#> <new name>`) renames a file or folder from the last list.
+  - It shows old -> new and asks `[y/N]`.
+  - It refuses names Windows can't use, a name already taken in that folder (nothing is overwritten; a case-only change is allowed), protected items and the scan's own root folder.
+  - It warns when a file's extension changes, notes that shortcuts into a renamed folder stop working, and that cloud folders rename in the cloud too.
+  - Afterwards the scan tree, the file index (`top`, `find`), the list on screen and mem all use the new name.
+- New Dee animations, drawn on the side thread at most 10 times a second:
+  - collect: Dee carries items from a pile to the destination bin, and the eyes fill with progress, e.g. `▤▤▤▤▤ (◑‿◑)▤ ───────▶ [▤▤▤░░░░░] 3/8 1.4 GB of 4.2 GB`.
+  - bridge: Dee lays one plank per link, e.g. `C:\…  ═╤═╤═╤═(◑‿◑)   D:\Project view 9/24`.
+  - Both have ASCII forms. With `anim off` or `--plain` they become one plain progress line with elapsed time and ETA.
+  - Every result line starts with Dee's face (or "Done:" / "Warning:" when faces are off) followed by a plain sentence, for screen readers.
+- Tab completion: after `collect ... to` / `bridge ... to`, Tab completes folders.
+- `help` has a **Gather** section (change-family colour), and `mkdir`/`rename` are on the Change line. The mem basket commands are under Memory.
+
+### Changed
+- `delete` and `move` on a symbolic link or junction act on the link only, never on what it points at. The confirmation tags it `[LINK -> target]`.
+- `mem del` no longer means `mem remove` (forget). Now `mem delete` deletes the originals, with its typed phrase. To forget, use `mem remove` or `mem clear`.
+- Batch names (`moves_`, `collect_`, `bridges_`) get `_2`, `_3`... when two batches start in the same second, so one manifest can't overwrite another.
+- `limit` refuses `collect`, `bridge`, `unbridge`, `mkdir` and `rename`, as it does for other change commands.
+
+### Notes
+- Plan defaults used, because the plan's 6 questions are still open:
+  - collect layout is flat, with `tree` as an option (question 5)
+  - bridge falls back to hard links for files when symbolic links aren't allowed, with the one-line warning (question 4)
+  - the order is collect + bridge as 1.13, the Recycle Bin viewer as 1.14
+- Other defaults chosen here:
+  - Copy, link and rename confirmations are `[y/N]` (nothing is destroyed). Moves and deletes keep their typed phrases.
+  - `mkdir` doesn't ask first (it only adds an empty folder).
+  - A file that is already at the destination with the same content stays where it is in `collect move`.
+- **Not done (left for later):** the plan's change to count hard-linked files once per file ID in scans. Reading every file's link count would slow the scan, so a hard link made by bridge is still counted at full size if you scan its folder. The bridge confirmation says so.
+- Tested on Linux with Python 3.13: 163 tests pass (4 skipped). 17 are new:
+  - Windows name rules and `name (2)` naming
+  - The verified copy never overwrites, removes a bad copy, removes a half copy on Ctrl+C, and catches an original that changed since mem add
+  - `mem paste` (copy, tree counts, "already there" on a second run)
+  - collect: name collision and cancel, a folder from `ls`, a folder into itself refused, `tree` + `fast`, not enough space, FAT32 4 GB limit
+  - `mem move` (phrase needed, mem follows, `restore` works)
+  - `mem delete` (mem drops it), and `mem trace` finding a moved file by content
+  - `hash mem` / `show mem 1`
+  - bridge folder symlink + file hard link, `bridge` list, and `unbridge` of both, with the originals untouched
+  - `unbridge` leaves a hard link that is now the only copy
+  - deleting a link keeps its target
+  - `mkdir` (name rules, tree)
+  - `rename` of a folder and a file (taken name, cancel, tree, list and mem follow, extension warning)
+- Windows-only parts not testable here and on the retest sheet: symbolic link permission (Developer Mode / admin), junctions, .lnk shortcuts via PowerShell, hard-link file IDs, FAT32 detection, cross-drive moves, and delete of a bridge link through the Recycle Bin.
+
 ## [1.12.9] - 2026-12-06
 
 Chokepoint Labs' 1.12.8 feedback: "for C:/ and users, program files etc.. the bar color should follow their usage/% colors. for drive, anything + or above 75% must be amber, with anything with equals or above 90% disk space usage should be red (the entire line)". Built on 1.12.8.
