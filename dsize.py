@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.12.2"
+VERSION = "1.12.3"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -4532,6 +4532,8 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
                  cd ..,2    up one level, then into #2;   '..' up;  home (or / ~) = scan root
                  1.12: a number or a path typed on its own works too:  3   ..   D:\\Photos"""
         a = arg.strip().strip('"')
+        if a.isdigit() and self.last_rows[0] == self.MEM_DESC and child_ci(self.cur, a) is None:
+            return self._mem_cd(a)
         if DIVE_RE.match(a) and child_ci(self.cur, a) is None and ("," in a or " " in a):
             return self._dive(a)
         target = self._go(a)
@@ -4590,6 +4592,8 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
             levels = max(1, s.count(".."))
             return self.do_up(str(levels)) or True
         if s.isdigit():
+            if self.last_rows[0] == self.MEM_DESC:
+                return self._mem_cd(s) or True
             if self.last_list and self.nav_desc and self.last_rows[0] == self.nav_desc:
                 if not 1 <= int(s) <= len(self.last_list):
                     print("There is no folder %s in the list on screen (1-%d)." % (s, len(self.last_list)))
@@ -5761,6 +5765,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  mem check [in <#|folder|here|all>]   look for copies of ALL remembered files at once
                                      (default: the folder you are in now)
                  mem remove <#s|all>    forget some;   mem clear   forget all
+                 mem cd <#>   go to the folder that holds remembered file # (1.12.3); after the mem
+                              list,  cd 1  or just  1  does the same.  mem 1  too.
+                 The mem list is a normal numbered list: open 1, show 1, hash 1, print work on it.
                  Each file is fingerprinted (SHA-256) when added, so it can still be found later
                  even if the original is moved, renamed or deleted."""
         words = arg.split(None, 1)
@@ -5768,6 +5775,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         rest = words[1] if len(words) > 1 else ""
         if sub in ("list", "ls", "show"):
             return self._mem_list()
+        if sub in ("cd", "go", "goto", "folder") or sub.isdigit():
+            return self._mem_cd(arg if sub.isdigit() else rest)
         if sub == "add":
             return self._mem_add(rest)
         if sub in ("remove", "rm", "del", "forget"):
@@ -5778,7 +5787,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return self._mem_check(rest)
         if sub == "in" or sub.startswith(("here", "all")):
             return self._mem_check(arg)
-        print("Use: mem | mem add <#s|path> | mem check [in <folder>] | mem remove <#s> | mem clear")
+        print("Use: mem | mem add <#s|path> | mem cd <#> | mem check [in <folder>] | mem remove <#s> | mem clear")
 
     def _mem_list(self):
         items = self._mem_load()
@@ -5791,7 +5800,32 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("%s  %s %s  %s%s%s  %s%s" % (T.num(n, 4), T.size(hs(it["size"])), T.date(fd(it.get("mtime"))), C["d"],
                                               it["sha256"][:12],
                                                 C["x"], it["path"], gone))
+        # 1.12.3 (Chokepoint Labs): the mem list is the current numbered list, so open/show/hash/cd/1 act on mem items
+        self.remember(self.MEM_DESC, [("file", it["size"], it.get("mtime"), it["path"]) for it in items])
+        print(T.hint("Next: 1 or cd 1 goes to its folder | open 1 | show 1 | hash 1 | mem remove 1"))
         print("%sCheck them all:  mem check  (here)  |  mem check in all  |  mem check in D:\\Backup%s" % (C["d"], C["x"]))
+
+    MEM_DESC = "mem (remembered files)"
+
+    def _mem_cd(self, text):
+        """1.12.3 (Chokepoint Labs): go inside dsize to the folder holding a remembered file."""
+        items = self._mem_load()
+        t = text.strip()
+        if not items:
+            print("Memory is empty.")
+            return
+        if not t.isdigit() or not 1 <= int(t) <= len(items):
+            print("Say which remembered file, e.g.  mem cd 1  (mem lists them, 1-%d)" % len(items))
+            return
+        p = items[int(t) - 1]["path"]
+        folder = os.path.dirname(p.rstrip("\\/"))
+        if not os.path.isdir(lp(folder)):
+            print("The folder of mem %s is gone: %s  (mem check finds copies by content)" % (t, folder))
+            return
+        if not os.path.exists(lp(p)):
+            print("  %s" % T.c("meta", "(the file itself is no longer there: %s)" % os.path.basename(p)))
+        self._jump(folder)
+        print("  %s" % T.c("meta", "mem %s is in this folder: %s   (ls files lists the files here)" % (t, os.path.basename(p))))
 
     def _mem_add(self, text):
         if not text.strip():
@@ -7459,7 +7493,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               " clean/move | similar [all]"
               % (C["b"], C["x"]))
         print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
-        print("%sMemory  %s  mem | mem add <#s|path> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
+        print("%sMemory  %s  mem | mem add <#s|path> | mem cd <#> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
               % (C["b"], C["x"]))
         print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [file.csv]" % (C["b"], C["x"]))
         print("%sMeta    %s  meta <#s> | media/docs ... with artist=x camera=y author=z year>=2019 duration>10m | details"
