@@ -2006,3 +2006,157 @@ class TestSystemFiles(Base):
         self.assertNotIn("game.dat", out)
         self.assertIn("1 system/app file skipped", out)
         self.assertIn("game.dat", self.run_cmd(b, "old 2y system"))
+
+
+class TestWt1127(Base):
+    """1.12.7: double-click hand-off to Windows Terminal - finding wt.exe, the checks, wt test / wt now."""
+
+    def test_find_wt_app_alias(self):
+        la = os.path.join(self.tmp, "la")
+        alias = write(os.path.join(la, "Microsoft", "WindowsApps", "wt.exe"), 0)
+        with mock.patch.object(dsize.shutil, "which", lambda n: None), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": la}):
+            self.assertEqual(dsize.find_wt(), (alias, "app execution alias"))
+            os.remove(alias)
+            self.assertEqual(dsize.find_wt(), (None, ""))
+        with mock.patch.object(dsize.shutil, "which", lambda n: r"C:\x\wt.exe" if n == "wt.exe" else None):
+            self.assertEqual(dsize.find_wt(), (r"C:\x\wt.exe", "PATH"))
+
+    def check(self, env, procs=2, wt=(r"C:\wt.exe", "PATH"), conpty=False, no_wt=False):
+        with mock.patch.object(dsize, "IS_WIN", True), mock.patch.dict(os.environ, env), \
+                mock.patch.object(dsize, "console_processes", lambda: procs), \
+                mock.patch.object(dsize, "find_wt", lambda: wt), \
+                mock.patch.object(dsize.Theme, "_conpty", staticmethod(lambda: conpty)):
+            if "WT_SESSION" not in env:
+                os.environ.pop("WT_SESSION", None)
+            if "DSIZE_CLICK" not in env:
+                os.environ.pop("DSIZE_CLICK", None)
+            return dsize.wt_check(no_wt)
+
+    def test_checks_in_order(self):
+        click = {"DSIZE_CLICK": "1"}
+        self.assertTrue(self.check(click)[0])
+        self.assertIn("not a double-click", self.check({})[1])
+        self.assertIn("--no-wt", self.check(click, no_wt=True)[1])
+        self.assertIn("WT_SESSION", self.check(dict(click, WT_SESSION="x"))[1])
+        self.assertIn("default terminal", self.check(click, conpty=True)[1])
+        self.assertIn("shared by 3", self.check(click, procs=3)[1])
+        self.assertIn("App execution aliases", self.check(click, wt=(None, ""))[1])
+        dsize.save_setting("wt", False)
+        self.assertIn("wt off", self.check(click)[1])
+
+    def test_falls_back_and_remembers_why(self):
+        calls = []
+        with mock.patch.object(dsize, "wt_check", lambda no_wt=False: (True, "found", r"C:\wt.exe")), \
+                mock.patch.object(dsize, "_start_wt", lambda wt, argv, cwd=None: calls.append(wt) or "boom"):
+            self.assertFalse(dsize.open_in_terminal([]))
+        self.assertEqual(calls, [r"C:\wt.exe"])
+        self.assertEqual(dsize.WT_START["error"], "boom")
+        out = self.run_cmd(self.browser(), "wt test")
+        self.assertIn("did not start", out)
+        self.assertIn("boom", out)
+        with mock.patch.object(dsize, "wt_check", lambda no_wt=False: (False, "the 'wt off' setting", None)):
+            self.assertFalse(dsize.open_in_terminal([]))
+        out = self.run_cmd(self.browser(), "wt test")
+        for word in ("wt.exe", "setting", "double-click", "programs", "Administrator", "stayed here", "wt off"):
+            self.assertIn(word, out)
+
+    def test_wt_args_and_now(self):
+        args = dsize.wt_args(["a;b"], cwd="C:\\")
+        self.assertTrue(args.startswith("-w new --title dsize -d C:\\ "))
+        self.assertIn("a\\;b", args)
+        self.assertTrue(dsize.wt_command([], "C:\\wt.exe").startswith("C:\\wt.exe -w new"))
+        b = self.browser()
+        seen = []
+        with mock.patch.object(dsize, "IS_WIN", True), \
+                mock.patch.object(dsize, "find_wt", lambda: (None, "")), \
+                mock.patch.object(dsize, "_start_wt", lambda wt, argv, cwd=None: seen.append((wt, argv)) or ""):
+            out = self.run_cmd(b, "wt now")
+        self.assertEqual(seen, [("wt.exe", [b.cur.path()])])
+        self.assertIn("stays open", out)
+
+
+class TestConsole1127(Base):
+    """1.12.7: console presets / font test for the classic cmd window (Windows API mocked here)."""
+
+    def test_colours_and_refusal_outside_classic_console(self):
+        self.assertEqual(dsize._rgb("0037DA"), 0xDA3700)
+        for p in dsize.CONSOLE_PRESETS.values():
+            self.assertTrue(p["colours"] is None or len(p["colours"]) == 16)
+        self.assertFalse(dsize.start_console("dark"))           # not Windows / piped: nothing happens
+        b = self.browser()
+        out = self.run_cmd(b, "console")
+        for n in ("dark", "reader", "campbell", "large", "fonttest"):
+            self.assertIn(n, out)
+        self.assertIn("Nothing changed", self.run_cmd(b, "console dark"))
+        self.assertNotIn("console", dsize.load_settings())
+        with mock.patch.object(dsize, "IS_WIN", True), mock.patch.dict(os.environ, {"WT_SESSION": "1"}), \
+                mock.patch.object(dsize.sys.stdout, "isatty", lambda: True, create=True):
+            self.assertIn("Windows Terminal", dsize.Console.usable())
+
+    def fake(self):
+        state = {"face": "Lucida Console", "size": 16, "width": 0, "family": 54, "weight": 400,
+                 "colours": tuple(range(16))}
+        calls = []
+
+        def set_font(face=None, size=None):
+            calls.append(("font", face, size))
+            if face and face != "Refused":
+                state["face"] = face
+            if size:
+                state["size"] = size
+            return state["face"]
+        ps = [mock.patch.object(dsize.Console, "usable", staticmethod(lambda: "")),
+              mock.patch.object(dsize.Console, "read", classmethod(lambda cls: dict(state))),
+              mock.patch.object(dsize.Console, "set_font", staticmethod(set_font)),
+              mock.patch.object(dsize.Console, "set_colours", staticmethod(lambda t: calls.append(("col", t)) or True)),
+              mock.patch.object(dsize, "font_missing",
+                                lambda f, chars=None: {"Consolas": [], "Cascadia Mono": None,
+                                                       "Lucida Console": ["◔", "◑"], "Refused": []}.get(f)),
+              mock.patch.object(dsize, "fixed_width_fonts", lambda: ["Consolas", "Lucida Console", "Refused"]),
+              mock.patch.object(dsize.Console, "saved", None), mock.patch.object(dsize.Console, "preset", "")]
+        for p in ps:
+            p.start()
+            self.patches.append(p)
+        p = mock.patch.object(dsize.Console, "reset", classmethod(
+            lambda cls: (set_font(cls.saved["face"], cls.saved["size"]), True)[1] if cls.saved else False))
+        p.start()
+        self.patches.append(p)
+        return state, calls
+
+    def test_preset_saves_and_off_puts_back(self):
+        state, calls = self.fake()
+        b = self.browser()
+        out = self.run_cmd(b, "console reader")
+        self.assertIn("reader applied", out)
+        self.assertEqual(state["face"], "Consolas")              # Cascadia Mono not installed: next choice
+        self.assertEqual(state["size"], 24)
+        self.assertTrue(any(c[0] == "col" for c in calls))
+        self.assertEqual(dsize.load_settings()["console"], "reader")
+        out = self.run_cmd(b, "console off")
+        self.assertIn("back to its own look", out)
+        self.assertEqual(state["face"], "Lucida Console")
+        self.assertNotIn("console", dsize.load_settings())
+
+    def test_font_and_fonttest(self):
+        state, calls = self.fake()
+        b = self.browser()
+        self.assertIn("not installed", self.run_cmd(b, "console font Cascadia Mono"))
+        out = self.run_cmd(b, "console font consolas 20")
+        self.assertEqual((state["face"], state["size"]), ("Consolas", 20))
+        self.assertIn("Only this window", out)
+        self.assertNotIn("console", dsize.load_settings())
+        out = self.run_cmd(b, "console fonttest", "", "", "")
+        self.assertIn("draws every Dee and box character: Consolas", out)
+        self.assertIn("missing some (boxes): Lucida Console", out)
+        self.assertIn("won't use: Refused", out)
+        self.assertEqual(state["face"], "Consolas")              # back to the font it had before the test
+        out = self.run_cmd(b, "console fonttest", "q")
+        self.assertIn("draws every Dee and box character: Consolas", out)
+        self.assertNotIn("Refused", out.split("Result")[0].split("Consolas", 2)[-1])
+
+    def test_flag(self):
+        with mock.patch.object(sys, "argv", ["dsize", "--console", "nope"]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                dsize.main()

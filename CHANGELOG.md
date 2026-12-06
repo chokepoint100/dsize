@@ -6,6 +6,29 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.12.7] - 2026-12-06
+
+Chokepoint Labs' report: with `wt on`, double-clicking dsize.cmd or dsize-admin.cmd still opens the classic cmd window, not Windows Terminal. Also Chokepoint Labs' request: better fonts for the classic cmd window, set by dsize for that window only. Built on 1.12.6.
+
+### Fixed
+- **Double-click hand-off to Windows Terminal finds wt.exe in more places.** Before, it only searched PATH; when the WindowsApps folder was missing from PATH, or the 0-byte App Execution Alias was not seen by the search, dsize quietly stayed in cmd. Now it looks on PATH, then at the alias in `%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe` directly, then at the App Paths registry entries. If starting wt.exe fails, it tries again through the Windows shell (ShellExecute), which also resolves aliases and works from an Administrator window. Whatever happens, dsize remembers why this start stayed in cmd.
+- This could not be reproduced here (no Windows); `wt test` gives the exact reason on Chokepoint Labs' PC.
+
+### Added
+- **`wt test`** prints every check in one block to copy into a message: dsize/Python version, where wt.exe was found (or not), the wt on/off setting and its settings.json path, this window (classic/Windows Terminal), WT_SESSION, conpty host, whether this start was a double-click, the cmd line that started it, how many programs share the console, Administrator, and **why this start stayed here** (or the error from starting wt.exe). When wt.exe is not found it says how to turn on the alias (Settings > Apps > Advanced app settings > App execution aliases) or install Windows Terminal.
+- **`wt now`** opens dsize on the current folder in a new Windows Terminal window; this window stays open. A direct way to see whether Windows Terminal starts at all.
+- dsize.cmd also passes the cmd line that started it (`DSIZE_CMDLINE`, quotes shown as ') for `wt test`.
+- **`console`: font, size and colours of the classic cmd/PowerShell window, for that window only while dsize runs.** Uses the Windows console API (SetCurrentConsoleFontEx, SetConsoleScreenBufferInfoEx colour table). Nothing is written to the registry, the shortcut or Windows settings; quitting dsize or `console reset` puts the old font, size and colours back, and closing the window ends it anyway. Does nothing in Windows Terminal (its own Settings do this) or when output is piped.
+  - Presets: `console dark` (high-contrast dark: pure black, brighter colours, Cascadia Mono or Consolas), `console reader` (screen-reader / low-vision friendly: size 24, high contrast), `console campbell` (Windows Terminal's default colours and font in the classic window), `console large` (size 22, same font and colours). A preset applies now and at every start from then on (remembered in dsize's settings.json); `console off` stops that and puts the window back.
+  - `console font <name> [size]` and `console size <n>`: this window only, not remembered.
+  - `console fonttest [auto]`: switches the window to each fixed-width TrueType font installed on the PC in turn (Cascadia Mono/Code, Consolas, Lucida Console, Courier New, MS Gothic, NSimSun ... then the others Windows lists) and prints Dee's eyes and face, the splash block letters and box lines (`◔ ◑ ◕ ● ○ ‿ ✓ ↻ █▓░ ╔═╗║╚╝ ▸`) in each. Enter = next font, q = stop (`auto` = 1.5 s each). Each line says what Windows' own glyph check found: "draws them all", "missing ◔ ◑ ..." or "the console refused this font". The result lists the fonts that draw everything, the ones with boxes, and the ones the console won't use. dsize makes no claim about a font beyond that check; the sample line on screen is the final word. The font goes back to the old one at the end.
+  - Start-up flag `--console dark|reader|campbell|large|off` (also through `DSIZE_OPTIONS`).
+  - After a font change dsize decides again whether Dee's round eyes can be drawn (classic console fonts without them get the ASCII eyes, as in 1.10.3).
+
+### Notes
+- Tested on Linux with Python 3.11, 3.12 and 3.13 (Windows calls mocked): 135 tests pass (4 skipped). New tests: wt.exe found as an app alias when PATH has none, and on PATH; every hand-off check in order with its reason (not a double-click, --no-wt, WT_SESSION, Windows 11 default terminal, shared console, wt.exe missing with the alias hint, wt off); a failed start is remembered and shown by `wt test`; `wt now` starts Windows Terminal on the current folder; console refuses outside the classic window and saves nothing; `console reader` picks the first installed font, size 24, colours, remembered; `console off` puts the window back; `console font` refuses a font that is not installed, applies one that is without remembering it; `console fonttest` sorts fonts into draws-all / missing / refused and puts the font back, `q` stops early; `--console` refuses an unknown preset.
+- The real font and colour changes need a Windows test (windows-retest-1.12.7.md).
+
 ## [1.12.6] - 2026-12-06
 
 Chokepoint Labs' request: "we need to have a default protection on identifying dupes or anything similar from sys/app config files, that could break the app... a separate additional switch to include such files required". Built on 1.12.5.

@@ -9,6 +9,7 @@ rem DSIZE_CLICK=1 when cmd.exe was started just to run this file (double-click, 
 setlocal EnableDelayedExpansion
 set "DSIZE_CLICK="
 if /i not "!cmdcmdline:/c =!"=="!cmdcmdline!" set "DSIZE_CLICK=1"
-endlocal & set "DSIZE_CLICK=%DSIZE_CLICK%"
+set "DSIZE_CMDLINE=!cmdcmdline:"='!"
+endlocal & set "DSIZE_CLICK=%DSIZE_CLICK%" & set "DSIZE_CMDLINE=%DSIZE_CMDLINE%"
 "%~dp0python\python.exe" -I "%~dp0dsize.py" %*
 if errorlevel 1 pause

@@ -1,9 +1,13 @@
-# dsize – project handover (v1.12.6, 2026-12-06)
+# dsize – project handover (v1.12.7, 2026-12-06)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.12.6.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.12.7.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.12.7 (Windows Terminal hand-off fix, console look)
+- `find_wt()`: PATH, then `%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe` (os.path.lexists: 0-byte alias), then App Paths registry. `wt_check()` returns (go, reason, path) for both the hand-off and `wt test`; `_start_wt()` tries Popen then ShellExecuteW; `WT_START` keeps why this start stayed. `wt test` / `wt now`.
+- `Console` class + `CONSOLE_PRESETS` (dark, reader, campbell, large), `font_missing()` (GDI GetGlyphIndicesW, checks GetTextFaceW so a substituted font counts as not installed), `fixed_width_fonts()` (EnumFontFamiliesExW, FIXED_PITCH + TrueType). Originals saved on first change, restored by atexit / `console reset` / `console off`. SetConsoleScreenBufferInfoEx needs srWindow Right/Bottom +1. Settings key `console`; `--console` flag. Nothing in Windows Terminal or when piped.
 
 ## New in 1.12.6 (system/app files left out by default)
 - `system_reason(path, is_file, deep)` (module level) is the one rule: `APP_TOP` top folders (extended), `SYSTEM_DIR_NAMES` anywhere in the path, `UNIX_SYSTEM_TOP`, `SYSTEM_EXTS` + NTUSER.DAT-type names, dsize's own folder, and with deep=True `_is_app_dir` (an .exe next to a .dll/.pyd, cached, the folder and 3 above). Works on Windows paths on any OS (lower-cased, drive stripped by regex). `skip_note(n, what)`.
@@ -51,7 +55,7 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 ## New in 1.10.3 (1.10.2 retest fixes)
 - Animation off = nothing moves: `dee_bar()` returns the plain `bar()` and `Job._render`/`Scanner._render` drop the face/spinner when `not T.animate`; the drive-scan line starts with the word "scanning" instead of a bar. `T.mark()` (verdict) unchanged.
 - `Theme._console_font()` (Windows, classic console only): `GetCurrentConsoleFontEx` face name; raster font -> lacks; TrueType -> GDI `CreateFontW` + `GetGlyphIndicesW(GGI_MARK_NONEXISTING_GLYPHS)` on `◔◑◕‿`. Lacking -> ASCII by default (`T.why["glyphs"]` names the font). Explicit `glyphs` (flag or settings.json) wins. `T.font`, `T.wt` stored.
-- Windows Terminal hand-off: `dsize.cmd` sets `DSIZE_CLICK=1` when `%cmdcmdline%` contains `/c ` (cmd started for this file); `open_in_terminal()` in `main()` relaunches via `wt_command()` (`wt -w new --title dsize -d <cwd> <python> [-I] dsize.py <args> --no-wt`, `;` escaped) only if: DSIZE_CLICK, no WT_SESSION, not `_conpty()`, `GetConsoleProcessList` <= 2 (console made for this double-click), `wt.exe` on PATH, settings `wt` not False, no `--no-wt`. Any failure -> runs in place.
+- Windows Terminal hand-off: `dsize.cmd` sets `DSIZE_CLICK=1` when `%cmdcmdline%` contains `/c ` (cmd started for this file); `open_in_terminal()` in `main()` relaunches via `wt_command()` (`wt -w new --title dsize -d <cwd> <python> [-I] dsize.py <args> --no-wt`, `;` escaped) only if: DSIZE_CLICK, no WT_SESSION, not `_conpty()`, `GetConsoleProcessList` <= 2 (console made for this double-click), `find_wt()` finds wt.exe (1.12.7: also the WindowsApps alias and App Paths), settings `wt` not False, no `--no-wt`. Any failure -> runs in place.
 - `elevation_type()` (TokenElevationType: standard/limited/full); `do_admin` warns standard accounts about the password prompt; `NO_ADMIN_TEXT` for ShellExecute 5; `admin_command` adds hidden `--from-admin`, and a non-elevated `--from-admin` window says so at start-up.
 - Settings keys now `anim`, `glyphs`, `plain`, `wt`.
 
@@ -138,6 +142,7 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 - 1.11 Windows test 2026-12-05: all OK. bench_scan "TOTALS DIFFER" on C:\Users was the profile changing between runs (fixed wording in 1.12). Threads: NVMe best 1.44x at 4, Storage Spaces SSD 0.5x, USB no change -> local default stays 1.
 - 1.12 built 2026-12-05: find & clean + tree view + rescan-here. Windows test 2026-12-06: all OK (`docs/windows-retest-1.12-results.md`).
 - 1.12.1 built 2026-12-06: view codes + goto, 3-level tree, dupes keep rules, elapsed time. Windows test 2026-12-06: all OK (`docs/windows-retest-1.12.1-results.md`).
+- 1.12.7 built 2026-12-06: WT hand-off finds wt.exe beyond PATH + ShellExecute fallback, `wt test`/`wt now`; `console` presets/font/fonttest for the classic window. Windows test: `docs/windows-retest-1.12.7.md`.
 - 1.12.6 built 2026-12-06: system/app files left out of dupes/similar/empty/inactive/old by default, `system` to include (Chokepoint Labs). Windows test: `docs/windows-retest-1.12.6.md`.
 - 1.12.5 built 2026-12-06: `limit` on every list (Chokepoint Labs). Windows test: `docs/windows-retest-1.12.5.md`.
 - 1.12.4 built 2026-12-06: view-code badge (prompt code was too dark and differed from the goto list on Chokepoint Labs' Windows Terminal), counts orange, `colours` legend. Windows test: `docs/windows-retest-1.12.4.md`.

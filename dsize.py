@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.12.6"
+VERSION = "1.12.7"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -1035,7 +1035,7 @@ def data_dir():
     return d
 
 
-SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads")   # chosen with anim / glyphs / plain / wt / threads
+SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console")   # chosen with anim / glyphs / plain / wt / threads
 
 
 def load_settings():
@@ -1128,35 +1128,405 @@ def elevation_type():
         return ""
 
 
-def wt_command(argv, wt="wt.exe", cwd=None):
-    """Command line that opens dsize (same Python, same arguments) in a new Windows Terminal window."""
+def wt_args(argv, cwd=None):
+    """Windows Terminal's arguments (after wt.exe) that open dsize (same Python, same arguments) in a new window."""
     import subprocess
     inner = [sys.executable] + (["-I"] if sys.flags.isolated else []) + [os.path.abspath(__file__)] + list(argv)
     inner.append("--no-wt")             # never bounce again, whatever Windows Terminal reports
     # Windows Terminal reads ; as "new tab": escape it in the dsize part
-    return subprocess.list2cmdline([wt, "-w", "new", "--title", "dsize", "-d", cwd or os.getcwd()]) + " " + \
+    return subprocess.list2cmdline(["-w", "new", "--title", "dsize", "-d", cwd or os.getcwd()]) + " " + \
         subprocess.list2cmdline(inner).replace(";", "\\;")
+
+
+def wt_command(argv, wt="wt.exe", cwd=None):
+    """Command line that opens dsize (same Python, same arguments) in a new Windows Terminal window."""
+    import subprocess
+    return subprocess.list2cmdline([wt]) + " " + wt_args(argv, cwd)
+
+
+WT_ALIAS_HINT = ("Windows Terminal is missing or its 'wt.exe' alias is off: Windows Settings > Apps > Advanced app "
+                 "settings > App execution aliases > Terminal (wt.exe) on, or install Windows Terminal from the "
+                 "Microsoft Store.")
+
+
+def find_wt():
+    """(path, where it was found) of Windows Terminal's wt.exe, or (None, '').  1.12.7: besides PATH, looks at the
+    App Execution Alias in Microsoft/WindowsApps under LOCALAPPDATA directly (a 0-byte link that a PATH search can
+    miss, or that is there while WindowsApps is missing from PATH) and the App Paths registry entries."""
+    for name in ("wt.exe", "wt"):
+        try:
+            p = shutil.which(name)
+        except Exception:
+            p = None
+        if p:
+            return p, "PATH"
+    la = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    alias = os.path.join(la, "Microsoft", "WindowsApps", "wt.exe")
+    try:
+        if os.path.lexists(alias):
+            return alias, "app execution alias"
+    except Exception:
+        pass
+    if IS_WIN:
+        try:
+            import winreg
+            for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(root, r"Software\Microsoft\Windows\CurrentVersion\App Paths\wt.exe") as k:
+                        v = winreg.QueryValue(k, None)
+                    if v and os.path.lexists(v.strip('"')):
+                        return v.strip('"'), "App Paths registry"
+                except OSError:
+                    pass
+        except Exception:
+            pass
+    return None, ""
+
+
+def console_processes():
+    """How many processes share this console window (cmd.exe + python.exe = 2 for a double-click), or 0."""
+    if not IS_WIN:
+        return 0
+    try:
+        import ctypes
+        return int(ctypes.windll.kernel32.GetConsoleProcessList((ctypes.c_uint32 * 16)(), 16))
+    except Exception:
+        return 0
+
+
+def wt_check(no_wt=False):
+    """1.12.7: (go, reason, wt path) - whether this start should move to Windows Terminal, and in words why
+    (not). The same checks run for the double-click hand-off and for 'wt test'."""
+    if not IS_WIN:
+        return False, "not Windows", None
+    if no_wt:
+        return False, "started with --no-wt (or already moved to Windows Terminal once)", None
+    if os.environ.get("DSIZE_CLICK") != "1":
+        return False, "not a double-click start (typed in an open window, or not through dsize.cmd)", None
+    if os.environ.get("WT_SESSION"):
+        return False, "already in Windows Terminal (WT_SESSION is set)", None
+    if load_settings().get("wt") is False:
+        return False, "the 'wt off' setting", None
+    if Theme._conpty():
+        return False, "already in Windows Terminal (Windows 11 default terminal)", None
+    n = console_processes()
+    if not 0 < n <= 2:              # only cmd.exe + python.exe: a console made just for this double-click
+        return False, ("this console window is shared by %d programs (started from another window)" % n if n else
+                       "Windows did not say which programs share this console window"), None
+    wt, how = find_wt()
+    if not wt:
+        return False, WT_ALIAS_HINT, None
+    return True, "Windows Terminal found (%s)" % how, wt
+
+
+WT_START = {"tried": False, "reason": "", "error": ""}       # what the hand-off did for this start, for 'wt test'
+
+
+def _start_wt(wt, argv, cwd=None):
+    """Start Windows Terminal running dsize. '' when started, else the error text. Tries CreateProcess first, then
+    ShellExecute (which also resolves app aliases and App Paths, and works from an Administrator window)."""
+    errors = []
+    import subprocess
+    try:
+        subprocess.Popen(wt_command(argv, wt, cwd), close_fds=True)
+        return ""
+    except Exception as ex:
+        errors.append("start: %s" % ex)
+    try:
+        import ctypes
+        sh = ctypes.windll.shell32
+        sh.ShellExecuteW.restype = ctypes.c_void_p
+        for prog in (wt, "wt.exe"):
+            r = sh.ShellExecuteW(None, "open", prog, wt_args(argv, cwd), cwd or os.getcwd(), 1) or 0
+            if r > 32:
+                return ""
+            errors.append("shell %s: Windows error %d" % (os.path.basename(prog), r))
+    except Exception as ex:
+        errors.append("shell: %s" % ex)
+    return "; ".join(errors)
 
 
 def open_in_terminal(argv, no_wt=False):
     """1.10.3: a double-clicked dsize.cmd / dsize-admin.cmd opens dsize in Windows Terminal (round eyes, smooth
     colour) when it is installed. True when that window was started and this one can close. Anything else - typed
-    in an open cmd/PowerShell window, already in Windows Terminal, no wt.exe, 'wt off', --no-wt - runs right here."""
-    if not IS_WIN or no_wt or os.environ.get("DSIZE_CLICK") != "1" or os.environ.get("WT_SESSION"):
+    in an open cmd/PowerShell window, already in Windows Terminal, no wt.exe, 'wt off', --no-wt - runs right here.
+    1.12.7: finds wt.exe also as an app alias / App Paths entry, falls back to ShellExecute, and remembers why it
+    stayed (wt test)."""
+    go, reason, wt = wt_check(no_wt)
+    WT_START.update(tried=go, reason=reason, error="")
+    if not go:
         return False
-    if load_settings().get("wt") is False or Theme._conpty():
+    err = _start_wt(wt, argv)
+    if err:
+        WT_START.update(reason="Windows Terminal did not start", error=err)
         return False
+    return True
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 1.12.7: 'console' - font, size and colours of the CLASSIC console window, for this window only while dsize runs.
+# Uses the Windows console API (SetCurrentConsoleFontEx, SetConsoleScreenBufferInfoEx). Nothing goes to the registry
+# or the shortcut: the old values come back on quit / 'console reset', and everything is gone when the window closes.
+# Does nothing in Windows Terminal (it has its own settings) or when the output is not a console.
+
+def _rgb(h):
+    """'RRGGBB' -> Windows COLORREF 0x00BBGGRR."""
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return r | (g << 8) | (b << 16)
+
+
+# console colour slots (Windows order): black, blue, green, cyan, red, magenta, yellow, white, then the bright ones
+CAMPBELL = ("0C0C0C", "0037DA", "13A10E", "3A96DD", "C50F1F", "881798", "C19C00", "CCCCCC",
+            "767676", "3B78FF", "16C60C", "61D6D6", "E74856", "B4009E", "F9F1A5", "F2F2F2")
+HICONTRAST = ("000000", "5C9DFF", "3FD94A", "4FE0F0", "FF5C5C", "E07CFF", "FFD75F", "E8E8E8",
+              "A0A0A0", "8AB8FF", "7CFF7C", "8CF6FF", "FF8C8C", "F0A8FF", "FFF08C", "FFFFFF")
+CONSOLE_PRESETS = collections.OrderedDict([
+    ("dark", dict(fonts=("Cascadia Mono", "Consolas", "Lucida Console"), size=None, colours=HICONTRAST,
+                  what="high-contrast dark: pure black, brighter colours, Cascadia Mono or Consolas")),
+    ("reader", dict(fonts=("Consolas", "Cascadia Mono", "Lucida Console"), size=24, colours=HICONTRAST,
+                    what="screen-reader / low-vision friendly: large 24 font, high contrast")),
+    ("campbell", dict(fonts=("Cascadia Mono", "Consolas", "Lucida Console"), size=None, colours=CAMPBELL,
+                      what="Windows Terminal's own default colours and font, in the classic window")),
+    ("large", dict(fonts=(), size=22, colours=None, what="same font and colours, size 22")),
+])
+FONT_TEST = "◔ ◑ ◕ ● ○ ‿ ✓ ↻ █▓░ ╔═╗║╚╝ ▸"     # Dee's eyes and face, the splash's block letters and box lines
+CONSOLE_FONTS_KNOWN = ("Cascadia Mono", "Cascadia Code", "Consolas", "Lucida Console", "Courier New", "MS Gothic",
+                       "NSimSun", "SimSun-ExtB", "Lucida Sans Typewriter", "DejaVu Sans Mono", "Source Code Pro")
+
+
+def font_missing(face, chars=FONT_TEST):
+    """Characters of `chars` that font `face` has no glyph for ([] = it draws them all), or None when Windows
+    can't tell (not Windows, font not installed). GDI glyph lookup: the classic console has no font fallback,
+    so a missing glyph is drawn as a box."""
+    if not IS_WIN:
+        return None
+    chars = "".join(c for c in chars if not c.isspace())
     try:
         import ctypes
-        import subprocess
-        n = ctypes.windll.kernel32.GetConsoleProcessList((ctypes.c_uint32 * 8)(), 8)
-        if not 0 < n <= 2:              # only cmd.exe + python.exe: a console made just for this double-click
+        u, g = ctypes.windll.user32, ctypes.windll.gdi32
+        u.GetDC.restype = ctypes.c_void_p
+        g.CreateFontW.restype = ctypes.c_void_p
+        g.SelectObject.restype = ctypes.c_void_p
+        g.GetGlyphIndicesW.restype = ctypes.c_uint32
+        hdc = u.GetDC(None)
+        if not hdc:
+            return None
+        try:
+            hf = g.CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, ctypes.c_wchar_p(face))
+            if not hf:
+                return None
+            old = g.SelectObject(ctypes.c_void_p(hdc), ctypes.c_void_p(hf))
+            try:
+                buf = ctypes.create_unicode_buffer(64)
+                g.GetTextFaceW(ctypes.c_void_p(hdc), 64, buf)
+                if buf.value.lower() != face.lower():       # Windows substituted another font: not installed
+                    return None
+                idx = (ctypes.c_ushort * len(chars))()
+                n = g.GetGlyphIndicesW(ctypes.c_void_p(hdc), ctypes.c_wchar_p(chars), len(chars), idx, 1)
+                if n == 0xFFFFFFFF:
+                    return None
+                return [c for c, i in zip(chars, idx) if i == 0xFFFF]
+            finally:
+                g.SelectObject(ctypes.c_void_p(hdc), ctypes.c_void_p(old))
+                g.DeleteObject(ctypes.c_void_p(hf))
+        finally:
+            u.ReleaseDC(None, ctypes.c_void_p(hdc))
+    except Exception:
+        return None
+
+
+def fixed_width_fonts():
+    """Names of the installed fixed-width TrueType fonts, known console fonts first."""
+    found = []
+    if IS_WIN:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class LogFont(ctypes.Structure):
+                _fields_ = [("lfHeight", wintypes.LONG), ("lfWidth", wintypes.LONG),
+                            ("lfEscapement", wintypes.LONG), ("lfOrientation", wintypes.LONG),
+                            ("lfWeight", wintypes.LONG), ("lfItalic", wintypes.BYTE), ("lfUnderline", wintypes.BYTE),
+                            ("lfStrikeOut", wintypes.BYTE), ("lfCharSet", wintypes.BYTE),
+                            ("lfOutPrecision", wintypes.BYTE), ("lfClipPrecision", wintypes.BYTE),
+                            ("lfQuality", wintypes.BYTE), ("lfPitchAndFamily", wintypes.BYTE),
+                            ("lfFaceName", wintypes.WCHAR * 32)]
+            names = set()
+
+            def cb(lf, tm, kind, lp):
+                f = lf.contents
+                if f.lfPitchAndFamily & 3 == 1 and kind & 4 and not f.lfFaceName.startswith("@"):
+                    names.add(f.lfFaceName)        # FIXED_PITCH, TRUETYPE_FONTTYPE, not a vertical (@) font
+                return 1
+            proto = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.POINTER(LogFont), ctypes.c_void_p, wintypes.DWORD,
+                                       wintypes.LPARAM)
+            u, g = ctypes.windll.user32, ctypes.windll.gdi32
+            u.GetDC.restype = ctypes.c_void_p
+            hdc = u.GetDC(None)
+            try:
+                lf = LogFont()
+                lf.lfCharSet = 1                     # DEFAULT_CHARSET: every font
+                g.EnumFontFamiliesExW(ctypes.c_void_p(hdc), ctypes.byref(lf), proto(cb), 0, 0)
+            finally:
+                u.ReleaseDC(None, ctypes.c_void_p(hdc))
+            found = sorted(names, key=str.lower)
+        except Exception:
+            found = []
+    known = [f for f in CONSOLE_FONTS_KNOWN if f in found or (not found and font_missing(f) is not None)]
+    return known + [f for f in found if f not in known]
+
+
+class Console:
+    """The classic console window's font and colour table: read, change, put back."""
+    saved = None            # (font, buffer info) before dsize changed anything
+    preset = ""             # what is applied now
+
+    @staticmethod
+    def usable():
+        """'' when this window can be changed, else why not."""
+        if not IS_WIN:
+            return "the console command changes the classic Windows console window only"
+        try:
+            if not sys.stdout.isatty():
+                return "output is not a console window"
+        except Exception:
+            return "output is not a console window"
+        if os.environ.get("WT_SESSION") or Theme._conpty():
+            return "this is Windows Terminal: its own Settings (Ctrl+,) set font and colours"
+        return ""
+
+    @staticmethod
+    def _api():
+        import ctypes
+        from ctypes import wintypes
+
+        class Coord(ctypes.Structure):
+            _fields_ = [("X", wintypes.SHORT), ("Y", wintypes.SHORT)]
+
+        class Rect(ctypes.Structure):
+            _fields_ = [("Left", wintypes.SHORT), ("Top", wintypes.SHORT), ("Right", wintypes.SHORT),
+                        ("Bottom", wintypes.SHORT)]
+
+        class FontInfo(ctypes.Structure):      # CONSOLE_FONT_INFOEX
+            _fields_ = [("cbSize", wintypes.ULONG), ("nFont", wintypes.DWORD), ("X", wintypes.SHORT),
+                        ("Y", wintypes.SHORT), ("FontFamily", wintypes.UINT), ("FontWeight", wintypes.UINT),
+                        ("FaceName", wintypes.WCHAR * 32)]
+
+        class BufInfo(ctypes.Structure):       # CONSOLE_SCREEN_BUFFER_INFOEX
+            _fields_ = [("cbSize", wintypes.ULONG), ("dwSize", Coord), ("dwCursorPosition", Coord),
+                        ("wAttributes", wintypes.WORD), ("srWindow", Rect), ("dwMaximumWindowSize", Coord),
+                        ("wPopupAttributes", wintypes.WORD), ("bFullscreenSupported", wintypes.BOOL),
+                        ("ColorTable", wintypes.DWORD * 16)]
+        k = ctypes.windll.kernel32
+        k.GetStdHandle.restype = ctypes.c_void_p
+        return ctypes, k, ctypes.c_void_p(k.GetStdHandle(-11)), FontInfo, BufInfo
+
+    @classmethod
+    def read(cls):
+        """(font face, size, colour table as 16 COLORREFs) of this window, or None."""
+        try:
+            ctypes, k, h, FontInfo, BufInfo = cls._api()
+            f = FontInfo()
+            f.cbSize = ctypes.sizeof(FontInfo)
+            b = BufInfo()
+            b.cbSize = ctypes.sizeof(BufInfo)
+            if not k.GetCurrentConsoleFontEx(h, False, ctypes.byref(f)) or \
+                    not k.GetConsoleScreenBufferInfoEx(h, ctypes.byref(b)):
+                return None
+            return {"face": f.FaceName, "size": f.Y, "width": f.X, "family": f.FontFamily, "weight": f.FontWeight,
+                    "colours": tuple(b.ColorTable)}
+        except Exception:
+            return None
+
+    @classmethod
+    def _remember(cls):
+        if cls.saved is None:
+            cls.saved = cls.read()
+            if cls.saved is not None:
+                import atexit
+                atexit.register(cls.reset)
+        return cls.saved is not None
+
+    @classmethod
+    def set_font(cls, face=None, size=None):
+        """Change this window's font (face and/or height in pixels). Returns the face Windows actually took."""
+        ctypes, k, h, FontInfo, BufInfo = cls._api()
+        f = FontInfo()
+        f.cbSize = ctypes.sizeof(FontInfo)
+        k.GetCurrentConsoleFontEx(h, False, ctypes.byref(f))
+        if face:
+            f.FaceName = face[:31]
+            f.FontFamily = 54          # FF_MODERN | TMPF_TRUETYPE | TMPF_VECTOR
+            f.FontWeight = 400
+            f.X = 0
+        if size:
+            f.Y = int(size)
+            f.X = 0
+        f.nFont = 0
+        k.SetCurrentConsoleFontEx(h, False, ctypes.byref(f))
+        now = cls.read()
+        return now["face"] if now else ""
+
+    @classmethod
+    def set_colours(cls, table):
+        ctypes, k, h, FontInfo, BufInfo = cls._api()
+        b = BufInfo()
+        b.cbSize = ctypes.sizeof(BufInfo)
+        if not k.GetConsoleScreenBufferInfoEx(h, ctypes.byref(b)):
             return False
-        wt = shutil.which("wt.exe")
-        if not wt:
+        for i, c in enumerate(table[:16]):
+            b.ColorTable[i] = c if isinstance(c, int) else _rgb(c)
+        b.srWindow.Right += 1          # Windows quirk: Get returns the window one smaller than Set expects
+        b.srWindow.Bottom += 1
+        return bool(k.SetConsoleScreenBufferInfoEx(h, ctypes.byref(b)))
+
+    @classmethod
+    def apply(cls, name):
+        """Apply a preset to this window. Returns (ok, message)."""
+        why = cls.usable()
+        if why:
+            return False, why
+        p = CONSOLE_PRESETS.get(name)
+        if not p:
+            return False, "no preset called %s (presets: %s)" % (name, ", ".join(CONSOLE_PRESETS))
+        if not cls._remember():
+            return False, "Windows did not let dsize read this window's font and colours"
+        face = next((f for f in p["fonts"] if font_missing(f) is not None), None)
+        got = cls.set_font(face, p["size"]) if (face or p["size"]) else ""
+        if p["colours"]:
+            cls.set_colours(p["colours"])
+        cls.preset = name
+        note = ""
+        if face and got and got.lower() != face.lower():
+            note = " (the console did not take %s, it kept %s)" % (face, got)
+        return True, "%s applied to this window%s" % (name, note)
+
+    @classmethod
+    def reset(cls):
+        """Put back the font, size and colours this window had before dsize changed them."""
+        s = cls.saved
+        if not s:
             return False
-        subprocess.Popen(wt_command(argv, wt), close_fds=True)
+        try:
+            ctypes, k, h, FontInfo, BufInfo = cls._api()
+            f = FontInfo()
+            f.cbSize = ctypes.sizeof(FontInfo)
+            f.FaceName, f.Y, f.X, f.FontFamily, f.FontWeight = s["face"], s["size"], s["width"], s["family"], \
+                s["weight"]
+            k.SetCurrentConsoleFontEx(h, False, ctypes.byref(f))
+            cls.set_colours(s["colours"])
+        except Exception:
+            return False
+        cls.preset = ""
         return True
+
+
+def start_console(name):
+    """At start: apply the remembered/--console preset in a classic console window; quietly nothing elsewhere."""
+    if not name or name == "off" or Console.usable():
+        return False
+    try:
+        return Console.apply(name)[0]
     except Exception:
         return False
 
@@ -4342,16 +4712,22 @@ rescan drive   the whole drive this folder is on
             print("  This window stays open. Type  quit  here when you have switched.")
 
     def do_wt(self, arg):
-        """wt [on|off]   double-click starts (dsize.cmd, dsize-admin.cmd) open in Windows Terminal when it is
-                 installed (on), or stay in the classic console window (off). Remembered for next time."""
+        """wt [on|off|test|now]   double-click starts (dsize.cmd, dsize-admin.cmd) open in Windows Terminal when it
+                 is installed (on), or stay in the classic console window (off). Remembered for next time.
+                 wt test  shows what dsize found (wt.exe, this start, the setting) and why a double-click stays.
+                 wt now   opens dsize on this folder in a new Windows Terminal window (this one stays open)."""
         a = arg.strip().lower()
+        if a in ("test", "check", "diag"):
+            return self._wt_test()
+        if a in ("now", "open"):
+            return self._wt_now()
         if a in ("on", "yes", "1"):
             want = True
         elif a in ("off", "no", "0"):
             want = False
         else:
             now = load_settings().get("wt", True)
-            print("Windows Terminal for double-click starts: %s. This window: %s.  Use:  wt on   or   wt off"
+            print("Windows Terminal for double-click starts: %s. This window: %s.  Use:  wt on   wt off   wt test"
                   % ("on" if now else "off", "Windows Terminal" if T.wt else "classic console" if IS_WIN else "terminal"))
             return
         save_setting("wt", want)
@@ -4359,6 +4735,173 @@ rescan drive   the whole drive this folder is on
             print("  Double-click starts open in Windows Terminal when it is installed (from the next start).")
         else:
             print("  Double-click starts stay in the classic console window (from the next start).")
+
+    def _wt_test(self):
+        """1.12.7: every check the double-click hand-off makes, in one block to copy into a message."""
+        yn = lambda b: "yes" if b else "no"
+        wt, how = find_wt()
+        st = load_settings().get("wt")
+        rows = [
+            ("dsize", "%s, Python %s" % (VERSION, platform.python_version())),
+            ("wt.exe", "%s  (%s)" % (wt, how) if wt else "not found"),
+            ("setting", "%s  (%s)" % ("off" if st is False else "on", os.path.join(data_dir(), "settings.json"))),
+            ("this window", "Windows Terminal" if T.wt else "classic console" if IS_WIN else "terminal"),
+            ("WT_SESSION", yn(os.environ.get("WT_SESSION"))),
+            ("conpty host", yn(Theme._conpty())),
+            ("double-click", yn(os.environ.get("DSIZE_CLICK") == "1")),
+            ("cmd line", os.environ.get("DSIZE_CMDLINE", "") or "-"),
+            ("programs", str(console_processes())),
+            ("Administrator", yn(is_elevated())),
+        ]
+        if WT_START.get("reason"):
+            rows.append(("this start", ("moved to Windows Terminal" if WT_START.get("tried") and not
+                                         WT_START.get("error") else "stayed here: " + WT_START["reason"])))
+        if WT_START.get("error"):
+            rows.append(("error", WT_START["error"]))
+        print("Windows Terminal check  (copy these lines into a message if double-click still opens cmd)")
+        for k, v in rows:
+            print("  %-14s %s" % (k, v))
+        if not wt and IS_WIN:
+            print("  " + T.mark("warn") + " " + WT_ALIAS_HINT)
+        print("  Try it now:  wt now   (opens dsize here in a new Windows Terminal window)")
+
+    def _wt_now(self):
+        if not IS_WIN:
+            print("Windows Terminal is a Windows program.")
+            return
+        wt, how = find_wt()
+        here = self.cur.path() if getattr(self, "cur", None) is not None else os.getcwd()
+        err = _start_wt(wt or "wt.exe", [here])
+        if err:
+            print("  %s Windows Terminal did not start: %s" % (T.mark("warn"), err))
+            if not wt:
+                print("  " + WT_ALIAS_HINT)
+        else:
+            print("  %s A Windows Terminal window is opening on %s. This window stays open." % (T.mark("done"), here))
+
+    def do_console(self, arg):
+        """console [preset|off|reset|font NAME [size]|size N|fonttest [auto]]   font, size and colours of the classic
+                 cmd/PowerShell window, for this window only while dsize runs (nothing saved to Windows; quit or
+                 console reset puts the old look back). Presets: dark, reader, campbell, large.
+                 console dark   applies it now and at every start (console off stops that).
+                 console fonttest   shows each fixed-width font on this PC and which draw Dee's eyes and boxes.
+                 Does nothing in Windows Terminal (its own Settings do this)."""
+        w = arg.split()
+        a = w[0].lower() if w else ""
+        saved = load_settings().get("console") or "off"
+        why = Console.usable()
+        if not a:
+            print("Console look for the classic window: %s at start.  This window: %s" % (
+                saved, why or self._console_now()))
+            for n, p in CONSOLE_PRESETS.items():
+                print("  %-9s %s" % (n, p["what"]))
+            print("  Use:  console dark   console off   console reset   console font Consolas 20   console fonttest")
+            return
+        if a == "off":
+            save_setting("console", None)
+            back = Console.reset()
+            print("  %s Start-up console look off%s." % (T.mark("done"),
+                                                         ", this window is back to its own look" if back else ""))
+            self._retheme()
+            return
+        if why:
+            print("  " + why + ". Nothing changed.")
+            return
+        if a == "reset":
+            print("  %s %s" % (T.mark("done"), "Font, size and colours are back to what this window had."
+                               if Console.reset() else "Nothing to put back: dsize has not changed this window."))
+            self._retheme()
+            return
+        if a in ("fonttest", "fonts", "font-test"):
+            return self._fonttest(auto=len(w) > 1 and w[1].lower() in ("auto", "a"))
+        if a in ("font", "size"):
+            size = next((int(x) for x in w[1:] if x.isdigit()), None)
+            face = " ".join(x for x in w[1:] if not x.isdigit()) if a == "font" else None
+            if (a == "font" and not face) or (a == "size" and not size) or (size and not 5 <= size <= 72):
+                print("  Use:  console font Consolas 20   or   console size 20   (size 5 to 72)")
+                return
+            if face:
+                face = next((f for f in fixed_width_fonts() if f.lower() == face.lower()), face)
+                if font_missing(face) is None:
+                    print("  %s %s is not installed on this PC (console fonttest lists the ones that are)."
+                          % (T.mark("warn"), face))
+                    return
+            Console._remember()
+            got = Console.set_font(face, size)
+            if face and got.lower() != face.lower():
+                print("  %s The console did not take %s (it kept %s)." % (T.mark("warn"), face, got))
+            else:
+                print("  %s This window now: %s. Only this window, until quit or  console reset." %
+                      (T.mark("done"), self._console_now()))
+            self._retheme()
+            return
+        if a in CONSOLE_PRESETS:
+            ok, msg = Console.apply(a)
+            if ok:
+                save_setting("console", a)
+                msg += "; also at every start (console off stops that)"
+            print("  %s %s." % (T.mark("done" if ok else "warn"), msg))
+            self._retheme()
+            return
+        print("  Unknown: console %s   (presets: %s; or off, reset, font, size, fonttest)" % (
+            a, ", ".join(CONSOLE_PRESETS)))
+
+    def _console_now(self):
+        r = Console.read()
+        if not r:
+            return "font unknown"
+        return "%s %s%s" % (r["face"] or "raster font", T.c("count", str(r["size"])),
+                            ", preset " + Console.preset if Console.preset else "")
+
+    def _retheme(self):
+        """Fonts changed: decide again whether Dee's round eyes can be drawn."""
+        try:
+            T.setup(plain=T.plain, glyphs=load_settings().get("glyphs"), anim=T.animate, tab=T.tab, splash=False,
+                    stream=getattr(T, "stream", None))
+        except Exception:
+            pass
+
+    def _fonttest(self, auto=False):
+        fonts = fixed_width_fonts()
+        if not fonts:
+            print("  Windows did not list any fixed-width fonts.")
+            return
+        Console._remember()
+        before = Console.read() or {}
+        good, part, refused = [], [], []
+        print("Font test: each fixed-width font on this PC in turn. The whole window switches to it: look at the")
+        print("sample line. %s" % ("1.5 seconds each." if auto else "Enter = next font, q = stop."))
+        try:
+            for i, f in enumerate(fonts, 1):
+                got = Console.set_font(f, before.get("size"))
+                miss = font_missing(f)
+                if not got or got.lower() != f.lower():
+                    refused.append(f)
+                    verdict = "the console refused this font"
+                elif miss:
+                    part.append(f)
+                    verdict = "missing " + " ".join(miss)
+                elif miss == []:
+                    good.append(f)
+                    verdict = "draws them all"
+                else:
+                    verdict = "could not check"
+                print("  %s %-22s %s   %s" % (T.num(i, 2), f, FONT_TEST, verdict))
+                if auto:
+                    time.sleep(1.5)
+                elif input("    ").strip().lower() in ("q", "quit", "stop"):
+                    break
+        finally:
+            if before:
+                Console.set_font(before.get("face"), before.get("size"))
+        print("Result (Windows' own glyph check; your eyes on the sample line are the final word):")
+        print("  draws every Dee and box character: %s" % (", ".join(good) or "none"))
+        if part:
+            print("  missing some (boxes): %s" % ", ".join(part))
+        if refused:
+            print("  the classic console won't use: %s" % ", ".join(refused))
+        print("  Font is back to %s. To use one:  console font <name> [size]" % (before.get("face") or "the old one"))
+        self._retheme()
 
     def do_theme(self, arg):
         """theme        show the colours, glyphs and Dee faces this console gets (same as dsize --theme-test)"""
@@ -4420,7 +4963,7 @@ rescan drive   the whole drive this folder is on
 
     # --- 1.12.5: limit for every list (Chokepoint Labs) ---
     LIMIT_REFUSE = ("delete", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
-                    "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme")
+                    "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console")
 
     def _cap(self, n):
         """A command's own row count, or all rows while a limit is in force (the limit then picks them)."""
@@ -7951,7 +8494,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               % (C["b"], C["x"]))
         print("%sLook    %s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"
               % (C["b"], C["x"]))
-        print("          wt [on|off] (double-click opens Windows Terminal) | admin (reopen as Administrator)")
+        print("          wt [on|off|test|now] (double-click opens Windows Terminal) | admin (reopen as Administrator)")
+        print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
         print("          version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
         print("%sScanning is read-only. delete/move always show the list and need a typed confirmation.%s" % (C["d"], C["x"]))
@@ -8711,6 +9255,8 @@ def main():
     look.add_argument("--no-tab", dest="tab", action="store_false", help="turn Tab completion off")
     look.add_argument("--no-wt", action="store_true",
                       help="double-click starts stay in this window instead of Windows Terminal (inside: wt off)")
+    look.add_argument("--console", choices=tuple(CONSOLE_PRESETS) + ("off",),
+                      help="classic cmd window only: font/colour preset while dsize runs (inside: console)")
     ap.add_argument("--from-admin", action="store_true", help=argparse.SUPPRESS)   # started by the admin command
     look.add_argument("--theme-test", action="store_true", help="show colours, glyphs and every Dee state, then exit")
     # DSIZE_OPTIONS keeps look-and-feel flags for double-click starts, e.g.  setx DSIZE_OPTIONS "--plain"
@@ -8718,7 +9264,8 @@ def main():
     a = ap.parse_args(extra + sys.argv[1:])
     if open_in_terminal(sys.argv[1:], a.no_wt):
         return
-    saved = load_settings()        # anim / glyphs / plain chosen inside dsize earlier; flags on the command line win
+    saved = load_settings()
+    start_console(a.console or saved.get("console"))   # 1.12.7: classic window only, put back on quit        # anim / glyphs / plain chosen inside dsize earlier; flags on the command line win
     anim = a.anim if a.anim is not None else True if a.fancy else saved.get("anim")
     T.setup(plain=a.plain or bool(saved.get("plain")),
             glyphs=None if a.glyphs == "auto" else a.glyphs or saved.get("glyphs"),
