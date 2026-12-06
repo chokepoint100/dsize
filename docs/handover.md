@@ -1,9 +1,14 @@
-# dsize – project handover (v1.13.1, 2026-12-06)
+# dsize – project handover (v1.14, 2026-12-06)
 
 **What it is:** a TreeSize-style disk auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.13.1.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.14.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.14 (Recycle Bin viewer, two help levels)
+- Module: `parse_bin_info` ($I v1/v2), `make_bin_info` (tests), `current_sid` (token -> SID string), `bin_folders` (<drive>\$Recycle.Bin\<SID> per local drive), `read_bin` -> BinItem(drive, info, data, orig, size, deleted, is_dir), `empty_bin_drive` (SHEmptyRecycleBinW, flags 7).
+- Browser: `do_bin` (list / restore / delete / flush). Rows are (type, size, deleted, original path) under BIN_DESC; `bin_map` maps (normcase path, deleted) -> BinItem, re-read when missing (goto). Restore = rename $R to the original place (unique_path, makedirs) and remove $I. Generic _pick/_targets/_file_arg/_bare refuse bin rows. Tests fake a bin via `b._bin_test` + `b._bin_folders`.
+- `help` = `_help_basic` (10 lines), `help adv` = the full list.
 
 ## New in 1.13.1 (one colour rule for hints and help)
 - RULE (Chokepoint Labs): all guidance text goes through `T.hint(text)`: command words in their family colour (`CMD_FAMILY`; a phrase with a `CHANGE_WORDS` word is Change), numbers row colour, other words the `explain` element. New commands need a `CMD_FAMILY` entry (test enforces). `help <cmd>` prints docstrings through T.hint; help body lines too. Phrase rules in `Theme.hint` / `_hint_word` docstrings.
@@ -171,7 +176,9 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 - 1.12.2 built 2026-12-06: Chokepoint Labs' three notes from that test (code colour, xtree, dupes group/row colours). Windows test: `docs/windows-retest-1.12.2.md`.
 - 1.13 built 2026-12-06: mem basket (paste/copy/move/delete/trace, mem as input everywhere), collect, bridge/unbridge, mkdir, rename. Windows test: `docs/windows-retest-1.13.md`.
 - 1.13.1 built 2026-12-06: one colour rule for hints/usage/help (`explain` element). Windows test: `docs/windows-retest-1.13.1.md` (with the 1.13 sheet).
-- Next: 1.14 Recycle Bin viewer (view, restore, flush), then reports.
+- 1.13 and 1.13.1 Windows tests: all OK (2026-12-06).
+- 1.14 built 2026-12-06: Recycle Bin viewer (`bin`, restore, delete, flush) + help / help adv. Windows test: `docs/windows-retest-1.14.md`.
+- Next: reports (HTML, treemap), then seal, Hunter.
 
 ## Backlog
 - Next releases: 1.14 Recycle Bin viewer, then reports, seal, Hunter (numbers to be re-decided).

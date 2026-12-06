@@ -2651,3 +2651,111 @@ class TestHelpLevels(Base):
         self.assertLess(len(basic.splitlines()), len(adv.splitlines()))
         self.assertEqual(dsize._ANSI_RE.sub("", self.run_cmd(b, "help advanced")), adv)
         self.assertIn("collect <mem", dsize._ANSI_RE.sub("", self.run_cmd(b, "help collect")))   # help <command> still works
+
+
+# ---------- 1.14: Recycle Bin viewer ----------
+class TestRecycleBin114(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.bin = os.path.join(self.root, "$Recycle.Bin", "S-1-5-21-test")
+        os.makedirs(self.bin)
+        self.now = time.time()
+
+    def binned(self, orig, size=1000, ago=60, folder=False, tag="ABC123"):
+        """Put an item in the fake bin the way Windows does: $R<tag> holds the data, $I<tag> the record."""
+        data = os.path.join(self.bin, "$R" + tag + os.path.splitext(orig)[1])
+        if folder:
+            write(os.path.join(data, "inside.bin"), size)
+        else:
+            write(data, size)
+        with open(os.path.join(self.bin, "$I" + tag + os.path.splitext(orig)[1]), "wb") as f:
+            f.write(dsize.make_bin_info(orig, size, self.now - ago))
+        return data
+
+    def browser(self, root=None):
+        b = Base.browser(self, root)
+        b._bin_test = True
+        b._bin_folders = lambda: [(self.root, self.bin)]
+        return b
+
+    def test_record_formats(self):
+        raw = dsize.make_bin_info("C:\\x\\a.txt", 123, 1700000000)
+        self.assertEqual(dsize.parse_bin_info(raw), ("C:\\x\\a.txt", 123, 1700000000.0))
+        v1 = struct_v1 = b"".join([dsize._st.pack("<qqq", 1, 5, int((1700000000 + 11644473600) * 1e7)),
+                                   "D:\\old.doc".encode("utf-16-le").ljust(520, b"\0")])
+        self.assertEqual(dsize.parse_bin_info(v1)[:2], ("D:\\old.doc", 5))
+        self.assertIsNone(dsize.parse_bin_info(b"junk"))
+
+    def test_list_newest_first_with_filter(self):
+        self.binned(os.path.join(self.root, "a", "old.txt"), ago=9000, tag="A1")
+        self.binned(os.path.join(self.root, "b", "new.txt"), ago=10, tag="B2")
+        write(os.path.join(self.bin, "$RORPHAN.txt"), 10)                       # data without a record: skipped
+        b = self.browser()
+        out = dsize._ANSI_RE.sub("", self.run_cmd(b, "bin"))
+        self.assertLess(out.index("new.txt"), out.index("old.txt"))
+        self.assertIn("2 items", out)
+        self.assertEqual([os.path.basename(r[3]) for r in b.last_rows[1]], ["new.txt", "old.txt"])
+        out = dsize._ANSI_RE.sub("", self.run_cmd(b, "bin old"))
+        self.assertNotIn("new.txt", out)
+        self.assertIn("1 item", out)
+        self.assertIn("Recycle Bin", self.run_cmd(b, "delete 1"))              # normal delete refuses bin rows
+        self.assertIn("bin restore 1", dsize._ANSI_RE.sub("", self.run_cmd(b, "open 1")))
+
+    def test_restore_no_overwrite_and_missing_folder(self):
+        target = os.path.join(self.root, "a", "doc.txt")
+        self.binned(target, size=300, tag="D1")
+        write(target, text="a new file with that name")
+        gone = os.path.join(self.root, "vanished", "photo.jpg")
+        self.binned(gone, size=400, tag="P2")
+        b = self.browser()
+        self.run_cmd(b, "bin")
+        out = self.run_cmd(b, "bin restore all", "n")
+        self.assertIn("Cancelled", out)
+        out = dsize._ANSI_RE.sub("", self.run_cmd(b, "bin restore all", "y"))
+        self.assertIn("2 of 2 restored", out)
+        with open(target) as f:
+            self.assertEqual(f.read(), "a new file with that name")               # never overwritten
+        self.assertEqual(os.path.getsize(os.path.join(self.root, "a", "doc (2).txt")), 300)
+        self.assertTrue(os.path.exists(gone))                                     # folder made again
+        self.assertEqual(os.listdir(self.bin), [])                                # $R and $I both gone
+        self.assertEqual(b.last_rows, (None, []))
+
+    def test_restore_to_folder_and_restore_shortcut(self):
+        self.binned(os.path.join(self.root, "a", "f.bin"), tag="F1", folder=True)
+        b = self.browser()
+        self.run_cmd(b, "bin")
+        dest = os.path.join(self.tmp, "Restored")
+        self.run_cmd(b, "restore 1 to %s" % dest, "y")                            # plain restore after bin list
+        self.assertTrue(os.path.exists(os.path.join(dest, "f.bin", "inside.bin")))
+
+    def test_delete_and_flush_need_phrases(self):
+        self.binned(os.path.join(self.root, "x1.txt"), tag="X1")
+        self.binned(os.path.join(self.root, "x2.txt"), tag="X2", size=2000)
+        self.binned(os.path.join(self.root, "x3.txt"), tag="X3")
+        b = self.browser()
+        self.run_cmd(b, "bin")
+        out = self.run_cmd(b, "bin delete 1", "y")
+        self.assertIn("PERMANENTLY DELETE 1", out)
+        self.assertEqual(len(os.listdir(self.bin)), 6)
+        self.run_cmd(b, "bin")
+        self.run_cmd(b, "bin delete 1", "PERMANENTLY DELETE 1")
+        self.assertEqual(len(os.listdir(self.bin)), 4)
+        out = dsize._ANSI_RE.sub("", self.run_cmd(b, "bin flush", "EMPTY BIN"))
+        self.assertIn("2 items", out)
+        self.assertIn("Cancelled", out)
+        self.assertEqual(len(os.listdir(self.bin)), 4)
+        out = dsize._ANSI_RE.sub("", self.run_cmd(b, "bin flush", "EMPTY BIN 2"))
+        self.assertIn("emptied: 2 items", out)
+        self.assertEqual(os.listdir(self.bin), [])
+        self.assertIn("already empty", self.run_cmd(b, "bin flush"))
+
+    def test_limit_and_help(self):
+        for i in range(5):
+            self.binned(os.path.join(self.root, "f%d.txt" % i), size=100 * (i + 1), ago=i, tag="L%d" % i)
+        b = self.browser()
+        out = dsize._ANSI_RE.sub("", self.run_cmd(b, "bin limit t s 2"))
+        self.assertEqual([os.path.basename(r[3]) for r in b.last_rows[1]], ["f4.txt", "f3.txt"])
+        self.run_cmd(b, "bin restore 1", "y")                                      # the limited numbers
+        self.assertTrue(os.path.exists(os.path.join(self.root, "f4.txt")))
+        self.assertIn("bin restore", dsize._ANSI_RE.sub("", self.run_cmd(b, "help")))
+        self.assertIn("bin flush [C:]", dsize._ANSI_RE.sub("", self.run_cmd(b, "help adv")))
