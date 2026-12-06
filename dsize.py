@@ -287,7 +287,7 @@ HINT_SWITCHES = set((
     " groups t b s a d n f p system files deep levels last set preview load save reset families symlink hardlink"
     " junction shortcut auto quick full history test now exact near clean apps min unicode ascii dark reader campbell"
     " large font size fonttest md5 sha1 sha256 name video audio image pdf word excel ppt text with details contains"
-    " drive by path go folder where").split())
+    " drive by path go folder where adv advanced").split())
 CHANGE_WORDS = set("move delete paste copy clean".split())     # these make a mem/dupes phrase 'change'
 HINT_STARTERS = set("| or then next: use: now: try: e.g. e.g.: type with also basket: example: examples:".split())
 
@@ -10393,8 +10393,12 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
 
     do_exit = do_q = do_quit
 
+    HELP_ADV = ("adv", "advanced", "all", "full", "more")
+
     def do_help(self, arg):
-        if arg:
+        """help | help adv | help <command>   the common commands | every command in detail | one command"""
+        adv = arg.strip().lower() in self.HELP_ADV
+        if arg and not adv:
             # 1.13.1: help <command> follows the same colour rule as every hint (T.hint)
             name = arg.strip().split()[0].lower()
             fn = getattr(self, "help_" + name, None)
@@ -10418,7 +10422,9 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
                 if word in fam:
                     line = T.code(fam[word]) + line[len(C["b"]):]
             builtins.print(T.hint(line))
-        builtins.print("dsize %s - TreeSize-style disk auditor" % VERSION)
+        if not adv:
+            return self._help_basic(print)
+        builtins.print("dsize %s - TreeSize-style disk auditor - every command (help for the short list)" % VERSION)
         print("%sDrives  %s  drives | drive <#|letter|path> [--rescan] | or type a path on its own:  f:\\   D:\\Photos"
               % (C["b"], C["x"]))
         print("%sRescan  %s  rescan (this folder and below; same as refresh) | rescan all | rescan drive" % (C["b"], C["x"]))
@@ -10469,6 +10475,21 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
         print("Scanning is read-only. delete/move always show the list and need a typed confirmation.")
+
+    def _help_basic(self, print):
+        """Chokepoint Labs: plain help shows only the everyday commands and controls; help adv shows them all."""
+        b, x = C["b"], C["x"]
+        builtins.print("dsize %s - TreeSize-style disk auditor - the common commands" % VERSION)
+        print("%sDrives  %s  drives | drive <#|letter> | or type a path on its own:  D:\\Photos" % (b, x))
+        print("%sNavigate%s  ls | cd <#|name> | 3 or .. on its own | up | home | tree | rescan" % (b, x))
+        print("%sAnalyse %s  top [n] | old [2y] | find <pattern>" % (b, x))
+        print("%sClean   %s  dupes | empty | inactive <12m|2y>" % (b, x))
+        print("%sOpen    %s  open <#> | show <#>   (from any numbered list)" % (b, x))
+        print("%sMemory  %s  mem | mem add <#s> | mem paste | mem trace" % (b, x))
+        print("%sChange  %s  delete <#s> | move <#s> | restore | rename <#> <new name> | mkdir <name>" % (b, x))
+        print("%sGo back %s  goto <code>   (the code in the prompt)" % (b, x))
+        print("%sSettings%s  anim [on|off] | plain [on|off] | colours | quit" % (b, x))
+        print("More: help adv  (every command, with all options) | help <command>  (one command in detail, e.g.  help collect)")
 
 
 VERSION_WORDS = ("version", "--version", "-v", "dsize --version", "dsize -v", "dsize version",

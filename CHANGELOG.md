@@ -6,6 +6,14 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+Ships with the next release (1.13.2 or 1.14).
+
+### Changed
+- **Two help levels (Chokepoint Labs).** Plain `help` now shows only the everyday commands and controls on 10 short lines: drives, navigate, analyse, clean, open, memory, change, go back and settings. The last line points to `help adv`. **`help adv`** (also `help advanced`, `help all`) shows the complete list with every option, which is what `help` showed before. `help <command>` is unchanged. Both levels follow the 1.13.1 colour rule.
+
+### Notes
+- Tests: plain help is shorter, names `help adv` and leaves out advanced commands such as bridge and console. `help adv` has them all. `help collect` still works. The tests that read the full list now use `help adv`. 169 tests pass on Linux (Python 3.11, 3.13).
+
 ## [1.13.1] - 2026-12-06
 
 Chokepoint Labs' request during the 1.13 test: "the helping instruction should follow the color coding accordingly between switches/commands and general explanatory words ... this should be standard application throughout the app". His screenshot of `mem trace` showed the "Next:" line almost all grey, with only the numbers coloured. Built on 1.13.
