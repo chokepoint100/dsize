@@ -1786,3 +1786,39 @@ class TestColours1122(Base):
             self.assertEqual(t.size("1.0 MB"), "1.0 MB    ")
         finally:
             t.color, t.vt = saved
+
+
+# ---------- 1.12.3: mem list is the current list; mem cd ----------
+class TestMemCd(Base):
+    def test_mem_list_numbers_and_cd(self):
+        b = self.browser()
+        self.run_cmd(b, "mem add \"%s\"" % self.big1)
+        self.run_cmd(b, "cd b")
+        self.run_cmd(b, "ls files")                     # another list on screen first (Chokepoint Labs' case)
+        out = self.run_cmd(b, "mem")
+        self.assertIn("big1.bin", out)
+        self.assertEqual(b.last_rows[0], dsize.Browser.MEM_DESC)
+        self.assertIsNotNone(b.view_code)
+        code = b.view_code
+        shown = []
+        with mock.patch.object(dsize, "launch", lambda p: shown.append(p)), \
+                mock.patch.object(dsize, "show_in_explorer", lambda p: shown.append(p), create=True):
+            self.run_cmd(b, "open 1")
+        self.assertEqual(os.path.normcase(shown[0]), os.path.normcase(self.big1))
+        self.run_cmd(b, "1")                            # a bare number goes to the file's folder
+        self.assertEqual(b.cur.name, "a")
+        self.run_cmd(b, "home")
+        self.run_cmd(b, "goto " + code)                 # the mem view again, numbers working
+        self.run_cmd(b, "cd 1")
+        self.assertEqual(b.cur.name, "a")
+        self.run_cmd(b, "home")
+        out = self.run_cmd(b, "mem cd 1")
+        self.assertEqual(b.cur.name, "a")
+        self.assertIn("big1.bin", out)
+        self.run_cmd(b, "home")
+        self.run_cmd(b, "mem 1")
+        self.assertEqual(b.cur.name, "a")
+        self.assertIn("1-1", self.run_cmd(b, "mem cd 5"))
+        os.remove(self.big1)
+        shutil.rmtree(os.path.join(self.root, "a"))
+        self.assertIn("is gone", self.run_cmd(b, "mem cd 1"))

@@ -1,4 +1,4 @@
-dsize 1.12.2 - portable disk auditor for Windows
+dsize 1.12.3 - portable disk auditor for Windows
 ================================================
 
 No install needed. Python 3.11 is included in the "python" folder.
@@ -101,6 +101,8 @@ Inside dsize type  help . Main commands:
   match "C:\x\a.mp4"     ... any file by path
   mem add 1 3 5-7        remember files (from any list, or by path) - kept between sessions
   mem                    show remembered files       mem remove 2  /  mem clear
+  mem cd 1               go to the folder of remembered file 1 (after mem:
+                         1 or cd 1 does the same; open 1 / show 1 / hash 1 work)
   mem check              look for copies of ALL remembered files in the folder you are in
   mem check in all       ... in the whole scan (or: in 3, in D:\Backup)
   cd 1,1,3               dive several levels at once (#1, then #1 inside it, then #3)

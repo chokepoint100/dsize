@@ -6,6 +6,20 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.12.3] - 2026-12-06
+
+Two things Chokepoint Labs found while testing 1.12.2. Built on 1.12.2.
+
+### Added
+- **`mem cd <#>`** goes, inside dsize, to the folder that holds remembered file # (Chokepoint Labs: "need option to cd (in app) to the location of mem, now it only show or open externally"). After the `mem` list, `cd 1` or just `1` does the same, and so does `mem 1`. The folder is opened like a path typed at the prompt: inside the current scan it is a cd, in another scan of this session it switches to it, otherwise it offers to scan it. dsize then names the file, and `ls files` lists it. If the file is gone it says so (and still goes to the folder); if the folder is gone it says so and suggests `mem check`.
+
+### Fixed
+- **The `mem` list was not the current list.** In Chokepoint Labs' paste, `mem` listed one file, then `show 1` showed `dsize.py` from the list before, and `1` said "the last list is not a folder list". The mem list is now the current numbered list: `open 1`, `show 1`, `hash 1`, `print`, `cd 1` and a bare `1` act on the remembered files, it gets a view code in the prompt, and `goto` brings it back. A "Next:" line under it names these. (`move`/`delete` on it work on the original files, with the usual typed confirmation, as from any file list; `mem remove` only forgets.)
+
+### Notes
+- The bigger mem basket (copy, move, collect, trace back) stays planned for 1.13.
+- Tested on Linux with Python 3.9, 3.11, 3.12 and 3.13: 118 tests pass (4 skipped). New test: after another list, `mem` becomes the current list with a view code; `open 1` opens the remembered file; `1`, `cd 1` (after `goto` back to the mem view), `mem cd 1` and `mem 1` go to its folder; a wrong number and a deleted folder give clear messages.
+
 ## [1.12.2] - 2026-12-06
 
 Chokepoint Labs' three notes from the 1.12.1 Windows test, plus his follow-up asking for number colours across the whole app (every 1.12.1 line was OK, results in `docs/windows-retest-1.12.1-results.md`). Built on 1.12.1.
