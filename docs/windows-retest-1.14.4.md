@@ -9,7 +9,7 @@ Use the same `D:\dsize-test` as before. Make sure it has a few files in sub-fold
 - [ ] One at a time works as before: `mem add D:\dsize-test\Old\notes.txt` says "1 added".
 - [ ] `mem add D:\dsize-test\Old\empty.txt` is added (empty files used to be refused). Adding it again says "already in memory".
 - [ ] `mem add D:\dsize-test\nope.txt D:\dsize-test\Old\notes.txt` says "skipped (not found)" for nope.txt, and notes.txt says "already in memory".
-- [ ] `ls`, then `mem add 1, D:\dsize-test\Work`: both the listed folder and Work are added.
+- [ ] `ls`, then `mem add 1, D:\dsize-test\Work`: the folder listed as 1 and Work are both added. If 1 is Work itself, the second one says "already in memory".
 - [ ] `mem check in all` runs. It says how many folders or empty files it left out.
 
 ## 2. Percentages in the scan summary (1.14.2)
