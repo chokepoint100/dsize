@@ -39,6 +39,11 @@ def write(path, size=0, text=None):
     return path
 
 
+def slurp(path, mode="r"):
+    with open(path, mode, **({} if "b" in mode else {"encoding": "utf-8"})) as f:
+        return f.read()
+
+
 def age(path, seconds):
     """Make a file look older, so a later change is clearly newer than the scan."""
     t = time.time() - seconds
@@ -3240,3 +3245,466 @@ class TestWhoUses1147(Base):
         self.assertIsNotNone(dsize.end_refusal({"pid": 4, "name": "System"}))
         self.assertIsNotNone(dsize.end_refusal({"pid": 900, "name": "", "exe": "C:\\Windows\\System32\\csrss.exe"}))
         self.assertIsNone(dsize.end_refusal({"pid": 900, "name": "Word", "exe": "C:\\x\\WINWORD.EXE"}))
+
+
+# ---------------- 1.15: seal / unseal (.dee) ----------------
+class TestSeal115(Base):
+    PW = "correct horse battery staple"
+
+    def setUp(self):
+        Base.setUp(self)
+        self.p2 = [mock.patch.object(dsize, "DEE_LOGN", 10), mock.patch.object(dsize, "DEE_CHUNK", 4096)]
+        for p in self.p2:
+            p.start()
+        self.src = os.path.join(self.tmp, "src")
+        write(os.path.join(self.src, "a.txt"), text="hello " * 500)
+        write(os.path.join(self.src, "sub", "b.bin"), 3 * 4096 + 17)
+        write(os.path.join(self.src, "sub", "ünïcødé ✓.txt"), text="names")
+        write(os.path.join(self.src, "empty.txt"), 0)
+        self.out_dir = os.path.join(self.tmp, "out")
+        os.makedirs(self.out_dir)
+
+    def tearDown(self):
+        for p in self.p2:
+            p.stop()
+        Base.tearDown(self)
+
+    def seal(self, items, name="x.dee", pw=None, compress=None):
+        entries, links, bad = dsize.seal_plan(items)
+        out = os.path.join(self.out_dir, name)
+        shas = dsize.seal_write(out, entries, pw or self.PW, compress=compress)
+        return out, shas
+
+    def nothing_written(self):
+        left = [n for n in os.listdir(self.out_dir) if not n.endswith(".dee")]
+        self.assertEqual(left, [])
+
+    def test_round_trip_sizes(self):
+        for size in (0, 1, 4095, 4096, 4097, 3 * 4096):
+            for compress in (True, False):
+                f = write(os.path.join(self.tmp, "s", "f%d.bin" % size), 0)
+                with open(f, "wb") as fh:
+                    fh.write(os.urandom(size))
+                out, shas = self.seal([("file", f)], "s%d_%d.dee" % (size, compress), compress=compress)
+                self.assertIsNone(dsize.seal_check(out, self.PW, shas))
+                dest = os.path.join(self.tmp, "u%d_%d" % (size, compress))
+                os.makedirs(dest)
+                res = dsize.unseal_read(out, self.PW, dest)
+                got = os.path.join(res["dest"], os.path.basename(f))
+                with open(got, "rb") as a, open(f, "rb") as b:
+                    self.assertEqual(a.read(), b.read())
+
+    def test_folder_unicode_and_many_files(self):
+        for i in range(60):
+            write(os.path.join(self.src, "many", "f%02d.txt" % i), text="x" * i)
+        out, shas = self.seal([("folder", self.src), ("file", self.big1)])
+        res = dsize.unseal_read(out, self.PW, self.out_dir)
+        self.assertEqual(os.path.basename(res["dest"]), "x_unsealed")
+        self.assertTrue(os.path.isfile(os.path.join(res["dest"], "src", "sub", "ünïcødé ✓.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(res["dest"], "src", "empty.txt")))
+        self.assertEqual(os.path.getsize(os.path.join(res["dest"], "big1.bin")), 12 * MB)
+        self.assertEqual(len(res["files"]), 65)
+        self.assertEqual(res["index"]["files"], 65)
+        res2 = dsize.unseal_read(out, self.PW, self.out_dir)        # never overwrites: a second folder
+        self.assertEqual(os.path.basename(res2["dest"]), "x_unsealed (2)")
+
+    def test_nfc_nfd_passphrase(self):
+        import unicodedata
+        pw = "café crème brûlée"
+        out, shas = self.seal([("file", self.big2)], pw=unicodedata.normalize("NFC", pw))
+        res = dsize.unseal_read(out, unicodedata.normalize("NFD", pw), self.out_dir, list_only=True)
+        self.assertEqual(len(res["files"]), 1)
+
+    def test_wrong_passphrase_writes_nothing(self):
+        out, shas = self.seal([("folder", self.src)])
+        with self.assertRaises(dsize.DeeWrongPass):
+            dsize.unseal_read(out, "not the passphrase", self.out_dir)
+        self.nothing_written()
+
+    def damaged(self, out, change):
+        data = bytearray(slurp(out, "rb"))
+        data = change(data)
+        bad = out + ".bad.dee"
+        with open(bad, "wb") as f:
+            f.write(bytes(data))
+        with self.assertRaises(dsize.DeeError):
+            dsize.unseal_read(bad, self.PW, self.out_dir)
+        self.nothing_written()
+        return bad
+
+    def test_tampering_fails_cleanly(self):
+        write(os.path.join(self.src, "rnd.bin"), 0)
+        with open(os.path.join(self.src, "rnd.bin"), "wb") as f:
+            f.write(os.urandom(5 * 4096))
+        out, shas = self.seal([("folder", self.src)], compress=False)
+        H, C, Tg = dsize.DEE_HEAD_LEN, 4096, dsize.DEE_TAG
+        n = (os.path.getsize(out) - H) // (C + Tg)
+        self.assertGreaterEqual(n, 4)
+
+        def flip(pos):
+            def f(d):
+                d[pos] ^= 1
+                return d
+            return f
+        self.damaged(out, flip(20))                                 # salt in the header
+        self.damaged(out, flip(8))                                  # settings in the header
+        self.damaged(out, flip(H + 2 * (C + Tg) + 100))             # a middle chunk
+        self.damaged(out, flip(H + C + 5))                          # a tag
+        self.damaged(out, flip(os.path.getsize(out) - 40))   # the last chunk
+        self.damaged(out, lambda d: d[:H + 2 * (C + Tg)])           # cut at a chunk boundary
+        self.damaged(out, lambda d: d[:-7])                         # cut inside
+        self.damaged(out, lambda d: d + b"\0" * 50)                 # bytes appended
+
+        def swap(d):
+            a, b = H, H + (C + Tg)
+            return d[:a] + d[b:b + C + Tg] + d[a:b] + d[b + C + Tg:]
+        self.damaged(out, swap)                                     # two chunks swapped
+        with self.assertRaises(dsize.DeeError):                    # not a .dee at all
+            dsize.unseal_read(self.big1, self.PW, self.out_dir)
+
+    def test_crafted_names_are_refused(self):
+        import tarfile
+        out = os.path.join(self.out_dir, "evil.dee")
+        shas = {}
+        with open(out, "wb") as raw:
+            w = dsize.DeeWriter(raw, self.PW)
+            tar = tarfile.open(fileobj=w, mode="w|", format=tarfile.PAX_FORMAT)
+            for name in ("../escape.txt", "/abs.txt", "C:/drive.txt", "ok/../../up.txt", "fine.txt"):
+                ti = tarfile.TarInfo(name)
+                ti.size = 2
+                tar.addfile(ti, io.BytesIO(b"hi"))
+                shas[name] = dsize.hashlib.sha256(b"hi").hexdigest()
+            ln = tarfile.TarInfo("link")
+            ln.type, ln.linkname = tarfile.SYMTYPE, "/etc/passwd"
+            tar.addfile(ln)
+            man = dsize.json.dumps({"format": 1, "sha256": {"fine.txt": shas["fine.txt"]}}).encode()
+            ti = tarfile.TarInfo(dsize.DEE_MANIFEST)
+            ti.size = len(man)
+            tar.addfile(ti, io.BytesIO(man))
+            tar.close()
+            w.close()
+        res = dsize.unseal_read(out, self.PW, self.out_dir)
+        self.assertEqual(sorted(os.listdir(res["dest"])), ["fine.txt"])
+        self.assertEqual(len(res["refused"]), 5)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "escape.txt")))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "up.txt")))
+
+    def test_fixed_vector_still_opens(self):
+        fx = os.path.join(HERE, "fixtures", "dee", "v1-sample.dee")
+        res = dsize.unseal_read(fx, "dsize test vector one", self.out_dir)
+        with open(os.path.join(res["dest"], "sample", "hello.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "Hello from dsize 1.15 - Dee says hi.\n")
+        with open(fx, "rb") as f:
+            info, _ = dsize.read_dee_header(f)
+        self.assertEqual((info["version"], info["logn"], info["chunk"]), (1, 17, 1 << 20))
+
+    def secrets(self, *answers):
+        it = iter(answers)
+        return mock.patch.object(dsize, "ask_secret", lambda prompt="": next(it, ""))
+
+    def test_commands_seal_unseal(self):
+        b = self.browser(self.src)
+        with self.secrets(self.PW, self.PW):
+            out = self.run_cmd(b, 'seal "%s" to "%s"' % (self.src, os.path.join(self.out_dir, "trip")), "y")
+        self.assertIn("NO passphrase recovery", out)
+        self.assertIn("sealed and checked", out)
+        dee = os.path.join(self.out_dir, "trip.dee")
+        self.assertTrue(os.path.isfile(dee))
+        self.assertIn("dsize .dee version 1", self.run_cmd(b, 'seal info "%s"' % dee))
+        self.assertNotIn("a.txt", self.run_cmd(b, 'seal info "%s"' % dee))
+        with self.secrets("wrong passphrase!", self.PW):
+            out = self.run_cmd(b, 'unseal "%s" list' % dee)
+        self.assertIn("Wrong passphrase", out)
+        self.assertIn("every piece checks out", out)
+        self.assertIn("a.txt", out)
+        dest = os.path.join(self.tmp, "work")
+        with self.secrets(self.PW):
+            out = self.run_cmd(b, 'unseal "%s" to "%s"' % (dee, dest))
+        self.assertIn("unsealed", out)
+        self.assertTrue(os.path.isfile(os.path.join(dest, "trip_unsealed", "src", "a.txt")))
+        self.assertTrue(b.last_rows[1])
+        self.assertEqual(dsize.CMD_FAMILY["seal"], "change")
+        self.assertEqual(dsize.CMD_FAMILY["unseal"], "change")
+
+    def test_seal_passphrase_rules_and_cancel(self):
+        b = self.browser(self.src)
+        with self.secrets("short", "long enough pass", "different pass!"):
+            out = self.run_cmd(b, 'seal "%s"' % os.path.join(self.src, "a.txt"), "y")
+        self.assertIn("at least 10 characters", out)
+        self.assertIn("do not match", out)
+        self.assertFalse(os.path.exists(os.path.join(self.src, "a.txt.dee")))
+        out = self.run_cmd(b, 'seal "%s"' % os.path.join(self.src, "a.txt"), "n")
+        self.assertIn("nothing was changed", out)
+        out = self.run_cmd(b, 'seal "%s" to "%s"' % (self.src, os.path.join(self.src, "inside")), "y")
+        self.assertIn("would land inside", out)
+
+    def test_seal_single_next_to_it_and_remove(self):
+        b = self.browser(self.src)
+        f = os.path.join(self.src, "a.txt")
+        self.run_cmd(b, "ls files")
+        n = self.top_index(b, f)
+        with self.secrets(self.PW, self.PW):
+            out = self.run_cmd(b, "seal %d remove" % n, "y", "PERMANENTLY DELETE 1")
+        self.assertTrue(os.path.isfile(f + ".dee"))
+        self.assertIn("secure wipe", out)
+        self.assertFalse(os.path.exists(f))              # the original went after the checked seal
+
+    def test_names_and_help(self):
+        self.assertIn("seal", self.run_cmd(self.browser(), "help seal"))
+        self.assertIn("unseal", self.run_cmd(self.browser(), "help adv"))
+        self.assertIsNotNone(dsize.pass_problem("aaaaaaaaaaaa"))
+        self.assertIsNone(dsize.pass_problem("four random words here"))
+
+
+# ---------------- 1.15: reports, treemap, snapshots, compare ----------------
+class TestReports115(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.p4 = mock.patch.dict(sys.modules, {"dsize": dsize})     # snapshots pickle the scan like the cache
+        self.p4.start()
+
+    def tearDown(self):
+        self.p4.stop()
+        Base.tearDown(self)
+
+    def test_export_html_report(self):
+        evil = write(os.path.join(self.root, "<b>x&y<i>", "<script>alert(1)<img src=x>.bin"), 11 * MB)
+        b = self.browser()
+        out = self.run_cmd(b, "export html")
+        self.assertIn("report saved", out)
+        files = glob.glob(os.path.join(self.docs, "dsize_reports", "report_*.html"))
+        self.assertEqual(len(files), 1)
+        page = slurp(files[0])
+        self.assertIn("<!DOCTYPE html>", page)
+        self.assertIn("id=\"tm-data\"", page)
+        self.assertIn("Chokepoint Labs", page)
+        self.assertNotIn("<img src=x>", page)             # names are escaped everywhere
+        self.assertNotIn("<script>alert", page)
+        self.assertIn("&lt;b&gt;x&amp;y&lt;i&gt;", page)
+        data = re.search(r'id="tm-data">(.*?)</script>', page, re.S).group(1)
+        tree = dsize.json.loads(data)
+        self.assertEqual(tree["s"], b.top_node.size)
+        names = [c["n"] for c in tree["c"]]
+        self.assertIn("a", names)
+        self.assertIn("<b>x&y<i>", names)
+        self.assertNotIn("http", page)                    # self-contained: nothing loaded from the internet
+        self.assertIn("export html", self.run_cmd(b, "export"))      # plain export stays CSV, hints html
+        self.assertTrue(glob.glob(os.path.join(self.docs, "dsize_reports", "export_*.csv")))
+        self.assertTrue(os.path.isfile(evil))
+
+    def test_tree_data_cap(self):
+        for i in range(120):
+            write(os.path.join(self.root, "many", "d%03d" % i, "f.bin"), 1000 + i)
+        sc = dsize.Scanner(self.root, quiet=True)
+        node = sc.scan()
+
+        def count(t):
+            return 1 + sum(count(c) for c in t.get("c", []))
+        self.assertLessEqual(count(dsize.tree_data(node, sc.big, cap=50, share=0)), 52)
+        t = dsize.tree_data(node, sc.big)
+        self.assertEqual(sum(c["s"] for c in t["c"]), node.size)     # children add up (small ones folded)
+
+    def test_snap_save_list_compare_delete(self):
+        b = self.browser()
+        out = self.run_cmd(b, "snap save before")
+        self.assertIn('snapshot "before" saved', out)
+        self.assertIn("already a snapshot", self.run_cmd(b, "snap save before"))
+        self.assertIn("auto-", self.run_cmd(b, "snap save auto-x"))
+        write(os.path.join(self.root, "a", "new.bin"), 15 * MB)
+        os.remove(self.big2)
+        b2 = self.browser()
+        out = self.run_cmd(b2, "snap")
+        self.assertIn("before", out)
+        out = self.run_cmd(b2, "compare before")
+        self.assertIn("New big files (1", out)
+        self.assertIn("new.bin", out)
+        self.assertIn("Big files that are gone (1", out)
+        self.assertIn("shrank", out)
+        self.assertEqual(b2.last_rows[0], "compare in %s" % b2.cur.path())
+        out = self.run_cmd(b2, "compare 1 html")
+        self.assertIn("report saved", out)
+        page = glob.glob(os.path.join(self.docs, "dsize_reports", "compare_*.html"))
+        self.assertEqual(len(page), 1)
+        self.assertIn("new.bin", slurp(page[0]))
+        self.run_cmd(b2, "snap save after")
+        out = self.run_cmd(b2, 'compare before after')
+        self.assertIn("new.bin", out)
+        self.assertIn("No snapshot called nope", self.run_cmd(b2, "compare nope"))
+        self.assertIn("deleted", self.run_cmd(b2, "snap delete before", "y"))
+        self.assertNotIn("before", self.run_cmd(b2, "snap"))
+
+    def test_auto_snapshot_once_a_day(self):
+        sc = dsize.Scanner(self.root, quiet=True)
+        node = sc.scan()
+        cp = os.path.join(self.data, "c.pkl")
+        dsize.save_cache(cp, node, sc)
+        autos = [s for s in dsize.snap_all(sc.root) if s["auto"]]
+        self.assertEqual(len(autos), 1)
+        t0 = os.path.getmtime(dsize.snap_files(autos[0]["tag"], autos[0]["name"])[0])
+        dsize.save_cache(cp, node, sc)                      # a second full scan the same day keeps the first
+        self.assertEqual(os.path.getmtime(dsize.snap_files(autos[0]["tag"], autos[0]["name"])[0]), t0)
+        b = self.browser()
+        self.run_cmd(b, "snap auto off")
+        self.assertEqual(dsize.load_settings().get("snap_auto"), "off")
+        for p in dsize.snap_files(autos[0]["tag"], autos[0]["name"]):
+            os.remove(p)
+        dsize.save_cache(cp, node, sc)
+        self.assertEqual(dsize.snap_all(sc.root), [])
+
+    def test_families(self):
+        for c in ("snap", "compare", "export"):
+            self.assertEqual(dsize.CMD_FAMILY[c], "tools")
+
+
+# ---------------- 1.15: Hunter ----------------
+class TestHunt115(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.app = os.path.join(self.tmp, "app")
+        os.makedirs(self.app)
+        self.p3 = [mock.patch.object(dsize, "app_dir", lambda: self.app),
+                   mock.patch.object(dsize, "interactive", lambda: True)]
+        for p in self.p3:
+            p.start()
+        self.home = os.path.join(self.tmp, "home")
+        write(os.path.join(self.home, "Docs", "tax 2023.pdf"), text="%PDF-1.4 fake")
+        write(os.path.join(self.home, "Docs", "invoice-77.txt"), text="Invoice for 2023 services")
+        write(os.path.join(self.home, "Docs", "holiday.txt"), text="tax free beach")
+        write(os.path.join(self.home, "Other", "Tax notes.txt"), text="old notes from 2019")
+        write(os.path.join(self.home, "node_modules", "tax.txt"), text="tax")
+
+    def tearDown(self):
+        for p in self.p3:
+            p.stop()
+        Base.tearDown(self)
+
+    def profile(self, **kw):
+        prof = {"name": "Tax papers", "search": [self.home], "name_contains": ["tax", "invoice"],
+                "destination": os.path.join(self.tmp, "results"), "exclude": ["node_modules"]}
+        prof.update(kw)
+        d = os.path.join(self.app, "hunts")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "tax-papers.json")
+        with open(p, "w", encoding="utf-8") as f:
+            dsize.json.dump(prof, f)
+        return p
+
+    def test_new_list_show(self):
+        b = self.browser()
+        out = self.run_cmd(b, "hunt new Tax papers")
+        self.assertIn("made", out)
+        p = os.path.join(self.app, "hunts", "tax-papers.json")
+        self.assertTrue(os.path.isfile(p))
+        prof, notes = dsize.hunt_load(p)
+        self.assertEqual(prof["action"], "copy")
+        self.assertIn("Tax papers", self.run_cmd(b, "hunt"))
+        out = self.run_cmd(b, "hunt show tax-papers")
+        self.assertIn("COPY", out)
+        self.assertIn("Searching", out)
+
+    def test_run_copies_tree_and_report(self):
+        self.profile()
+        b = self.browser()
+        out = self.run_cmd(b, "hunt tax papers", "")
+        self.assertIn("3 files copied", out)
+        runs = glob.glob(os.path.join(self.tmp, "results", "tax-papers_*"))
+        self.assertEqual(len(runs), 1)
+        rep = os.path.join(runs[0], "hunt_report.html")
+        page = slurp(rep)
+        self.assertIn("tax 2023.pdf", page)
+        self.assertIn("visible window", page)
+        copied = [os.path.relpath(os.path.join(r, f), runs[0]) for r, _, fs in os.walk(runs[0]) for f in fs
+                  if f != "hunt_report.html"]
+        self.assertEqual(len(copied), 3)
+        self.assertTrue(any(c.endswith(os.path.join("Docs", "tax 2023.pdf")) for c in copied))
+        self.assertFalse(any("node_modules" in c for c in copied))
+        self.assertTrue(os.path.isfile(os.path.join(self.home, "Docs", "tax 2023.pdf")))    # originals stay
+        self.assertEqual(len(b.last_rows[1]), 3)
+        self.assertTrue(glob.glob(os.path.join(dsize.data_dir(), "hunt_*.csv")))
+
+    def test_filters_text_types_dates(self):
+        self.profile(name_contains=[], text_contains=["2023"], types=["text"])
+        prof, _ = dsize.hunt_load(os.path.join(self.app, "hunts", "tax-papers.json"))
+        m, st = dsize.hunt_search(prof)
+        self.assertEqual([os.path.basename(x[2]) for x in m], ["invoice-77.txt"])
+        self.profile(types=["pdf"], modified={"before": "2000-01-01"})
+        prof, _ = dsize.hunt_load(os.path.join(self.app, "hunts", "tax-papers.json"))
+        self.assertEqual(dsize.hunt_search(prof)[0], [])
+        self.profile(types=[".pdf"], size={"min": "1KB"})
+        prof, _ = dsize.hunt_load(os.path.join(self.app, "hunts", "tax-papers.json"))
+        self.assertEqual(dsize.hunt_search(prof)[0], [])
+
+    def test_cancel_and_not_interactive(self):
+        self.profile()
+        b = self.browser()
+        out = self.run_cmd(b, "hunt tax-papers", "n")
+        self.assertIn("Cancelled", out)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "results")))
+        with mock.patch.object(dsize, "interactive", lambda: False):
+            out = self.run_cmd(b, "hunt tax-papers")
+        self.assertIn("visible window", out)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "results")))
+
+    def test_boundary_fields_refused(self):
+        for key in ("silent", "hidden_window", "autorun", "run_on_usb_insert", "schedule", "no_report"):
+            p = self.profile(**{key: True})
+            with self.assertRaises(ValueError) as cm:
+                dsize.hunt_load(p)
+            self.assertIn("visibly", str(cm.exception))
+        p = self.profile(name_contains=[])
+        with self.assertRaises(ValueError):
+            dsize.hunt_load(p)                     # no filter would copy everything
+        p = self.profile(action="delete")
+        with self.assertRaises(ValueError):
+            dsize.hunt_load(p)
+
+    def test_move_needs_phrase(self):
+        self.profile(action="move")
+        b = self.browser()
+        out = self.run_cmd(b, "hunt tax-papers", "", "move 3")
+        self.assertIn("nothing was moved", out)
+        self.assertTrue(os.path.isfile(os.path.join(self.home, "Docs", "tax 2023.pdf")))
+        out = self.run_cmd(b, "hunt tax-papers", "", "MOVE 3")
+        self.assertIn("3 files moved", out)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "Docs", "tax 2023.pdf")))
+        self.assertTrue(glob.glob(os.path.join(dsize.data_dir(), "moves_*.csv")))
+
+    def test_destination_inside_search_is_skipped(self):
+        self.profile(destination=os.path.join(self.home, "found"))
+        b = self.browser()
+        self.run_cmd(b, "hunt tax-papers", "")
+        out = self.run_cmd(b, "hunt tax-papers", "")
+        self.assertIn("3 files copied", out)          # the first run's copies were not found again
+
+    def test_family(self):
+        self.assertEqual(dsize.CMD_FAMILY["hunt"], "change")
+
+
+class TestCli115(Base):
+    def test_cli_unseal_and_hunt_refuses_hidden(self):
+        with mock.patch.object(dsize, "DEE_LOGN", 10):
+            src = write(os.path.join(self.tmp, "s", "note.txt"), text="private")
+            entries, _, _ = dsize.seal_plan([("file", src)])
+            dee = os.path.join(self.tmp, "note.dee")
+            dsize.seal_write(dee, entries, "ten chars long!")
+            out = io.StringIO()
+            with mock.patch.object(dsize, "ask_secret", lambda p="": "ten chars long!"), \
+                    mock.patch("builtins.input", lambda p="": ""), contextlib.redirect_stdout(out):
+                dsize.cli_unseal(dee)
+            self.assertIn("unsealed", out.getvalue())
+            self.assertTrue(os.path.isfile(os.path.join(self.tmp, "note_unsealed", "note.txt")))
+        out = io.StringIO()
+        with mock.patch.object(dsize, "interactive", lambda: False), contextlib.redirect_stdout(out), \
+                mock.patch.object(dsize, "hunt_find", lambda w: __file__), \
+                mock.patch.object(dsize, "hunt_load", lambda p: ({"name": "x"}, [])):
+            dsize.hunt_cli("x")
+        self.assertIn("visible window", out.getvalue())
+
+    def test_launcher_and_registration_command(self):
+        cmdf = os.path.join(os.path.dirname(HERE), "packaging", "windows", "dsize-hunt.cmd")
+        text = slurp(cmdf)
+        self.assertIn("--hunt %*", text)
+        for bad in ("start /min", "pythonw", "autorun", "schtasks", "CurrentVersion\\Run"):
+            self.assertNotIn(bad.lower(), text.lower().replace("never runs hidden, minimised", ""))
+        self.assertIn("--unseal", dsize.dee_open_command())
+        self.assertIn("%1", dsize.dee_open_command())

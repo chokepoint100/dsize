@@ -6,6 +6,57 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.15] - 2026-12-07
+
+One big release, as Chokepoint Labs asked on 2026-12-07 ("ship more with less"): reports and snapshots, Hunter, and seal/unseal, with one package and one combined Windows sheet (`windows-retest-1.15.md`) that also covers the untested 1.14.6 and 1.14.7. Specs 9, 10, 11 and 17 of the 2.0 plan, with Chokepoint Labs' decisions of 2026-12-07/08.
+
+### Added
+- **`export html [file]`**: the folder you are in as one self-contained web page (no internet needed), opened in your browser:
+  - a header in dsize's colours, summary boxes (size, files, folders, newest file, scan date, free space)
+  - a **treemap** you can click into (and back out of with the path above it), coloured by file type or by age
+  - the biggest folders and files, file types and the age of the data as tables (also readable with a screen reader)
+  - light or dark to match Windows. Names are escaped, so a file name can never inject anything into the page.
+  - Plain `export` stays CSV; `export csv` says so explicitly.
+- **Snapshots:** `snap save [name]`, `snap` / `snap all` (numbered), `snap delete <name|#>` (asks first), `snap auto on|off`.
+  - A snapshot keeps the whole scan (folder tree and big-file index) in the data folder's `snapshots`.
+  - One **automatic snapshot per drive per day** (the first full scan of the day) is kept for the last 10 days; `snap auto off` stops it.
+- **`compare <snapshot|#|prev> [<snapshot|#>] [html]`**: what grew, shrank, appeared or vanished, in the folder you are in.
+  - Against the scan you are looking at, or between two snapshots. `prev` is the previous scan (as `diff`).
+  - The grown folders and new big files are a numbered list (`cd 1`, `open 2`, `print`); `html` writes it as a page.
+- **Hunter** (`hunt`): runs a saved hunt profile, a small JSON file in the dsize folder's `hunts`:
+  - Where to look (`search`), name words, words inside documents, types or extensions, size, dates, folders to leave out.
+  - `hunt new <name>` makes one and opens it in Notepad; `hunt edit`, `hunt show` (the plan only), `hunt` lists them.
+  - `hunt <name>` shows the plan box (every folder, every filter, COPY or MOVE, destination with free space) and **waits for Enter**; `n` cancels.
+  - It **copies** what matches into `<destination>\<name>_<date_time>\`, keeping the folder structure. Every copy is verified (SHA-256), nothing is overwritten, online-only cloud files are skipped, and free space is checked first.
+  - Then `hunt_report.html` (when, which PC and user, the profile, folders searched, every file found → copied to) opens in the browser, with a CSV list in the data folder and lines in actions.log.
+  - `"action": "move"` still needs the typed `MOVE n` phrase, and `restore` undoes it.
+  - Outside dsize: `dsize-hunt.cmd` (double-click: pick a profile) or `dsize --hunt <name> [--auto]` (a visible 5-second countdown that any key cancels). The splash always shows and the window waits for Enter at the end.
+- **Hunter's boundary (agreed with Chokepoint Labs):** it runs only in a visible window with someone at the keyboard. A profile with any field like silent, hidden, autorun, schedule, startup, usb, logon or no_report is refused, and so is one with no filter (which would copy everything). Nothing in dsize starts a hunt hidden, minimised, at log-on, on a schedule or when a USB stick is plugged in.
+- **`seal` and `unseal`**, the `.dee` passphrase lock (stdlib only, decided by Chokepoint Labs):
+  - `seal <mem [#s|@word] | #s | path> [to <file|folder>] [remove]` packs files and folders into one `.dee`. One item without `to` lands next to it as `<name>.dee`.
+  - Before sealing it lists the items and says plainly: **there is no passphrase recovery**, what it protects against and what it doesn't, and that the format is built from standard parts but not reviewed by a cryptographer.
+  - The passphrase is typed twice at a hidden prompt (10+ characters) and is never saved, logged or given on the command line.
+  - After sealing, dsize **reads the whole .dee back** and checks every file's SHA-256 before it says "sealed and checked". `remove` then offers the normal delete confirmation for the originals (and says deleted files can often be recovered; no "secure wipe" claim).
+  - `unseal <file|#> [to <folder>] [list]`: wrong passphrase → "Nothing was written" (3 tries). Everything is unpacked into a hidden folder and only moved into place as `<name>_unsealed` when every piece and every file checks out; a damaged file says where ("damaged at 62%"). Names with `..`, absolute paths, drive letters, links and devices are refused. Nothing is ever overwritten.
+  - `seal info <file>` shows only the header (format, settings), no names.
+  - `seal register` / `seal unregister`: a double-click on a `.dee` opens dsize at unseal, for your Windows account only (HKCU, no admin). dsize offers this once after the first seal.
+  - Dee's wax-seal stamp: `▤▤▤ ─▶ [▣▣▣░░░░░]⊥ (◑‿◑)` while sealing, the seal `◉` while checking, `◉ → ○` cracking open when unsealing (ASCII: `#`, `T`, `(@)`).
+- `.dee` format v1: 76-byte header (magic, version, scrypt N=2^17 r=8 p=1, salt, nonce, 1 MiB pieces, flags, key check); each piece is XORed with a SHAKE-256 keystream (key, nonce, piece number, last-piece flag) and followed by a keyed BLAKE2b tag over the header, number, flag and bytes. Inside: a tar stream with an index first and the SHA-256 of every file last; deflate unless the data is mostly photos, video or archives, or doesn't shrink.
+- `help adv` has Reports, Snap, Hunt and Seal lines; plain `help` has Reports and Seal. Every new command has a command family (Snap/compare/export: Tools; hunt/seal/unseal: Change).
+
+### Changed
+- `help adv` said the collect/keep layout default was sub-folders; it is flat since 1.14.7.
+
+### Notes
+- Measured on the Linux build machine: sealing about 85 MB/s plus about 0.4 s for the passphrase key, checking about 100 MB/s. The Windows sheet asks for a 1 GB timing.
+- Python 3.9 compatible; tested with 3.9, 3.11, 3.12 and 3.13: 238 tests pass (4 skipped). New tests:
+  - seal round trips at 0, 1, piece-1, piece, piece+1 and 3 pieces, compressed and not; folders, many files, Unicode names; the passphrase typed as NFC and NFD; a wrong passphrase; a flipped byte in the header, a middle piece, a tag and the last piece; a file cut at a piece boundary and inside one; bytes appended; two pieces swapped; a crafted .dee with `..`, absolute, drive-letter and link entries. Every case fails cleanly with nothing written.
+  - a fixed test vector (`tests/fixtures/dee/v1-sample.dee`, made with the real settings) that every later dsize must still open.
+  - the commands: seal, seal info (no names), unseal list with a wrong then right passphrase, unseal to a folder, passphrase rules, cancel, a .dee inside the sealed folder refused, seal next to the file plus `remove`, the .dee double-click path.
+  - export html (escaping, no internet links, treemap data adds up, the size cap), snapshots (save, name rules, list, compare with the scan and between snapshots, html, delete, the once-a-day automatic snapshot, `snap auto off`).
+  - Hunter: new/list/show, a run that copies with the folder structure and writes the report, filters (words inside documents, types, dates, sizes), cancel, refusing to run without a visible console, the refused boundary fields, move needing the MOVE phrase, the destination inside the search not searched again, the launcher.
+- Windows-only parts need the Windows test: the browser opening the reports, Notepad for profiles, the .dee registration and double-click, and the speed on a real disk.
+
 ## [1.14.7] - 2026-12-07
 
 Chokepoint Labs' approved use case: check a file or folder for programs that are using it right now, and close or end one only when you really need to. This build also carries 1.14.6 (sort and lookup); one combined Windows sheet covers both.
