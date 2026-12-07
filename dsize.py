@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.14.2"
+VERSION = "1.14.3"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -6454,7 +6454,10 @@ goto            the most recent codes, newest first"""
     def do_ls(self, arg):
         """ls [n]        list subfolders of current folder by size (default 25)
 ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered for open / show / hash
-                 (sorted by size; name = A to Z, new / old = by date; default 50, print saves all)"""
+                 (sorted by size; name = A to Z, new / old = by date; default 50, print saves all)
+ls files deep [n] [name|new|old] [system]   1.14.3: every file in this folder AND all its sub-folders, one
+                 numbered list (path shown from here). System/app files are left out unless you add  system.
+                 Works with limit, e.g.  ls files deep limit t s 20  (the 20 biggest)"""
         a = arg.split()
         if a and a[0].lower() in ("files", "file", "f"):
             return self._ls_files(a[1:])
@@ -6483,7 +6486,7 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
     def _ls_files(self, args):
         """1.12 (Chokepoint Labs): file names directly in the current folder, read from disk now (the scan keeps
         only totals for small files). Read-only."""
-        n, order = 50, "size"
+        n, order, deep, system = 50, "size", False, False
         for t in args:
             t = t.lower()
             if t.isdigit():
@@ -6492,44 +6495,86 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
                 n = 10 ** 9
             elif t in ("name", "new", "old", "size"):
                 order = t
+            elif t in ("deep", "sub", "subfolders", "-r"):
+                deep = True              # 1.14.3 (Chokepoint Labs): this folder and every sub-folder
+            elif t in ("system", "apps"):
+                system = True
             else:
-                print(T.hint("ls files takes a number and name, new, old or size, e.g.  ls files 100 name"))
+                print(T.hint("ls files takes a number and name, new, old or size, e.g.  ls files 100 name"
+                             "  |  ls files deep  (all sub-folders too)"))
                 return
+        n = self._cap(n)
         here = self.cur.path()
-        rows, links, unread = [], 0, 0
+        rows, links, unread, skipped, stopped = [], 0, 0, 0, False
+        stack = [lp(here)]
+        job = Job("listing files").start() if deep else None
         try:
-            it = os.scandir(lp(here))
-        except OSError as ex:
-            print("  %s can't read %s (%s)" % (T.mark("warn"), here, ex.strerror or ex))
-            return
-        with it:
-            for e in it:
+            while stack:
+                folder = stack.pop()
                 try:
-                    st = e.stat(follow_symlinks=False)
-                    attrs = getattr(st, "st_file_attributes", 0)
-                    if Scanner.is_link(e, attrs, getattr(st, "st_reparse_tag", None)):
-                        links += 1
-                        continue
-                    if e.is_dir(follow_symlinks=False):
-                        continue
-                    rows.append((st.st_size, st.st_mtime, disp(e.path), bool(attrs & CLOUD_ATTRS)))
-                except OSError:
+                    it = os.scandir(folder)
+                except OSError as ex:
+                    if folder == lp(here):
+                        print("  %s can't read %s (%s)" % (T.mark("warn"), here, ex.strerror or ex))
+                        return
                     unread += 1
+                    continue
+                with it:
+                    for e in it:
+                        try:
+                            st = e.stat(follow_symlinks=False)
+                            attrs = getattr(st, "st_file_attributes", 0)
+                            if Scanner.is_link(e, attrs, getattr(st, "st_reparse_tag", None)):
+                                links += 1
+                                continue
+                            if e.is_dir(follow_symlinks=False):
+                                if deep:
+                                    if not system and system_reason(disp(e.path), is_file=False, deep=False):
+                                        skipped += 1
+                                    else:
+                                        stack.append(e.path)
+                                continue
+                            if deep and not system and system_reason(disp(e.path), is_file=True, deep=False):
+                                skipped += 1
+                                continue
+                            rows.append((st.st_size, st.st_mtime, disp(e.path), bool(attrs & CLOUD_ATTRS)))
+                            if job and len(rows) % 500 == 0:
+                                job.set(len(rows), os.path.basename(e.path))
+                        except OSError:
+                            unread += 1
+        except KeyboardInterrupt:
+            stopped = True
+        finally:
+            if job:
+                job.close()
         key = {"size": lambda r: (-r[0], r[2].lower()), "name": lambda r: os.path.basename(r[2]).lower(),
                "new": lambda r: -r[1], "old": lambda r: r[1]}[order]
         rows.sort(key=key)
         total = sum(r[0] for r in rows if not r[3])
-        self.remember("ls files in %s" % here, [("file", sz, mt, p) for sz, mt, p, _ in rows])
-        print("%s%s file%s directly in %s, %s%s" % (C["b"], "{:,}".format(len(rows)), "" if len(rows) == 1 else "s",
-                                                    here, hs(total), C["x"]))
+        self.remember("ls files %sin %s" % ("deep " if deep else "", here), [("file", sz, mt, p) for sz, mt, p, _ in rows])
+        base = len(here.rstrip("\\/")) + 1
+        print("%s%s file%s %s %s, %s%s" % (C["b"], T.count(len(rows)), "" if len(rows) == 1 else "s",
+                                           "in and below" if deep else "directly in", here, T.size(hs(total)), C["x"]))
+        if stopped:
+            print("  %s" % T.c("warn", "Stopped with Ctrl+C - the list has the files found so far."))
         if not rows:
-            print("  No files directly here%s." % ("" if not self.cur.children else " - only folders (ls lists them)"))
+            if deep:
+                print("  No files here or in any sub-folder.")
+            elif self.cur.children:
+                print(T.hint("  No files directly here - only folders. ls lists them;  ls files deep  lists every file"
+                             " in them."))
+            else:
+                print("  No files directly here.")
         for i, (sz, mt, p, online) in enumerate(rows[:n], 1):
-            print("%s  %s %s  %s%s" % (T.num(i, 4), T.size(hs(sz)), T.date(fd(mt)), os.path.basename(p),
+            name = p[base:] if deep else os.path.basename(p)
+            print("%s  %s %s  %s%s" % (T.num(i, 4), T.size(hs(sz)), T.date(fd(mt)), name,
                                           "  %s(online-only, not on this PC)%s" % (C["d"], C["x"]) if online else ""))
         if len(rows) > n:
-            print("%s  ... %d more (ls files all, or print saves the whole list)%s" % (C["d"], len(rows) - n, C["x"]))
+            print(T.hint("  ... %d more (ls files %sall, limit, or print saves the whole list)"
+                         % (len(rows) - n, "deep " if deep else ""), "meta"))
         extra = []
+        if skipped:
+            extra.append(skip_note(skipped, "system/app files/folders"))
         if links:
             extra.append("%d link%s skipped" % (links, "" if links == 1 else "s"))
         if unread:
@@ -6538,6 +6583,8 @@ ls files [n] [name|new|old]   1.12: the files directly in this folder, numbered 
             print("%s  (%s)%s" % (C["d"], ", ".join(extra), C["x"]))
         if rows:
             print(T.hint("Next: open 1 | show 1 | hash 1 | mem add 1 | print | move/delete"))
+        if not deep and rows and self.cur.children:
+            print(T.hint("All sub-folders too:  ls files deep", "meta"))
 
     def _go(self, arg):
         """Where cd/tree <arg> leads: a Node, or None (the reason is printed)."""
@@ -11501,7 +11548,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sDrives  %s  drives | drive <#|letter|path> [--rescan] | or type a path on its own:  f:\\   D:\\Photos"
               % (C["b"], C["x"]))
         print("%sRescan  %s  rescan (this folder and below; same as refresh) | rescan all | rescan drive" % (C["b"], C["x"]))
-        print("%sNavigate%s  ls [n] | ls files | cd <#|#,#,#|name|path|..> | 3 or .. on its own | up [n] | home"
+        print("%sNavigate%s  ls [n] | ls files [deep] | cd <#|#,#,#|name|path|..> | 3 or .. on its own | up [n] | home"
               % (C["b"], C["x"]))
         print("%sTree    %s  tree (3 levels, numbered; 3 goes in, .. goes up) | xtree (back to ls) | tree all | tree levels"
               " <1-6> | tree deep"

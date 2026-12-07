@@ -6,6 +6,24 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.14.3] - 2026-12-07
+
+Chokepoint Labs' request during testing: list every file under a folder at once.
+
+### Added
+- **`ls files deep`** lists every file in the current folder and all its sub-folders as one numbered list, read from disk now.
+  - Each row has the size, date and path from the current folder (for example `Trip\2024\a.jpg`). The numbers carry the full path, so `open`, `show`, `hash`, `mem add`, `delete`, `move`, `collect` and `keep` all work on them.
+  - It sorts by size by default; `name`, `new` and `old` sort the other ways. It shows 50 rows by default; add a number or `all` for more.
+  - It works with `limit` (`ls files deep limit t s 20` gives the 20 biggest), `print` and `goto`.
+  - System and app files and folders (Windows, Program Files, AppData, node_modules, .exe/.dll and so on) are left out and counted; add `system` to include them. Links are skipped, and Ctrl+C stops a long walk and keeps what was found.
+- When `ls files` finds no files because the folder holds only sub-folders, it now suggests `ls files deep`. When it does list files and there are sub-folders too, a "(All sub-folders too: ls files deep)" line follows.
+
+### Changed
+- `ls files` itself is unchanged: it still lists only the files directly in this folder. `help ls` and `help adv` mention `deep`.
+
+### Notes
+- Tested on Linux with Python 3.11, 3.12 and 3.13: 192 tests pass (4 skipped). The new tests cover the deep list, relative paths, numbers into `mem add`, `name` sorting, `limit`, `system`, the view code, the pointer from plain `ls files`, and that plain `ls files` is unchanged.
+
 ## [1.14.2] - 2026-12-06
 
 A quick tweak from Chokepoint Labs, on top of 1.14.1 (which is not yet tested on Windows).
