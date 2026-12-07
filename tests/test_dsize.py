@@ -3049,7 +3049,7 @@ class TestMemAddMany1144(Base):
         self.run_cmd(b, "cd a")
         self.run_cmd(b, "ls files")
         out = self.run_cmd(b, "mem add 3, %s" % os.path.join(self.root, "nope.txt"))
-        self.assertIn("skipped (not found)", out)
+        self.assertIn("skipped - not found", out)
         self.assertIn("1 added", out)
 
     def test_path_with_spaces_and_relative(self):
@@ -3070,3 +3070,36 @@ class TestMemAddMany1144(Base):
         self.assertIn("already in memory", out)
         out = self.run_cmd(b, "mem check in all")
         self.assertIn("empty file(s) left out", out)
+
+
+class TestMemAddMissing1145(Base):
+    def test_hidden_extension_hint(self):
+        write(os.path.join(self.root, "Trip", "a.jpg.jpg"), text="photo")
+        b = self.browser()
+        out = self.run_cmd(b, "mem add %s" % os.path.join(self.root, "Trip", "a.jpg"))
+        self.assertIn("not found", out)
+        self.assertIn("a.jpg.jpg", out)
+        self.assertIn("Explorer hides extensions", out)
+
+    def test_missing_folder_and_listing(self):
+        b = self.browser()
+        out = self.run_cmd(b, "mem add %s" % os.path.join(self.root, "Nope", "x.txt"))
+        self.assertIn("there is no folder", out)
+        out = self.run_cmd(b, "mem add %s" % os.path.join(self.root, "a", "zzz.bin"))
+        self.assertIn("a holds 3 files", out)
+        self.assertIn("big1.bin", out)
+
+    def test_spaces_hint_only_when_it_helps(self):
+        p = write(os.path.join(self.root, "my trip", "a.txt"), text="x")
+        b = self.browser()
+        out = self.run_cmd(b, "mem add %s %s" % (p, self.big1))
+        self.assertIn("needs quotes", out)
+        out = self.run_cmd(b, "mem add %s %s" % (os.path.join(self.root, "zz"), self.big2))
+        self.assertNotIn("needs quotes", out)
+
+    def test_file_inside_a_remembered_folder(self):
+        b = self.browser()
+        self.run_cmd(b, 'mem add "%s"' % self.folder_b)
+        out = self.run_cmd(b, 'mem add %s' % os.path.join(self.folder_b, "x.bin"))
+        self.assertIn("1 added", out)
+        self.assertEqual(len(b._mem_load()), 2)

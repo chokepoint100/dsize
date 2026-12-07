@@ -6,6 +6,23 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.14.5] - 2026-12-07
+
+Follow-up to Chokepoint Labs' screenshot of `mem add D:\dsize-test\Trip\a.jpg` saying "skipped (not there)". In that run the path handling was correct: no file with that exact name was in Trip. 1.14.5 now says why, and fixes one real path bug found while checking. Like 1.14.4, it carries 1.14.2 to 1.14.4 for one combined Windows test.
+
+### Fixed
+- **`\folder` without a drive letter now means the drive you are looking at.** `mem add \trip` on a D: scan used to look on C:, the drive dsize was started from.
+
+### Changed
+- **`mem add` says why a path was not found, and what is there instead:**
+  - If the folder doesn't exist: "there is no folder D:\x\Trip; D:\x exists".
+  - If the folder exists, it lists names that look like the one typed. When the real name is longer, for example `a.jpg.jpg`, it explains that Explorer hides extensions, so a file shown as `a.jpg` can really be `a.jpg.jpg`.
+  - Otherwise it lists the first files in that folder.
+  - A path with spaces gets the "use quotes" tip only when quotes would have found it.
+
+### Notes
+- Tested on Linux with Python 3.11, 3.12 and 3.13: 199 tests pass (4 skipped). The new tests cover the hidden-extension hint, a missing folder, the folder listing, when the quotes tip appears, and adding a file that sits inside a remembered folder. With a file that exists, the single-path add was checked again and works; the cause of the 1.14.1 X could not be reproduced.
+
 ## [1.14.4] - 2026-12-07
 
 A fix from Chokepoint Labs' 1.14.1 Windows test. Everything else on that sheet passed; the one X was adding four files by path. This build also carries 1.14.2 and 1.14.3, which still need their Windows test (one combined sheet).
