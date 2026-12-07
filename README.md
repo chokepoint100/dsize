@@ -53,7 +53,7 @@ Run as Administrator for a complete scan (`admin` inside dsize, or `dsize-admin.
 | Change | `delete <#s\|all> [--permanent]`, `move <#s\|all> [to <folder>]`, `restore [batch]`, `mkdir <name>`, `rename <#> <new name>` (1.13) |
 | Recycle Bin | 1.14: `bin [C:] [words] [n\|all]` (newest first: size, deleted, original place), `bin restore <#s\|all> [to <folder>]` (never overwrites: `name (2)`), `bin delete <#s>` (typed phrase), `bin flush [C:]` (totals first, typed `EMPTY BIN n`) |
 | Help | `help` (the common commands), `help adv` (everything), `help <command>` |
-| Gather | 1.13: `collect <mem\|#s> [to <folder>] [move] [by <rule>\|flat\|tree] [fast]` (verified copy or move into one folder; 1.14.1: sub-folders by source by default, `by type\|date\|year\|day\|drive\|label\|ext` or a template `by {type}/{yyyy}`, `layout` sets the default), 1.14.1: `keep <mem [@word]\|#s> [to <folder>]` (copy, check, then originals to the Recycle Bin with the typed KEEP phrase; mem follows the copies), `bridge <mem\|#s> [to <folder>] [symlink\|hardlink\|junction\|shortcut]` (links to the originals, no extra space), `unbridge <batch>` |
+| Gather | 1.13: `collect <mem\|#s> [to <folder>] [move] [by <rule>\|flat\|tree] [fast]` (verified copy or move into one folder; flat by default (1.14.7), sub-folders with `by source\|type\|date\|year\|day\|drive\|label\|ext` or a template `by {type}/{yyyy}`, `layout` sets the default), 1.14.1: `keep <mem [@word]\|#s> [to <folder>]` (copy, check, then originals to the Recycle Bin with the typed KEEP phrase; mem follows the copies), `bridge <mem\|#s> [to <folder>] [symlink\|hardlink\|junction\|shortcut]` (links to the originals, no extra space), `unbridge <batch>` |
 
 Type `help <command>` inside dsize for details.
 

@@ -6,6 +6,10 @@ This takes about 12 minutes. Unzip `dsize-portable-1.14.7.zip` and check that `v
 - a `.docx` or `.xlsx` file there that you can open in Word or Excel, called `doc` below
 - a `.txt` file there that you can open in Notepad
 
+## 0. Collect default is flat again
+- [ ] `layout reset`, then `layout`. It says items go all side by side (flat).
+- [ ] `collect mem to D:\dsize-test\Flat`, then y. The files land straight in `Flat`, not in sub-folders. `collect mem to D:\dsize-test\Src by source` still makes sub-folders.
+
 ## 1. sort (1.14.6)
 - [ ] `ls files deep`, then `sort name`. The rows are A to Z and numbered 1, 2, 3 again. The prompt has a new view code.
 - [ ] `sort size asc` puts the smallest first. `sort size` puts the biggest first. `sort ext` groups by extension.

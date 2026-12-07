@@ -30,6 +30,7 @@ Chokepoint Labs' approved use case: check a file or folder for programs that are
 - When delete, move, collect, keep or rename fails because a file is in use (Windows sharing violation), the error now ends with `whouses "<path>" shows which`.
 
 ### Changed
+- **collect and keep are flat by default again (Chokepoint Labs, 2026-12-07).** Everything lands side by side in the destination. `by source`, `by type`, `by date` and the other rules still work for one run. To make sub-folders the default, use `layout source` (or `layout type` and so on). If you already set your own default with `layout`, it is kept. `mem paste` was already flat.
 - `open`, `show`, `whouses` and the other commands that take a typed path now read `\folder` (no drive letter) as the drive you are looking at, the same as `mem add` since 1.14.5.
 
 ### Notes
