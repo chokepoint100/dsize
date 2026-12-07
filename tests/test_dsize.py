@@ -3002,3 +3002,39 @@ class TestInfoPercent1142(Base):
         out = self.run_cmd(b, "info")
         self.assertRegex(out, r"Scanned: .* \(\d+(\.\d)?% of the drive\)")
         self.assertIn("Unaccounted: 5.0 MB (0.5% of the drive) - hidden", out)
+
+
+class TestLsFilesDeep1143(Base):
+    def test_deep_lists_every_file_below(self):
+        b = self.browser()
+        out = self.run_cmd(b, "ls files")
+        self.assertIn("ls files deep", out)                      # the root has only folders: points to deep
+        out = self.run_cmd(b, "ls files deep")
+        self.assertIn("5 files in and below", out)
+        self.assertIn(os.path.join("b", "deep", "y.bin"), out)  # path shown from here
+        rows = b.last_rows[1]
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[0][3], self.big1)                  # biggest first, full path kept for commands
+        self.run_cmd(b, "mem add 1")
+        self.assertEqual(b._mem_load()[0]["path"], self.big1)
+        out = self.run_cmd(b, "ls files deep name")
+        self.assertEqual(os.path.basename(b.last_rows[1][0][3]), "big1.bin")
+
+    def test_deep_with_limit_and_system(self):
+        write(os.path.join(self.root, "node_modules", "pkg", "x.js"), text="x")
+        b = self.browser()
+        out = self.run_cmd(b, "ls files deep")
+        self.assertIn("system/app file/folder skipped", out)
+        self.assertNotIn("x.js", out)
+        out = self.run_cmd(b, "ls files deep system")
+        self.assertIn("x.js", out)
+        out = self.run_cmd(b, "ls files deep limit t s 2")
+        self.assertIn("big1.bin", out)
+        self.assertEqual(len(b.last_rows[1]), 2)
+        self.assertIsNotNone(b.view_code)
+
+    def test_plain_ls_files_unchanged(self):
+        b = self.browser()
+        self.run_cmd(b, "cd a")
+        out = self.run_cmd(b, "ls files")
+        self.assertIn("3 files directly in", out)

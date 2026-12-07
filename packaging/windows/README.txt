@@ -1,5 +1,7 @@
-dsize 1.14.2 - portable disk space auditor for Windows
+dsize 1.14.3 - portable disk space auditor for Windows
 ======================================================
+
+  ls files deep                    (1.14.3) every file in this folder and all sub-folders, one numbered list
 
 REVIEW AND KEEP (1.14.1)
   mem add 4  |  mem add D:\Old\Trip  folders can go in mem too
