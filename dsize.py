@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.14.5"
+VERSION = "1.14.6"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -273,7 +273,7 @@ def term_cols():
 CMD_FAMILY = {}
 for _fam, _words in (
         ("look", "drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
-                 " info diff mem meta media docs play open show limit bin"),
+                 " info diff mem meta media docs play open show limit bin sort lookup"),
         ("clean", "scour inactive empty dupes similar"),
         ("change", "delete move restore mkdir md rename ren collect bridge unbridge keep"),
         ("tools", "match print ticked export hash diskinfo bench threads"),
@@ -6165,7 +6165,8 @@ rescan drive   the whole drive this folder is on
     # --- 1.12.5: limit for every list (Chokepoint Labs) ---
     LIMIT_REFUSE = ("delete", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
                     "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
-                    "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout")
+                    "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
+                    "sort", "lookup")
 
     def _cap(self, n):
         """A command's own row count, or all rows while a limit is in force (the limit then picks them)."""
@@ -6282,6 +6283,131 @@ rescan drive   the whole drive this folder is on
             else:
                 print(T.hint("Next: open 1 | show 1 | print | mem add 1 | move/delete"))
         self._view_render = None
+
+    # --- 1.14.6 (Chokepoint Labs): sort and lookup work on the list on screen ---
+    SORT_KEYS = collections.OrderedDict([
+        ("size", ("size", True)), ("big", ("size", True)), ("s", ("size", True)),
+        ("date", ("date", True)), ("new", ("date", True)), ("newest", ("date", True)), ("d", ("date", True)),
+        ("age", ("date", False)), ("old", ("date", False)), ("oldest", ("date", False)), ("a", ("date", False)),
+        ("name", ("name", False)), ("n", ("name", False)), ("path", ("path", False)), ("p", ("path", False)),
+        ("ext", ("ext", False)), ("type", ("type", False)), ("e", ("ext", False)),
+        ("files", ("files", True)), ("count", ("files", True)), ("f", ("files", True)),
+    ])
+    SORT_SAY = {"size": ("smallest first", "biggest first"), "date": ("oldest first", "newest first"),
+                "name": ("name A-Z", "name Z-A"), "path": ("path A-Z", "path Z-A"),
+                "ext": ("extension A-Z", "extension Z-A"), "type": ("folders first", "files first"),
+                "files": ("fewest files first", "most files first")}      # (ascending, descending)
+
+    def _row_files(self, r):
+        if r[0] != "folder":
+            return 1
+        n = find_node(self.top_node, r[3])
+        return n.files if n is not None else 0
+
+    def _row_key(self, key):
+        name = lambda r: os.path.basename(r[3].rstrip("\\/")).lower()
+        return {"size": lambda r: r[1] or 0, "date": lambda r: r[2] or 0, "name": name,
+                "path": lambda r: r[3].lower(), "files": self._row_files,
+                "ext": lambda r: ("" if r[0] == "folder" else os.path.splitext(r[3])[1].lower(), name(r)),
+                "type": lambda r: (0 if r[0] == "folder" else 1, name(r))}[key]
+
+    def _rows_table(self, rows, nums):
+        """One numbered table (size, date, files for folders, path) - shared by sort and lookup."""
+        any_folder = any(r[0] == "folder" for r in rows)
+        print("%s  #   %-10s %-10s  %s%s%s" % (C["b"], "Size", "Date", "%10s  " % "Files" if any_folder else "",
+                                               "Path", C["x"]))
+        for i, r in zip(nums, rows):
+            cnt = T.count(self._row_files(r), 10) + "  " if any_folder else ""
+            print("%s  %s %s  %s%s%s" % (T.num(i, 4), T.size(hs(r[1] or 0)), T.date(fd(r[2], "-"), -10), cnt, r[3],
+                                         (os.sep if r[0] == "folder" and not r[3].endswith(os.sep) else "")))
+
+    def do_sort(self, arg):
+        """sort <size|date|age|name|path|ext|type|files> [asc|desc]   re-sort the list on screen (1.14.6)
+                 sort size   biggest first      sort date   newest first     sort age    oldest first
+                 sort name   A-Z                sort ext    by extension     sort path   A-Z by full path
+                 sort type   folders first      sort files  most files first (folder lists)
+                 asc / desc (or rev) turns the order round:  sort size asc   sort name desc
+                 Works on any numbered list (ls, ls files deep, top, find, scour, mem, media, bin ...). The rows
+                 are numbered again in the new order, so  open 1  is the new first row; nothing is read from disk.
+                 dupes: whole groups are sorted (size = space you'd get back). goto brings back the list as it was.
+                 limit sorts too, but also cuts the list and runs the command again; sort keeps every row."""
+        flips = {"asc": False, "ascending": False, "up": False, "desc": True, "descending": True, "down": True,
+                 "rev": True, "reverse": True}
+        all_words = arg.lower().split()
+        flip = [w for w in all_words if w in flips]
+        words = [w for w in all_words if w not in flips]
+        if len(words) != 1 or words[0] not in self.SORT_KEYS or len(flip) > 1:
+            print(T.hint("Use:  sort size | sort date | sort age | sort name | sort path | sort ext | sort type"
+                         " | sort files   (add asc or desc)"))
+            return
+        key, reverse = self.SORT_KEYS[words[0]]
+        if flip:
+            reverse = flips[flip[0]]
+        flip = flip[0] if flip else None
+        say = self.SORT_SAY[key][1 if reverse else 0]
+        desc, rows = self.last_rows
+        if not rows:
+            print("Nothing to sort yet - list something first (ls, ls files deep, top, find, mem ...).")
+            return
+        if (desc or "").startswith("tree") and self.nav_desc == desc:
+            print(T.hint("tree keeps the folder structure, so it isn't sorted. Use  ls  and then  sort %s" % words[0]))
+            return
+        d = self.dupes if self.dupes and desc == self.dupes.get("desc") else None
+        if d:
+            now = time.time()
+            gk = {"size": lambda g: g["size"] * (len(g["files"]) - 1), "date": lambda g: max(f[2] for f in g["files"]),
+                  "files": lambda g: len(g["files"]), "name": lambda g: os.path.basename(g["files"][0][0]).lower(),
+                  "path": lambda g: g["files"][0][0].lower(),
+                  "ext": lambda g: os.path.splitext(g["files"][0][0])[1].lower(), "type": lambda g: 0}[key]
+            d["groups"].sort(key=gk, reverse=reverse)
+            print(T.c("meta", "Groups sorted: %s" % say))
+            self._dupes_print()
+            return
+        rows = sorted(rows, key=self._row_key(key), reverse=reverse)
+        base = desc.split(" %s sort " % T.g("dot"))[0]
+        new_desc = "%s %s sort %s" % (base, T.g("dot"), words[0] + (" " + flip if flip else ""))
+        self._rows_table(rows, range(1, len(rows) + 1))
+        print(T.c("meta", "  %s rows %s %s" % ("{:,}".format(len(rows)), T.g("dot"), say)))
+        if self.nav_desc == desc and self.last_list:
+            nodes = [find_node(self.top_node, r[3]) for r in rows]
+            self._set_nav(nodes, new_desc, rows)
+            print(T.hint("Next: 3 or cd 3 goes there | show 3 | lookup <words> | print"))
+        else:
+            self.remember(new_desc, rows)
+            print(T.hint("Next: open 1 | show 1 | lookup <words> | mem add 1 | print"))
+        self._view_render = None
+
+    def do_lookup(self, arg):
+        """lookup <words | "part\\of\\a path">   show only the rows of the list on screen that match (1.14.6)
+                 lookup trip           rows whose path contains 'trip' (any case)
+                 lookup trip 2024      rows containing both words
+                 lookup "test\\Trip\\a"  a piece of a path (\\ or / both work; quotes keep spaces)
+                 lookup .jpg           by extension
+                 The rows keep their numbers, so  open 7  or  mem add 3 12  act on the same items you see.
+                 The list itself doesn't change: lookup again searches the whole list. Nothing is read from disk."""
+        terms = [t.strip('"').lower().replace("/", "\\") for t in re.findall(r'"[^"]*"|\S+', arg)]
+        terms = [t for t in terms if t]
+        if not terms:
+            print(T.hint('Say what to look for:  lookup trip  |  lookup trip 2024  |  lookup "test\\Trip\\a"  |  lookup .jpg'))
+            return
+        desc, rows = self.last_rows
+        if not rows:
+            print("No list on screen yet - lookup searches the numbered list you are looking at (ls, ls files deep,"
+                  " top, mem ...).")
+            return
+        hits = [(i, r) for i, r in enumerate(rows, 1)
+                if all(t in r[3].lower().replace("/", "\\") for t in terms)]
+        what = " and ".join('"%s"' % t for t in terms)
+        if not hits:
+            print("  No row of the list on screen (%s) contains %s." % (desc, what))
+            print(T.hint("lookup only searches the list you are looking at - for the whole scan use  find  (files)"
+                         " or  scour  (folders)", "meta"))
+            return
+        self._rows_table([r for _, r in hits], [i for i, _ in hits])
+        print(T.c("meta", "  %s of %s rows contain %s %s the numbers are the list's own" % (
+            "{:,}".format(len(hits)), "{:,}".format(len(rows)), what, T.g("dot"))))
+        print(T.hint("Next: open %d | show %d | mem add %s | sort size | lookup <other words>"
+                     % (hits[0][0], hits[0][0], " ".join(str(i) for i, _ in hits[:3]))))
 
     # --- 1.12.1: view codes and goto (Chokepoint Labs) ---
     CHANGE_WORDS = ("delete", "move", "restore", "keep")
@@ -11589,7 +11715,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         fam = {"Drives": "look", "Rescan": "look", "Navigate": "look", "Tree": "look", "Analyse": "look",
                "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
                "Meta": "look", "Docs": "look", "Media": "look", "Open": "look", "Hash": "tools", "Disk": "tools",
-               "Change": "change", "Gather": "change", "Bin": "change", "Limit": "look", "Go": "look", "Colours": "settings", "Settings": "settings"}
+               "Change": "change", "Gather": "change", "Bin": "change", "Limit": "look", "Sort": "look", "Go": "look", "Colours": "settings", "Settings": "settings"}
 
         def print(line):                   # 1.12.2: numbers in the guide have the list-number colour
             if T.families and C["b"] and line.startswith(C["b"]):     # 1.12.8: command-family colours
@@ -11645,6 +11771,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               " [symlink|hardlink|junction|shortcut] | unbridge <batch>" % (C["b"], C["x"]))
         print("          keep <mem [#s|@word]|#s> [to <folder>] [by <rule>|flat]   (copy, check, originals to the Bin)")
         print("          layout [source|type|date|year|day|drive|label|ext|flat|{type}/{yyyy}|reset]   (default sub-folders)")
+        print("%sSort    %s  sort <size|date|age|name|path|ext|type|files> [asc|desc] (re-sort the list on screen)"
+              " | lookup <words|\"part\\of\\path\"> (show matching rows, numbers kept)" % (C["b"], C["x"]))
         print("%sLimit   %s  add  limit [t|b] [s|a|d|n|f] [n]  to any list: ls limit t s 10 | inactive 2y limit b a 5"
               " (help limit)" % (C["b"], C["x"]))
         print("%sColours %s  colours | colours set <element> <#hex|name> | colours preview <palette> | colours load/save <file>"
@@ -11666,6 +11794,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sAnalyse %s  top [n] | old [2y] | find <pattern>" % (b, x))
         print("%sClean   %s  dupes | empty | inactive <12m|2y>" % (b, x))
         print("%sOpen    %s  open <#> | show <#>   (from any numbered list)" % (b, x))
+        print("%sSort    %s  sort size|date|name|ext [asc|desc] | lookup <words>   (the list on screen)" % (b, x))
         print("%sMemory  %s  mem | mem add <#s> | mem label <#s> <word> | mem paste | mem trace" % (b, x))
         print("%sKeep    %s  keep mem @<word> to <folder> [by type|by date|flat]   (copy, check, originals to the Bin)" % (b, x))
         print("%sBin     %s  bin (Recycle Bin) | bin restore <#s> | bin flush" % (b, x))

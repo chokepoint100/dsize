@@ -1,5 +1,8 @@
-dsize 1.14.5 - portable disk space auditor for Windows
+dsize 1.14.6 - portable disk space auditor for Windows
 ======================================================
+
+  sort size | sort date | sort ext | sort name desc   (1.14.6) re-sort the list on screen
+  lookup trip | lookup "test\Trip\a"                (1.14.6) only the matching rows, numbers kept
 
   ls files deep                    (1.14.3) every file in this folder and all sub-folders, one numbered list
 
