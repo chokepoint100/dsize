@@ -6,6 +6,37 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.14.7] - 2026-12-07
+
+Chokepoint Labs' approved use case: check a file or folder for programs that are using it right now, and close or end one only when you really need to. This build also carries 1.14.6 (sort and lookup); one combined Windows sheet covers both.
+
+### Added
+- **`whouses <#|path|here|mem #>`** lists every program that has the file, or any file inside the folder, open right now. It is a numbered list showing:
+  - the program's name and its process number (PID)
+  - what kind it is (app window, service, console or Explorer), plus the window title or service name when Windows gives one
+  - which of your files it holds
+  - It uses Windows' own Restart Manager, built into Windows, so there is no download. A folder is checked through its files, up to 2,000 at a time. When there are more, it says so.
+  - With up to 60 files, each file is checked on its own, so every program says exactly which files it holds.
+- **`close <#>`** asks a program from that list to close, like clicking its X, so it can ask you to save. It asks `[y/N]` first.
+  - A service is stopped the proper way (`sc stop`, which needs `admin`).
+  - Explorer and services get a warning.
+  - dsize waits up to 10 seconds and says whether the program closed. If it hasn't, it is probably waiting on a "save?" question, and dsize points to `end`.
+- **`end <#>`** forces a program to stop. Unsaved work in it is lost.
+  - It shows a red warning and asks for the typed phrase, for example `END WINWORD 4120`.
+  - It checks first that it is still the same process (by start time), so a reused process number is never hit.
+  - Services are never forced; use `close`.
+- **Never touched:** Windows' core processes (System, smss, csrss, wininit, winlogon, services, lsass, svchost, dwm and others), anything Windows marks as critical, and dsize itself. These are listed with "left alone" and refused by `close` and `end`.
+- Every close and end is written to the action log.
+- When delete, move, collect, keep or rename fails because a file is in use (Windows sharing violation), the error now ends with `whouses "<path>" shows which`.
+
+### Changed
+- `open`, `show`, `whouses` and the other commands that take a typed path now read `\folder` (no drive letter) as the drive you are looking at, the same as `mem add` since 1.14.5.
+
+### Notes
+- What it can't see: someone on another computer using your files over a network share; a folder that is only held because an Explorer or cmd window is open inside it (dsize says so when it finds nothing); and the details of programs running as administrator unless dsize runs as admin too.
+- The Windows parts (Restart Manager, closing windows, `sc stop`, ending a process) need the Windows test. On Linux the same commands use /proc and signals, so the whole flow is tested.
+- Tested on Linux with Python 3.11, 3.12 and 3.13: 208 tests pass (4 skipped). New tests run a real second process that holds a file open. They check that it is listed (also via its folder), that `close n` cancels and `close y` closes it, that the `end` phrase is enforced and the process ends, that ended processes are not touched again, that the "no program" case works, that dsize refuses itself and Windows core processes, the in-use error note, and the command families.
+
 ## [1.14.6] - 2026-12-07
 
 Two requests from Chokepoint Labs for the list on screen. On 2026-12-07 his Windows test of 1.14.5 passed every line; that sheet also covered 1.14.2, 1.14.3 and 1.14.4.
