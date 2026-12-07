@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.14.4"
+VERSION = "1.14.5"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -8370,7 +8370,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print(T.hint("Say which: mem add 1 3 5-7 (from the last list), mem add all, mem add here, or mem add <path>"))
             return
         t = text.strip().strip('"')
-        full = lambda x: norm_root(x if os.path.isabs(x) or x[1:2] == ":" else os.path.join(self.cur.path(), x))
+        full = self._abs_path
         if self._mem_word(t) is not None:
             print("Those are already in mem.")
             return
@@ -8403,8 +8403,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 continue
             p = full(w)
             if not os.path.exists(lp(p)):
-                print("  skipped (not found): %s%s" % (p, "  - put a path with spaces in quotes" if " " in text.strip()
-                                                     and len(tokens) > 1 else ""))
+                spaced = any(os.path.exists(lp(full(" ".join(tokens[i:j]))))
+                             for i in range(len(tokens)) for j in range(i + 2, min(len(tokens), i + 6) + 1))
+                print("  skipped - %s%s" % (self._why_missing(p), "  (a path with spaces needs quotes when you add"
+                                            " several:  mem add \"D:\\My Trip\\a.jpg\" ...)" if spaced else ""))
                 continue
             paths.append(("folder" if os.path.isdir(lp(p)) else "file", p))
         items = self._mem_load()
@@ -8460,6 +8462,43 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         print(T.hint("%d added - %d item%s in memory. Next: mem | mem label 1 keep | mem check"
                      % (added, len(items), "" if len(items) == 1 else "s")))
 
+
+    def _abs_path(self, x):
+        """A typed path made absolute: relative = from the folder you are in; 1.14.5: \\x (no drive letter) = on
+        the drive you are looking at, not the drive dsize was started from."""
+        x = x.strip().strip('"')
+        if IS_WIN and x[:1] in ("\\", "/") and x[1:2] not in ("\\", "/"):
+            return norm_root(os.path.splitdrive(self.cur.path())[0] + x)
+        return norm_root(x if os.path.isabs(x) or x[1:2] == ":" else os.path.join(self.cur.path(), x))
+
+    @staticmethod
+    def _why_missing(p):
+        """1.14.5: 'not found: <path>' plus what IS there: the nearest folder that exists, and names in it that look
+        like the one typed (Windows Explorer hides extensions, so 'a.jpg' may really be 'a.jpg.jpg')."""
+        folder, name = os.path.split(p.rstrip("\\/"))
+        if not os.path.isdir(lp(folder)):
+            par = existing_parent(folder)
+            return "not found: %s  (there is no folder %s; %s exists)" % (p, folder, par)
+        try:
+            names = sorted(os.listdir(lp(folder)), key=str.lower)
+        except OSError:
+            names = []
+        stem = os.path.splitext(name)[0].lower()
+        alike = [n for n in names if n.lower().startswith(name.lower()) or os.path.splitext(n)[0].lower() == stem
+                 or os.path.splitext(os.path.splitext(n)[0])[0].lower() == stem]
+        msg = "not found: %s" % p
+        if alike:
+            msg += "  - %s has: %s" % (os.path.basename(folder) or folder, ", ".join(alike[:5]))
+            if any(n.lower().startswith(name.lower() + ".") for n in alike):
+                msg += "  (Explorer hides extensions, so a file shown as %s can really be %s)" % (
+                    name, next(n for n in alike if n.lower().startswith(name.lower() + ".")))
+        else:
+            files = [n for n in names if os.path.isfile(lp(os.path.join(folder, n)))]
+            msg += "  - %s holds %d file%s%s" % (os.path.basename(folder) or folder, len(files),
+                                                "" if len(files) == 1 else "s",
+                                                ": " + ", ".join(files[:5]) + (" ..." if len(files) > 5 else "")
+                                                if files else "")
+        return msg
 
     def _mem_remove(self, text):
         items = self._mem_load()

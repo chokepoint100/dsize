@@ -1,9 +1,12 @@
-# dsize – project handover (v1.14.4, 2026-12-07)
+# dsize – project handover (v1.14.5, 2026-12-07)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.14.4.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.14.5.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd` and `dsize-admin.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.14.5
+- Browser `_abs_path(x)` (relative = current folder; `\\x` = current scan drive on Windows) and `_why_missing(p)` (missing folder / look-alike names incl. hidden double extensions / first files), used by `_mem_add`.
 
 ## New in 1.14.4
 - `_mem_add`: a whole-line path that exists wins; otherwise quote-aware tokens (spaces/commas), numbers -> parse_sel on the last list, the rest paths. Empty files allowed (dedupe by path); `_mem_check`/`_mem_trace` skip size-0 entries in content searches.
