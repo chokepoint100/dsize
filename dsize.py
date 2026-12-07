@@ -22,6 +22,7 @@ import fnmatch
 import glob
 import hashlib
 import heapq
+import io
 import json
 import os
 import pickle
@@ -37,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.14.7"
+VERSION = "1.15"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -275,8 +276,8 @@ for _fam, _words in (
         ("look", "drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
                  " info diff mem meta media docs play open show limit bin sort lookup"),
         ("clean", "scour inactive empty dupes similar"),
-        ("change", "delete move restore mkdir md rename ren collect bridge unbridge keep close end"),
-        ("tools", "match print ticked export hash diskinfo bench threads whouses"),
+        ("change", "delete move restore mkdir md rename ren collect bridge unbridge keep close end hunt seal unseal"),
+        ("tools", "match print ticked export hash diskinfo bench threads whouses snap compare"),
         ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
@@ -287,7 +288,8 @@ HINT_SWITCHES = set((
     " groups t b s a d n f p system files deep levels last set preview load save reset families symlink hardlink"
     " junction shortcut auto quick full history test now exact near clean apps min unicode ascii dark reader campbell"
     " large font size fonttest md5 sha1 sha256 name video audio image pdf word excel ppt text with details contains"
-    " drive by path go folder where adv advanced label source date year day ext reset").split())
+    " drive by path go folder where adv advanced label source date year day ext reset html csv list info register"
+    " unregister remove new edit run prev auto").split())
 CHANGE_WORDS = set("move delete paste copy clean restore flush purge keep".split())     # these make a mem/dupes phrase 'change'
 HINT_STARTERS = set("| or then next: use: now: try: e.g. e.g.: type with also basket: example: examples:".split())
 
@@ -342,6 +344,8 @@ class Theme(object):
         "arrow": ("→", "->"), "tee": ("├─", "|--"), "elbow": ("└─", "`--"), "ell": ("…", "..."), "stale": ("░", "."), "star": ("★", "*"),
         # 1.13: collect and bridge
         "box": ("▤", "#"), "line": ("─", "-"), "head": ("▶", ">"), "bin": ("░", "."), "plank": ("═╤", "=+"),
+        # 1.15: seal / unseal (wax-seal stamp: the seal ◉ cracks open ○ when unsealed)
+        "sealbox": ("▣", "#"), "stamp": ("⊥", "T"), "seal": ("◉", "(@)"), "cracked": ("○", "( )"),
     }
 
     def __init__(self):
@@ -1617,7 +1621,8 @@ def data_dir():
     return d
 
 
-SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to")   # chosen with anim / glyphs / plain / wt / threads
+SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
+                 "snap_auto", "dee_offer")   # chosen with anim / glyphs / plain / wt / threads
 
 
 def load_settings():
@@ -3722,6 +3727,1862 @@ class Planks(Live):
         src = fit(self.src, 14)
         return ["  %s  %s%s%s %s   %s  %s" % (T.c("meta", src), planks, T.face("working", frac, tick), gap,
                                            fit(self.dest, 30), count, tm)]
+
+
+# ---------- 1.15: HTML reports, treemap, snapshots and compare ----------
+REPORT_GROUPS = collections.OrderedDict([      # file group: (label, colour) - treemap and the types table
+    ("image", ("Images", "#2DD4BF")), ("video", ("Video", "#3B82F6")), ("audio", ("Audio", "#A78BFA")),
+    ("document", ("Documents", "#FBBF24")), ("archive", ("Archives", "#F472B6")),
+    ("program", ("Programs", "#FB923C")), ("other", ("Other", "#8B95A5")),
+])
+TREEMAP_CAP = 5000            # rectangles in the page at most (spec 9)
+TREEMAP_LEVELS = 4            # folder levels below the report folder
+TREEMAP_SHARE = 0.001         # items under 0.1% of the total are folded into "other files"
+
+
+def file_group(path):
+    """image / video / audio / document / archive / program / other, from the extension."""
+    kind = media_kind(path)
+    if kind:
+        return kind
+    if doc_kind(path):
+        return "document"
+    ext = os.path.splitext(path)[1].lower()
+    if ext in ARCHIVE_EXT:
+        return "archive"
+    if ext in PROGRAM_EXT or ext in (".dll", ".sys", ".msu", ".cab"):
+        return "program"
+    return "other"
+
+
+def _esc(text):
+    import html as _html
+    return _html.escape("" if text is None else str(text), quote=True)
+
+
+def _json_script(obj):
+    """JSON that is safe inside <script type=application/json>: no < > & can end the tag or start markup."""
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).replace("<", "\\u003c") \
+        .replace(">", "\\u003e").replace("&", "\\u0026").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def tree_data(node, big, cap=TREEMAP_CAP, levels=TREEMAP_LEVELS, share=TREEMAP_SHARE):
+    """The folder tree under node as nested dicts for the treemap: n name, s size, f files, t newest, g main file
+    group (from the big-file index), c children; big files are leaves (k 'file'). Small items fold into one
+    '(other files)' leaf per folder. At most `cap` entries."""
+    total = max(node.size, 1)
+    floor = total * share
+    base = os.path.normcase(node.path().rstrip("\\/"))
+    groups = {}                     # normcase folder -> {group: bytes}
+    files_in = {}                   # normcase folder -> [(size, mtime, path)] (big files directly in it)
+    for sz, mt, p in big:
+        np = os.path.normcase(p)
+        if not (np.startswith(base + os.sep) or (base.endswith(os.sep) and np.startswith(base))):
+            continue
+        g = file_group(p)
+        d = os.path.dirname(np)
+        files_in.setdefault(d, []).append((sz, mt, p))
+        while True:
+            groups.setdefault(d, {})
+            groups[d][g] = groups[d].get(g, 0) + sz
+            if d == base or len(d) <= len(base):
+                break
+            up = os.path.dirname(d)
+            if up == d:
+                break
+            d = up
+    count = [0]
+
+    def main_group(np):
+        gs = groups.get(np)
+        if not gs:
+            return "other"
+        return max(gs.items(), key=lambda kv: kv[1])[0]
+
+    def build(n, depth):
+        count[0] += 1
+        np = os.path.normcase(n.path().rstrip("\\/"))
+        out = {"n": n.name if n is not node else n.path(), "s": n.size, "f": n.files, "t": int(n.newest or 0),
+               "g": main_group(np)}
+        if depth >= levels or count[0] >= cap:
+            return out
+        kids = []
+        shown = 0
+        for k in sorted(n.children.values(), key=lambda x: x.size, reverse=True):
+            if k.size < floor or count[0] >= cap:
+                break
+            kids.append(build(k, depth + 1))
+            shown += k.size
+        for sz, mt, p in sorted(files_in.get(np, ()), reverse=True):
+            if sz < floor or count[0] >= cap:
+                break
+            count[0] += 1
+            kids.append({"n": os.path.basename(p), "s": sz, "f": 1, "t": int(mt or 0), "g": file_group(p), "k": "file"})
+            shown += sz
+        rest = n.size - shown
+        if kids and rest > 0:
+            count[0] += 1
+            kids.append({"n": "(other files)", "s": rest, "f": 0, "t": int(n.newest or 0), "g": "other", "k": "rest"})
+        if kids:
+            out["c"] = kids
+        return out
+    return build(node, 0)
+
+
+REPORT_CSS = """
+:root{--bg:#0B0F14;--panel:#121821;--line:#243041;--text:#E6EDF5;--meta:#8B95A5;--value:#22D3EE;--ok:#4ADE80;
+--warn:#FBBF24;--error:#F87171;--b1:#2DD4BF;--b2:#26C6CF;--b3:#22B5DD;--b4:#2A9DE8;--b5:#3483EE;--b6:#3B6EF0;
+--row:#C084FC;--count:#FDE047;--date:#FDA4AF}
+@media (prefers-color-scheme: light){:root{--bg:#F7F9FC;--panel:#FFFFFF;--line:#D8DEE8;--text:#111827;
+--meta:#556070;--value:#0E7490;--ok:#15803D;--warn:#B45309;--error:#B91C1C;--row:#7E22CE;--count:#A16207;
+--date:#BE185D}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 "Segoe UI",system-ui,sans-serif}
+header{background:linear-gradient(90deg,var(--b1),var(--b2),var(--b3),var(--b4),var(--b5),var(--b6));color:#04121A;
+padding:18px 28px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+header .logo{font:800 30px/1 "Cascadia Mono",Consolas,monospace;letter-spacing:4px}
+header .tag{font-size:13px;opacity:.85}
+header .dee{font:700 22px "Cascadia Mono",Consolas,monospace}
+main{max-width:1180px;margin:0 auto;padding:20px 24px 40px}
+h1{font-size:22px;margin:6px 0 2px}h2{font-size:17px;margin:28px 0 10px;border-bottom:1px solid var(--line);padding-bottom:6px}
+.sub{color:var(--meta);margin-bottom:14px;word-break:break-all}
+.cards{display:flex;flex-wrap:wrap;gap:10px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 14px;min-width:150px}
+.card .k{color:var(--meta);font-size:12px;text-transform:uppercase;letter-spacing:.5px}.card .v{font-size:19px;font-weight:600}
+table{border-collapse:collapse;width:100%;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+th,td{text-align:left;padding:5px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--meta);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.4px}
+td.n{text-align:right;color:var(--row);font-variant-numeric:tabular-nums;width:3em}
+td.sz{color:var(--value);white-space:nowrap;font-variant-numeric:tabular-nums}td.ct{color:var(--count);white-space:nowrap}
+td.dt{color:var(--date);white-space:nowrap}td.p{word-break:break-all}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--error)}.meta{color:var(--meta)}
+.barc{background:var(--line);height:8px;border-radius:4px;min-width:90px}.barc i{display:block;height:8px;border-radius:4px;
+background:linear-gradient(90deg,var(--b1),var(--b6))}
+#tm{position:relative;height:520px;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+#tm .r{position:absolute;overflow:hidden;border:1px solid rgba(0,0,0,.45);border-radius:2px;cursor:default;
+color:#04121A;font-size:12px;padding:1px 4px;line-height:1.25}
+#tm .r.dir{cursor:zoom-in}#tm .r b{font-weight:600}#tm .r .s{opacity:.8}
+#tm .r.in{border-color:rgba(0,0,0,.25);font-size:11px}
+.tmbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:8px 0}
+.tmbar button{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:3px 10px;
+cursor:pointer}.tmbar button[aria-pressed=true]{border-color:var(--b3);color:var(--b1)}
+#crumbs a{color:var(--b1);cursor:pointer;text-decoration:underline}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:13px;color:var(--meta)}.legend i{display:inline-block;width:12px;
+height:12px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+footer{color:var(--meta);font-size:13px;text-align:center;padding:18px}
+.kv td:first-child{color:var(--meta);width:180px}
+"""
+
+REPORT_TREEMAP_JS = r"""
+(function(){
+var data=JSON.parse(document.getElementById('tm-data').textContent);
+var groups=JSON.parse(document.getElementById('tm-groups').textContent);
+var box=document.getElementById('tm'),crumbs=document.getElementById('crumbs'),mode='type',stack=[data];
+function hs(n){var u=['B','KB','MB','GB','TB'],i=0;while(Math.abs(n)>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):n)+' '+u[i]}
+function day(t){if(!t)return '';var d=new Date(t*1000);return d.toISOString().slice(0,10)}
+function ageCol(t){if(!t)return '#8B95A5';var y=(Date.now()/1000-t)/31557600;var f=Math.max(0,Math.min(1,y/5));
+ var a=[74,222,128],b=[251,191,36],c=[248,113,113],p=f<.5?a:b,q=f<.5?b:c,g=f<.5?f*2:(f-.5)*2;
+ return 'rgb('+[0,1,2].map(function(i){return Math.round(p[i]+(q[i]-p[i])*g)}).join(',')+')'}
+function col(d){return mode==='age'?ageCol(d.t):(groups[d.g]||groups.other)[1]}
+function squarify(items,x,y,w,h){var out=[],rest=items.slice(),total=rest.reduce(function(a,b){return a+b.s},0);
+ if(total<=0)return out;var scale=w*h/total;
+ while(rest.length){var row=[],side=Math.min(w,h),best=Infinity;
+  while(rest.length){var cand=row.concat([rest[0]]),sum=cand.reduce(function(a,b){return a+b.s*scale},0),
+   mx=Math.max.apply(null,cand.map(function(c){return c.s*scale})),mn=Math.min.apply(null,cand.map(function(c){return c.s*scale})),
+   worst=Math.max(side*side*mx/(sum*sum),(sum*sum)/(side*side*mn));if(worst>best)break;best=worst;row=cand;rest.shift()}
+  var sum=row.reduce(function(a,b){return a+b.s*scale},0);
+  if(w>=h){var cw=sum/h,yy=y;row.forEach(function(c){var ch=c.s*scale/cw;out.push([c,x,yy,cw,ch]);yy+=ch});x+=cw;w-=cw}
+  else{var rh=sum/w,xx=x;row.forEach(function(c){var cw2=c.s*scale/rh;out.push([c,xx,y,cw2,rh]);xx+=cw2});y+=rh;h-=rh}}
+ return out}
+function tip(d){return d.n+'\n'+hs(d.s)+(d.f>1?' · '+d.f.toLocaleString()+' files':'')+(d.t?' · newest '+day(d.t):'')}
+function draw(){box.innerHTML='';var cur=stack[stack.length-1],W=box.clientWidth,H=box.clientHeight;
+ var kids=(cur.c||[]).filter(function(c){return c.s>0});
+ squarify(kids,0,0,W,H).forEach(function(r){var d=r[0],el=document.createElement('div');el.className='r'+(d.c?' dir':'');
+  el.style.left=r[1]+'px';el.style.top=r[2]+'px';el.style.width=Math.max(r[3]-1,0)+'px';el.style.height=Math.max(r[4]-1,0)+'px';
+  el.style.background=col(d);el.title=tip(d);
+  if(r[3]>60&&r[4]>18){var b=document.createElement('b');b.textContent=d.n;el.appendChild(b);
+   var s=document.createElement('span');s.className='s';s.textContent=' '+hs(d.s);el.appendChild(s)}
+  if(d.c){el.addEventListener('click',function(){stack.push(d);draw()})}
+  box.appendChild(el);
+  if(d.c&&r[3]>80&&r[4]>60){squarify(d.c.filter(function(c){return c.s>0}),r[1]+3,r[2]+18,r[3]-6,r[4]-21).forEach(function(q){
+   var e=document.createElement('div');e.className='r in';e.style.left=q[1]+'px';e.style.top=q[2]+'px';
+   e.style.width=Math.max(q[3]-1,0)+'px';e.style.height=Math.max(q[4]-1,0)+'px';e.style.background=col(q[0]);
+   e.style.opacity='.85';e.title=tip(q[0]);if(q[3]>70&&q[4]>16)e.textContent=q[0].n;
+   if(q[0].c){e.style.cursor='zoom-in';e.addEventListener('click',function(ev){ev.stopPropagation();stack.push(d);stack.push(q[0]);draw()})}
+   box.appendChild(e)})}});
+ crumbs.innerHTML='';stack.forEach(function(s,i){if(i){crumbs.appendChild(document.createTextNode(' \u203a '))}
+  var a=document.createElement(i<stack.length-1?'a':'span');a.textContent=s.n+' ('+hs(s.s)+')';
+  if(i<stack.length-1)a.addEventListener('click',function(){stack=stack.slice(0,i+1);draw()});crumbs.appendChild(a)})}
+document.querySelectorAll('[data-mode]').forEach(function(b){b.addEventListener('click',function(){mode=b.getAttribute('data-mode');
+ document.querySelectorAll('[data-mode]').forEach(function(o){o.setAttribute('aria-pressed',o===b?'true':'false')});
+ document.getElementById('leg-type').style.display=mode==='type'?'':'none';
+ document.getElementById('leg-age').style.display=mode==='age'?'':'none';draw()})});
+window.addEventListener('resize',draw);draw();
+})();
+"""
+
+
+def html_page(title, heading, sub, body, script=""):
+    """One self-contained page (inline CSS and script, no internet needed) in dsize's look."""
+    dee = "(&#9685;&#8255;&#9685;)&#10003;"
+    return ("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<meta name=\"generator\" content=\"dsize %s\"><title>%s</title><style>%s</style></head><body>"
+            "<header><div><div class=\"logo\">DSIZE</div><div class=\"tag\">disk space auditor &middot; v%s &middot; "
+            "Chokepoint Labs</div></div><div class=\"dee\" aria-hidden=\"true\">%s</div></header><main>"
+            "<h1>%s</h1><div class=\"sub\">%s</div>%s</main>"
+            "<footer>made with dsize %s &middot; Chokepoint Labs &middot; %s</footer>%s</body></html>\n"
+            % (_esc(VERSION), _esc(title), REPORT_CSS, _esc(VERSION), dee, _esc(heading), sub, body, _esc(VERSION),
+               _esc(time.strftime("%Y-%m-%d %H:%M")), script))
+
+
+def h_cards(pairs):
+    return "<div class=\"cards\">%s</div>" % "".join(
+        "<div class=\"card\"><div class=\"k\">%s</div><div class=\"v\">%s</div></div>" % (_esc(k), _esc(v))
+        for k, v in pairs)
+
+
+def h_kv(pairs):
+    return "<table class=\"kv\">%s</table>" % "".join("<tr><td>%s</td><td>%s</td></tr>" % (_esc(k), v) for k, v in pairs)
+
+
+def h_table(head, rows, classes=None):
+    """rows: lists of cells; cells are plain text (escaped) unless given as ('html', text)."""
+    classes = classes or [""] * len(head)
+
+    def cell(c, cls):
+        txt = c[1] if isinstance(c, tuple) and c and c[0] == "html" else _esc(c)
+        return "<td%s>%s</td>" % (" class=\"%s\"" % cls if cls else "", txt)
+    if not rows:
+        return "<p class=\"meta\">Nothing to show.</p>"
+    return "<table><thead><tr>%s</tr></thead><tbody>%s</tbody></table>" % (
+        "".join("<th>%s</th>" % _esc(h) for h in head),
+        "".join("<tr>%s</tr>" % "".join(cell(c, classes[i] if i < len(classes) else "") for i, c in enumerate(r))
+                for r in rows))
+
+
+def h_bar(frac):
+    return ("html", "<div class=\"barc\" title=\"%.1f%%\"><i style=\"width:%.1f%%\"></i></div>"
+            % (frac * 100, max(0.5, min(100.0, frac * 100))))
+
+
+def h_treemap(node, big, min_bytes=0):
+    groups = dict((k, list(v)) for k, v in REPORT_GROUPS.items())
+    legend = "".join("<span><i style=\"background:%s\"></i>%s</span>" % (c, _esc(l)) for l, c in REPORT_GROUPS.values())
+    return ("<h2>Treemap</h2><div class=\"tmbar\"><button data-mode=\"type\" aria-pressed=\"true\">Colour by type"
+            "</button><button data-mode=\"age\" aria-pressed=\"false\">Colour by age</button><span id=\"crumbs\"></span></div>"
+            "<div class=\"legend\" id=\"leg-type\">%s</div><div class=\"legend\" id=\"leg-age\" style=\"display:none\">"
+            "<span><i style=\"background:#4ADE80\"></i>changed this year</span><span><i style=\"background:#FBBF24\">"
+            "</i>2-3 years</span><span><i style=\"background:#F87171\"></i>5 years or more</span></div>"
+            "<div id=\"tm\" role=\"img\" aria-label=\"Treemap of the folder sizes. The tables below list the same"
+            " folders and files.\"></div><p class=\"meta\">Click a folder to look inside, the path above to go back. Each"
+            " folder is coloured by the type that takes most space in its big files (%s and over); small items are"
+            " grouped as (other files).</p>"
+            "<script type=\"application/json\" id=\"tm-data\">%s</script>"
+            "<script type=\"application/json\" id=\"tm-groups\">%s</script>"
+            % (legend, _esc(hs(min_bytes)),
+               _json_script(tree_data(node, big)), _json_script(groups)))
+
+
+def free_text(path):
+    try:
+        du = shutil.disk_usage(lp(path))
+        return "%s of %s" % (hs(du.free), hs(du.total))
+    except (OSError, ValueError):
+        return "-"
+
+
+def scan_report_html(node, sc, big, title=None):
+    """export html: summary, treemap, biggest folders, biggest files, types and ages."""
+    path = node.path()
+    when = fd(getattr(sc, "scanned_at", 0)) or "-"
+    nfolders = [0]
+
+    def count(n):
+        stack = [n]
+        while stack:
+            x = stack.pop()
+            nfolders[0] += 1
+            stack.extend(x.children.values())
+    count(node)
+    body = [h_cards([("Size", hs(node.size)), ("Files", "{:,}".format(node.files)), ("Folders", "{:,}".format(nfolders[0])),
+                     ("Newest file", fd(node.newest) or "-"), ("Scanned", when), ("Free on the drive", free_text(path))])]
+    body.append(h_treemap(node, big, sc.min_bytes))
+    kids = sorted(node.children.values(), key=lambda k: k.size, reverse=True)[:30]
+    total = max(node.size, 1)
+    body.append("<h2>Biggest folders here</h2>")
+    body.append(h_table(["#", "Size", "Share", "", "Files", "Newest", "Folder"],
+                        [[i, hs(k.size), pct_text(k.size, total), h_bar(k.size / float(total)), "{:,}".format(k.files),
+                          fd(k.newest), k.name] for i, k in enumerate(kids, 1)],
+                        ["n", "sz", "meta", "", "ct", "dt", "p"]))
+    if node.own:
+        body.append("<p class=\"meta\">Files directly in %s: %s</p>" % (_esc(path), _esc(hs(node.own))))
+    files = heapq.nlargest(50, big)
+    body.append("<h2>Biggest files (%s and over)</h2>" % _esc(hs(sc.min_bytes)))
+    body.append(h_table(["#", "Size", "Type", "Modified", "File"],
+                        [[i, hs(sz), REPORT_GROUPS[file_group(p)][0], fd(mt), p] for i, (sz, mt, p) in enumerate(files, 1)],
+                        ["n", "sz", "meta", "dt", "p"]))
+    whole = " (whole scan of %s)" % sc.root if node.parent is not None else ""
+    ext = sorted(getattr(sc, "ext", {}).items(), key=lambda kv: kv[1][0], reverse=True)[:20]
+    allb = max(sum(v[0] for v in getattr(sc, "ext", {}).values()), 1)
+    body.append("<h2>File types%s</h2>" % _esc(whole))
+    body.append(h_table(["#", "Extension", "Size", "Share", "", "Files"],
+                        [[i, e or "(none)", hs(v[0]), pct_text(v[0], allb), h_bar(v[0] / float(allb)), "{:,}".format(v[1])]
+                         for i, (e, v) in enumerate(ext, 1)], ["n", "", "sz", "meta", "", "ct"]))
+    age = getattr(sc, "age", {})
+    aall = max(sum(v[0] for v in age.values()), 1)
+    body.append("<h2>Age of the data%s</h2>" % _esc(whole))
+    body.append(h_table(["Last changed", "Size", "Share", "", "Files"],
+                        [[label, hs(age[label][0]), pct_text(age[label][0], aall), h_bar(age[label][0] / float(aall)),
+                          "{:,}".format(age[label][1])] for _, label in AGE_BUCKETS if label in age],
+                        ["", "sz", "meta", "", "ct"]))
+    sub = "%s &middot; scanned %s &middot; report made %s" % (_esc(path), _esc(when), _esc(time.strftime("%Y-%m-%d %H:%M")))
+    return html_page(title or "dsize report - %s" % path, "Disk report: %s" % path, sub, "".join(body),
+                     "<script>%s</script>" % REPORT_TREEMAP_JS)
+
+
+# --- snapshots (spec 10) ---
+SNAP_EXT = ".dsnap"
+SNAP_AUTO_KEEP = 10               # automatic snapshots kept per scanned path (one per day)
+SNAP_NAME_RE = re.compile(r"^[\w .\-]{1,40}$", re.U)
+
+
+def snap_dir():
+    d = os.path.join(data_dir(), "snapshots")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def snap_tag(root_path):
+    return "".join(ch if ch.isalnum() else "_" for ch in norm_root(root_path)).strip("_") or "root"
+
+
+def snap_files(tag, name):
+    base = os.path.join(snap_dir(), "%s__%s" % (tag, name))
+    return base + SNAP_EXT, base + ".json"
+
+
+def snap_save(root, sc, name, auto=False):
+    """Save the whole scan (tree + file index) as a named snapshot. Returns its info dict."""
+    tag = snap_tag(sc.root)
+    data_p, info_p = snap_files(tag, name)
+    import gzip
+    tmp = data_p + ".tmp"
+    with gzip.open(tmp, "wb", compresslevel=1) as f:
+        pickle.dump((root, sc), f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, data_p)
+    info = {"name": name, "root": sc.root, "tag": tag, "created": time.time(),
+            "scanned": getattr(sc, "scanned_at", 0) or time.time(), "size": root.size, "files": root.files,
+            "auto": bool(auto), "bytes": os.path.getsize(data_p), "version": VERSION}
+    with open(info_p, "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=1)
+    return info
+
+
+def snap_all(root_path=None):
+    """[info] newest first; only for one scanned path when root_path is given."""
+    out = []
+    tag = snap_tag(root_path) if root_path else None
+    for p in glob.glob(os.path.join(snap_dir(), "*.json")):
+        try:
+            with open(p, encoding="utf-8") as f:
+                info = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(info, dict) or "name" not in info or "tag" not in info:
+            continue
+        if tag and info["tag"] != tag:
+            continue
+        if not os.path.exists(snap_files(info["tag"], info["name"])[0]):
+            continue
+        out.append(info)
+    out.sort(key=lambda i: i.get("created", 0), reverse=True)
+    return out
+
+
+def snap_load(info):
+    import gzip
+    with gzip.open(snap_files(info["tag"], info["name"])[0], "rb") as f:
+        return pickle.load(f)
+
+
+def snap_delete(info):
+    for p in snap_files(info["tag"], info["name"]):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def snap_auto(root, sc):
+    """1.15: one automatic snapshot per scanned path per day (the newest scan of the day), last 10 days kept.
+    Off with  snap auto off."""
+    if load_settings().get("snap_auto") == "off":
+        return None
+    try:
+        info = snap_save(root, sc, "auto-%s" % time.strftime("%Y-%m-%d"), auto=True)
+        autos = [i for i in snap_all(sc.root) if i.get("auto")]
+        for old in autos[SNAP_AUTO_KEEP:]:
+            snap_delete(old)
+        return info
+    except Exception as ex:          # a snapshot must never break a scan
+        print("(could not save the automatic snapshot: %s)" % ex)
+        return None
+
+
+def compare_trees(old_node, old_sc, new_node, new_sc):
+    """What changed between two scans of one folder. Returns a dict:
+    rows [(delta, name, now_node, was_node)] biggest change first, grew, shrank, own (files directly in it),
+    new_big / gone_big [(size, mtime, path)], old_size, new_size."""
+    rows = []
+    names = {}
+    for k in (new_node.children if new_node else {}):
+        names[k.lower()] = k
+    for k in (old_node.children if old_node else {}):
+        names.setdefault(k.lower(), k)
+    for low, name in names.items():
+        now_n = child_ci(new_node, name) if new_node else None
+        was_n = child_ci(old_node, name) if old_node else None
+        d = (now_n.size if now_n else 0) - (was_n.size if was_n else 0)
+        if d:
+            rows.append((d, now_n.name if now_n else was_n.name, now_n, was_n))
+    rows.sort(key=lambda r: abs(r[0]), reverse=True)
+
+    def big_under(sc, node):
+        if node is None:
+            return []
+        base = os.path.normcase(node.path().rstrip("\\/") + os.sep)
+        return [b for b in sc.big if os.path.normcase(b[2]).startswith(base)]
+    was = dict((os.path.normcase(b[2]), b) for b in big_under(old_sc, old_node))
+    now = dict((os.path.normcase(b[2]), b) for b in big_under(new_sc, new_node))
+    new_big = sorted((b for k, b in now.items() if k not in was), reverse=True)
+    gone_big = sorted((b for k, b in was.items() if k not in now), reverse=True)
+    own = (new_node.own if new_node else 0) - (old_node.own if old_node else 0)
+    grew = sum(r[0] for r in rows if r[0] > 0) + max(own, 0)
+    shrank = -sum(r[0] for r in rows if r[0] < 0) - min(own, 0)
+    return {"rows": rows, "grew": grew, "shrank": shrank, "own": own, "new_big": new_big, "gone_big": gone_big,
+            "old_size": old_node.size if old_node else 0, "new_size": new_node.size if new_node else 0}
+
+
+def compare_report_html(path, res, old_label, new_label):
+    d = res["new_size"] - res["old_size"]
+    body = [h_cards([("Before", hs(res["old_size"])), ("After", hs(res["new_size"])), ("Change", hsd(d)),
+                     ("Shrank", hs(res["shrank"])), ("Grew", hs(res["grew"])),
+                     ("New big files", "{:,}".format(len(res["new_big"])))])]
+    rows = []
+    for i, (dd, name, now_n, was_n) in enumerate(res["rows"][:300], 1):
+        tag = "" if now_n and was_n else "new" if now_n else "gone"
+        rows.append([i, ("html", "<span class=\"%s\">%s</span>" % ("err" if dd > 0 else "ok", _esc(hsd(dd)))),
+                     hs(was_n.size if was_n else 0), hs(now_n.size if now_n else 0), tag, name])
+    body.append("<h2>Folders that changed</h2>")
+    body.append(h_table(["#", "Change", "Before", "After", "", "Folder"], rows, ["n", "sz", "sz", "sz", "meta", "p"]))
+    if res["own"]:
+        body.append("<p class=\"meta\">Files directly in this folder: %s</p>" % _esc(hsd(res["own"])))
+    for title, items, cls in (("New big files", res["new_big"], "err"), ("Big files that are gone", res["gone_big"], "ok")):
+        body.append("<h2>%s (%d, %s)</h2>" % (title, len(items), _esc(hs(sum(b[0] for b in items)))))
+        body.append(h_table(["#", "Size", "Modified", "File"],
+                            [[i, hs(sz), fd(mt), p] for i, (sz, mt, p) in enumerate(items[:500], 1)],
+                            ["n", "sz", "dt", "p"]))
+    sub = "%s &middot; %s &rarr; %s" % (_esc(path), _esc(old_label), _esc(new_label))
+    return html_page("dsize compare - %s" % path, "What changed: %s" % path, sub, "".join(body))
+
+
+def write_report(text, name, folder=None):
+    """Write an HTML report (Documents\\dsize_reports by default) and return its path."""
+    folder = folder or reports_dir()
+    p = name if os.path.isabs(name) else os.path.join(folder, name)
+    if not p.lower().endswith((".html", ".htm")):
+        p += ".html"
+    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    with open(lp(p), "w", encoding="utf-8") as f:
+        f.write(text)
+    return p
+
+
+def open_report(p):
+    """Open a report in the default browser. Returns None or a reason."""
+    if IS_WIN:
+        return launch(p)
+    try:
+        import webbrowser
+        if os.environ.get("DISPLAY") or sys.platform == "darwin":
+            webbrowser.open("file://" + os.path.abspath(p))
+            return None
+    except Exception:
+        pass
+    return "no browser here"
+
+# ---------- 1.15: seal / unseal - the .dee passphrase lock (spec 17, stdlib only) ----------
+# Format v1 (decided by Chokepoint Labs 2026-12-08: stdlib-only, home-built from standard parts, labelled as such):
+#   header (76 bytes, not secret): b"DEE" | version 1 | log2 N | r | p | salt 16 | nonce 16 | chunk size u32 |
+#                                  flags (1 = deflate) | key check 32
+#   keys: scrypt(passphrase NFC UTF-8, salt, N, r, p) -> 32 bytes encryption key + 32 bytes check key
+#   key check: keyed BLAKE2b-256 of the first 44 header bytes
+#   body: chunks of `chunk size` plaintext bytes (the last one may be shorter or empty), each XORed with
+#         SHAKE-256(key, nonce, chunk number, last flag) and followed by a 32-byte keyed BLAKE2b tag over the whole
+#         header, chunk number, last flag, length and ciphertext. Swapped, removed, added or cut chunks fail.
+#   plaintext: a tar stream (PAX) of the sealed items, first member .dee-index.json (counts, sizes), last member
+#         .dee-manifest.json (SHA-256 of every file). Names, sizes and dates are only inside the sealed part.
+DEE_MAGIC = b"DEE"
+DEE_VERSION = 1
+DEE_LOGN, DEE_R, DEE_P = 17, 8, 1          # about 128 MB of memory and 0.3-0.5 s per try
+DEE_CHUNK = 1 << 20
+DEE_TAG = 32
+DEE_HEAD = "<3sBBBB16s16sIB32s"
+DEE_HEAD_LEN = _st.calcsize(DEE_HEAD)       # 76
+DEE_FLAG_DEFLATE = 1
+DEE_INDEX = ".dee-index.json"
+DEE_MANIFEST = ".dee-manifest.json"
+DEE_MIN_PASS = 10
+PACKED_EXT = set(".zip .rar .7z .gz .tgz .bz2 .xz .zst .cab .jpg .jpeg .png .gif .webp .heic .heif .avif .mp4 .m4v"
+                 " .mkv .avi .mov .wmv .webm .mp3 .m4a .aac .ogg .opus .flac .wma .docx .xlsx .pptx .pdf .epub .iso"
+                 " .dee .msi .apk .jar".split())
+
+
+class DeeError(Exception):
+    pass
+
+
+class DeeWrongPass(DeeError):
+    pass
+
+
+class DeeDamaged(DeeError):
+    def __init__(self, msg, frac=None):
+        DeeError.__init__(self, msg)
+        self.frac = frac
+
+
+def dee_norm(passphrase):
+    return unicodedata.normalize("NFC", passphrase).encode("utf-8")
+
+
+def dee_keys(passphrase, salt, logn, r, p):
+    k = hashlib.scrypt(dee_norm(passphrase), salt=salt, n=1 << logn, r=r, p=p,
+                       maxmem=256 * r * (1 << logn) + (32 << 20), dklen=64)
+    return k[:32], k[32:]
+
+
+def dee_keycheck(mac_key, prefix):
+    return hashlib.blake2b(prefix, key=mac_key, digest_size=32, person=b"dee-keycheck").digest()
+
+
+def _dee_stream(enc_key, nonce, i, last, n):
+    return hashlib.shake_256(b"dee-stream" + enc_key + nonce + _st.pack("<QB", i, last)).digest(n)
+
+
+def _xor(data, pad):
+    if not data:
+        return b""
+    return (int.from_bytes(data, "little") ^ int.from_bytes(pad, "little")).to_bytes(len(data), "little")
+
+
+def _dee_tag(mac_key, header, i, last, ct):
+    h = hashlib.blake2b(key=mac_key, digest_size=DEE_TAG, person=b"dee-chunk")
+    h.update(header)
+    h.update(_st.pack("<QBI", i, last, len(ct)))
+    h.update(ct)
+    return h.digest()
+
+
+def read_dee_header(f):
+    """(fields dict, raw header bytes) of an open .dee file; DeeError when it isn't one dsize can open."""
+    raw = f.read(DEE_HEAD_LEN)
+    if len(raw) < DEE_HEAD_LEN or raw[:3] != DEE_MAGIC:
+        raise DeeError("this is not a sealed .dee file")
+    magic, ver, logn, r, p, salt, nonce, chunk, flags, check = _st.unpack(DEE_HEAD, raw)
+    if ver != DEE_VERSION:
+        raise DeeError("this .dee file uses format %d; this dsize opens format %d - a newer dsize is needed"
+                       % (ver, DEE_VERSION))
+    if not (10 <= logn <= 20 and 1 <= r <= 16 and 1 <= p <= 4 and 4096 <= chunk <= (16 << 20)) or flags & ~1:
+        raise DeeError("the header of this .dee file is damaged (settings out of range)")
+    return {"version": ver, "logn": logn, "r": r, "p": p, "salt": salt, "nonce": nonce, "chunk": chunk,
+            "flags": flags, "check": check}, raw
+
+
+class DeeWriter(object):
+    """File-like: everything written is (deflated,) cut into chunks, encrypted and tagged into fileobj."""
+    def __init__(self, fileobj, passphrase, compress=True, logn=None, chunk=None):
+        self.f = fileobj
+        logn = DEE_LOGN if logn is None else logn
+        self.chunk = chunk or DEE_CHUNK
+        salt, self.nonce = os.urandom(16), os.urandom(16)
+        self.enc, self.mac = dee_keys(passphrase, salt, logn, DEE_R, DEE_P)
+        flags = DEE_FLAG_DEFLATE if compress else 0
+        prefix = _st.pack(DEE_HEAD[:-3], DEE_MAGIC, DEE_VERSION, logn, DEE_R, DEE_P, salt, self.nonce, self.chunk, flags)
+        self.header = prefix + dee_keycheck(self.mac, prefix)
+        self.f.write(self.header)
+        self.z = zlib.compressobj(3) if compress else None
+        self.buf = bytearray()
+        self.i = 0
+        self.plain = 0               # bytes given to write()
+        self.closed = False
+
+    def _emit(self, data, last):
+        ct = _xor(bytes(data), _dee_stream(self.enc, self.nonce, self.i, last, len(data)))
+        self.f.write(ct)
+        self.f.write(_dee_tag(self.mac, self.header, self.i, last, ct))
+        self.i += 1
+
+    def _push(self, data):
+        self.buf += data
+        while len(self.buf) > self.chunk:          # always keep the last chunk back: it gets the 'last' flag
+            self._emit(self.buf[:self.chunk], 0)
+            del self.buf[:self.chunk]
+
+    def write(self, data):
+        self.plain += len(data)
+        self._push(self.z.compress(data) if self.z else data)
+        return len(data)
+
+    def close(self):
+        if self.closed:
+            return
+        if self.z:
+            self._push(self.z.flush())
+        self._emit(self.buf, 1)
+        self.buf = bytearray()
+        self.closed = True
+
+    def flush(self):
+        pass
+
+
+class DeeReader(object):
+    """File-like over a .dee: checks the passphrase at once (DeeWrongPass), then every chunk's tag as it is read
+    (DeeDamaged with where). Nothing unchecked is ever handed on."""
+    def __init__(self, fileobj, passphrase, size=None, on_bytes=None):
+        self.f = fileobj
+        self.size = size
+        self.on_bytes = on_bytes
+        info, self.header = read_dee_header(fileobj)
+        self.info = info
+        self.enc, self.mac = dee_keys(passphrase, info["salt"], info["logn"], info["r"], info["p"])
+        if not hmac_eq(dee_keycheck(self.mac, self.header[:-32]), info["check"]):
+            raise DeeWrongPass("wrong passphrase, or this file was changed")
+        self.chunk = info["chunk"]
+        self.z = zlib.decompressobj() if info["flags"] & DEE_FLAG_DEFLATE else None
+        self.i = 0
+        self.out = bytearray()
+        self.done = False
+        self.pending = self.f.read(self.chunk + DEE_TAG)
+
+    def _where(self):
+        try:
+            pos = self.f.tell()
+            return min(1.0, pos / float(self.size)) if self.size else None
+        except (OSError, ValueError):
+            return None
+
+    def _next(self):
+        cur = self.pending
+        if not cur:
+            raise DeeDamaged("the file ends too early", self._where())
+        self.pending = self.f.read(self.chunk + DEE_TAG)
+        last = 0 if self.pending else 1
+        if len(cur) < DEE_TAG or (not last and len(cur) != self.chunk + DEE_TAG):
+            raise DeeDamaged("a piece of the file is missing", self._where())
+        ct, tag = cur[:-DEE_TAG], cur[-DEE_TAG:]
+        if not hmac_eq(_dee_tag(self.mac, self.header, self.i, last, ct), tag):
+            raise DeeDamaged("the file is damaged or was changed", self._where())
+        data = _xor(ct, _dee_stream(self.enc, self.nonce_(), self.i, last, len(ct)))
+        self.i += 1
+        if self.on_bytes:
+            self.on_bytes(len(cur))
+        if self.z:
+            data = self.z.decompress(data)
+            if last:
+                data += self.z.flush()
+        self.out += data
+        if last:
+            self.done = True
+
+    def nonce_(self):
+        return self.info["nonce"]
+
+    def read(self, n=-1):
+        while not self.done and (n < 0 or len(self.out) < n):
+            self._next()
+        if n < 0:
+            n = len(self.out)
+        data = bytes(self.out[:n])
+        del self.out[:n]
+        return data
+
+    def drain(self):
+        """Read and check every remaining chunk (so a file damaged after the end of the tar is still caught)."""
+        while not self.done:
+            self._next()
+            self.out = bytearray()
+
+
+def hmac_eq(a, b):
+    import hmac
+    return hmac.compare_digest(a, b)
+
+
+class _HashRead(object):
+    """Reads a file for tarfile while hashing it and counting bytes."""
+    def __init__(self, f, on_bytes=None):
+        self.f, self.h, self.on_bytes = f, hashlib.sha256(), on_bytes
+
+    def read(self, n=-1):
+        b = self.f.read(n)
+        self.h.update(b)
+        if self.on_bytes and b:
+            self.on_bytes(len(b))
+        return b
+
+
+def seal_plan(items):
+    """items [(type, path)] -> (entries [(arcname, path, is_dir, size)], links left out, problems).
+    Top-level names stay as they are (a second 'a.txt' becomes 'a (2).txt'); links are never followed."""
+    entries, links, bad, used = [], 0, [], set()
+    for t, p in items:
+        base = os.path.basename(disp(p).rstrip("\\/")) or (os.path.splitdrive(p)[0].rstrip(":") or "item")
+        name, n = base, 2
+        while name.lower() in used:
+            stem, ext = os.path.splitext(base) if t == "file" else (base, "")
+            name = "%s (%d)%s" % (stem, n, ext)
+            n += 1
+        used.add(name.lower())
+        if t == "file":
+            try:
+                entries.append((name, p, False, os.stat(lp(p)).st_size))
+            except OSError as ex:
+                bad.append((p, str(ex)))
+            continue
+        entries.append((name, p, True, 0))
+        for d, dirs, files in os.walk(lp(p)):
+            rel = os.path.relpath(d, lp(p))
+            keep = []
+            for x in sorted(dirs):
+                if is_link(os.path.join(d, x)):
+                    links += 1
+                else:
+                    keep.append(x)
+                    entries.append(("/".join([name] + ([] if rel == "." else rel.split(os.sep)) + [x]),
+                                    disp(os.path.join(d, x)), True, 0))
+            dirs[:] = keep
+            for x in sorted(files):
+                fp = os.path.join(d, x)
+                if is_link(fp):
+                    links += 1
+                    continue
+                try:
+                    sz = os.stat(fp).st_size
+                except OSError as ex:
+                    bad.append((disp(fp), str(ex)))
+                    continue
+                entries.append(("/".join([name] + ([] if rel == "." else rel.split(os.sep)) + [x]), disp(fp), False, sz))
+    return entries, links, bad
+
+
+def mostly_packed(entries):
+    """True when compressing would only cost time: most of the data is photos, video, archives (by extension), or
+    the biggest files' first 256 KB hardly shrink (random or already compressed data)."""
+    files = [e for e in entries if not e[2]]
+    total = sum(e[3] for e in files) or 1
+    packed = sum(e[3] for e in files if os.path.splitext(e[0])[1].lower() in PACKED_EXT)
+    if packed * 2 > total:
+        return True
+    raw = small = 0
+    for name, p, is_dir, size in sorted((e for e in files if os.path.splitext(e[0])[1].lower() not in PACKED_EXT),
+                                        key=lambda e: e[3], reverse=True)[:8]:
+        try:
+            with open(lp(p), "rb") as f:
+                b = f.read(256 * 1024)
+        except OSError:
+            continue
+        raw += len(b) * size
+        small += len(zlib.compress(b, 1)) * size
+    return raw > 0 and small > raw * 0.9 and (total - packed) > (1 << 20)
+
+
+def _tar_info(name, is_dir, size, mtime, mode=None):
+    import tarfile
+    ti = tarfile.TarInfo(name)
+    ti.type = tarfile.DIRTYPE if is_dir else tarfile.REGTYPE
+    ti.size = 0 if is_dir else size
+    ti.mtime = int(mtime or time.time())
+    ti.mode = (mode or (0o755 if is_dir else 0o644)) & 0o7777
+    ti.uid = ti.gid = 0
+    ti.uname = ti.gname = ""
+    return ti
+
+
+def seal_write(out_path, entries, passphrase, compress=None, on_bytes=None, on_file=None, logn=None):
+    """Write the .dee (to out_path + '.part' first). Returns {arcname: sha256}. Any error or Ctrl+C removes the
+    partial file and goes on up."""
+    import tarfile
+    if compress is None:
+        compress = not mostly_packed(entries)
+    tmp = out_path + ".part"
+    shas = {}
+    total = sum(e[3] for e in entries)
+    try:
+        with open(lp(tmp), "xb") as raw:
+            w = DeeWriter(raw, passphrase, compress=compress, logn=logn)
+            tar = tarfile.open(fileobj=w, mode="w|", format=tarfile.PAX_FORMAT)
+            idx = json.dumps({"format": DEE_VERSION, "made_by": "dsize %s" % VERSION, "created": time.time(),
+                              "files": sum(1 for e in entries if not e[2]), "folders": sum(1 for e in entries if e[2]),
+                              "bytes": total, "top": sorted(set(e[0].split("/")[0] for e in entries))}).encode("utf-8")
+            tar.addfile(_tar_info(DEE_INDEX, False, len(idx), time.time()), io.BytesIO(idx))
+            for name, p, is_dir, size in entries:
+                try:
+                    st = os.stat(lp(p))
+                except OSError as ex:
+                    raise DeeError("%s can't be read any more: %s" % (p, ex))
+                if is_dir:
+                    tar.addfile(_tar_info(name, True, 0, st.st_mtime))
+                    continue
+                if on_file:
+                    on_file(name)
+                with open(lp(p), "rb") as f:
+                    if st.st_size != size:
+                        size = st.st_size
+                    hr = _HashRead(f, on_bytes)
+                    tar.addfile(_tar_info(name, False, size, st.st_mtime, st.st_mode), hr)
+                    if f.read(1):
+                        raise DeeError("%s grew while it was being sealed - close the program using it and try again" % p)
+                shas[name] = hr.h.hexdigest()
+            man = json.dumps({"format": DEE_VERSION, "sha256": shas}, ensure_ascii=False).encode("utf-8")
+            tar.addfile(_tar_info(DEE_MANIFEST, False, len(man), time.time()), io.BytesIO(man))
+            tar.close()
+            w.close()
+            raw.flush()
+            os.fsync(raw.fileno())
+        if os.path.exists(lp(out_path)):
+            raise DeeError("%s appeared while sealing - nothing was overwritten" % out_path)
+        os.replace(lp(tmp), lp(out_path))
+        return shas
+    except BaseException:
+        _drop_copy(tmp)
+        raise
+
+
+def dee_safe_name(name):
+    """The parts of a name inside a .dee, or None when it must be refused (absolute, .., drive letter, empty).
+    On Windows, characters Windows forbids become _ (Linux names can hold them)."""
+    if not name or "\x00" in name:
+        return None
+    n = name.replace("\\", "/")
+    if n.startswith("/") or re.match(r"^[A-Za-z]:", n):
+        return None
+    parts = [x for x in n.split("/") if x not in ("", ".")]
+    if not parts or any(x == ".." for x in parts):
+        return None
+    if IS_WIN:
+        parts = [_safe_part(x) if name_problem(x) else x for x in parts]
+    return parts
+
+
+def unseal_read(path, passphrase, dest_parent=None, list_only=False, on_bytes=None, on_file=None, check_space=None):
+    """Open a .dee. list_only: returns {'files': [(name, size, mtime)], ...} after checking every chunk, nothing
+    written. Otherwise unpacks into a hidden partial folder in dest_parent, checks every file against the manifest,
+    and only then renames it to <stem>_unsealed (or (2)...). Returns a result dict. Errors: DeeWrongPass,
+    DeeDamaged, DeeError; nothing is left behind on any of them."""
+    import tarfile
+    size = os.path.getsize(lp(path))
+    res = {"files": [], "folders": 0, "bytes": 0, "refused": [], "renamed": 0, "index": None, "dest": None}
+    partial = None
+    try:
+        with open(lp(path), "rb") as raw:
+            rd = DeeReader(raw, passphrase, size=size, on_bytes=on_bytes)
+            if not list_only:
+                stem = os.path.splitext(os.path.basename(path))[0]
+                partial = os.path.join(dest_parent, ".dee-partial-%s" % base64.b32encode(os.urandom(5)).decode().lower())
+                os.makedirs(lp(partial))
+                if IS_WIN:
+                    try:
+                        import ctypes
+                        ctypes.windll.kernel32.SetFileAttributesW(lp(partial), 0x2)
+                    except Exception:
+                        pass
+            got, manifest = {}, None
+            tar = tarfile.open(fileobj=rd, mode="r|")
+            first = True
+            for m in tar:
+                if first:
+                    first = False
+                    if m.name == DEE_INDEX and m.isfile() and m.size < (1 << 20):
+                        try:
+                            res["index"] = json.loads(tar.extractfile(m).read().decode("utf-8"))
+                        except ValueError:
+                            res["index"] = None
+                        if check_space and isinstance(res["index"], dict):
+                            check_space(int(res["index"].get("bytes") or 0))
+                        continue
+                if m.name == DEE_MANIFEST and m.isfile() and m.size < (64 << 20):
+                    try:
+                        manifest = json.loads(tar.extractfile(m).read().decode("utf-8"))
+                    except ValueError:
+                        raise DeeDamaged("the list of fingerprints inside is unreadable")
+                    continue
+                parts = dee_safe_name(m.name)
+                if parts is None or not (m.isfile() or m.isdir()):
+                    res["refused"].append((m.name, "a link, device or a name that points outside the folder"
+                                           if parts is not None else "a name that points outside the folder"))
+                    continue
+                if m.isdir():
+                    res["folders"] += 1
+                    if not list_only:
+                        os.makedirs(lp(os.path.join(partial, *parts)), exist_ok=True)
+                    continue
+                f = tar.extractfile(m)
+                h = hashlib.sha256()
+                if list_only:
+                    while True:
+                        b = f.read(COPY_BLOCK)
+                        if not b:
+                            break
+                        h.update(b)
+                else:
+                    if on_file:
+                        on_file(m.name)
+                    folder = os.path.join(partial, *parts[:-1])
+                    os.makedirs(lp(folder), exist_ok=True)
+                    target = os.path.join(folder, parts[-1])
+                    if os.path.exists(lp(target)):             # a.txt and A.txt from Linux land on one Windows name
+                        target = unique_path(folder, parts[-1])
+                        res["renamed"] += 1
+                    with open(lp(target), "xb") as out:
+                        while True:
+                            b = f.read(COPY_BLOCK)
+                            if not b:
+                                break
+                            h.update(b)
+                            out.write(b)
+                    try:
+                        os.utime(lp(target), (m.mtime, m.mtime))
+                    except (OSError, OverflowError, ValueError):
+                        pass
+                got[m.name] = h.hexdigest()
+                res["files"].append((m.name, m.size, m.mtime))
+                res["bytes"] += m.size
+            tar.close()
+            rd.drain()
+        if manifest is None or not isinstance(manifest.get("sha256"), dict):
+            raise DeeDamaged("the list of fingerprints at the end is missing", 1.0)
+        want = manifest["sha256"]
+        wrong = [n for n, d in got.items() if want.get(n) != d]
+        missing = [n for n in want if n not in got and dee_safe_name(n) is not None]
+        if wrong or missing:
+            raise DeeDamaged("%d file%s inside do not match their fingerprint" % (
+                len(wrong) + len(missing), "" if len(wrong) + len(missing) == 1 else "s"), None)
+        if not list_only:
+            final = unique_path(dest_parent, "%s_unsealed" % stem)
+            os.rename(lp(partial), lp(final))
+            partial = None
+            if IS_WIN:
+                try:
+                    import ctypes
+                    ctypes.windll.kernel32.SetFileAttributesW(lp(final), 0x80)
+                except Exception:
+                    pass
+            res["dest"] = final
+        return res
+    except tarfile.TarError as ex:
+        raise DeeDamaged("the contents can't be read (%s)" % ex)
+    except zlib.error as ex:
+        raise DeeDamaged("the contents can't be unpacked (%s)" % ex)
+    finally:
+        if partial:
+            shutil.rmtree(lp(partial), onerror=_retry_writable)
+
+
+def seal_check(out_path, passphrase, shas, on_bytes=None):
+    """Verify after seal: re-read the new .dee, check every tag and every file's SHA-256 against the ones taken
+    while sealing. Nothing is written. Returns None, or what is wrong."""
+    try:
+        res = unseal_read(out_path, passphrase, list_only=True, on_bytes=on_bytes)
+    except DeeError as ex:
+        return str(ex)
+    got = dict((n, None) for n, _, _ in res["files"])
+    if set(got) != set(shas):
+        return "the sealed file holds %d files, %d were sealed" % (len(got), len(shas))
+    return None
+
+
+def dee_registered():
+    """The command a .dee double-click runs for this Windows account, or None."""
+    if not IS_WIN:
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\dsize.sealed\shell\open\command") as k:
+            return winreg.QueryValue(k, None) or None
+    except OSError:
+        return None
+
+
+def dee_open_command():
+    """What a double-click on a .dee should run: the portable launcher (dsize.cmd) when it is there."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    launcher = os.path.join(here, "dsize.cmd")
+    if os.path.isfile(launcher):
+        return '"%s" --unseal "%%1"' % launcher
+    return '"%s" "%s" --unseal "%%1"' % (sys.executable, os.path.abspath(__file__))
+
+
+def dee_register(on=True):
+    """1.15 (Chokepoint Labs): .dee double-click opens dsize at unseal - for this Windows account only (HKCU, no admin).
+    Returns None or an error text."""
+    if not IS_WIN:
+        return "double-click registration is for Windows"
+    import winreg
+    base = r"Software\Classes"
+    try:
+        if on:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base + r"\.dee") as k:
+                winreg.SetValue(k, "", winreg.REG_SZ, "dsize.sealed")
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base + r"\dsize.sealed") as k:
+                winreg.SetValue(k, "", winreg.REG_SZ, "dsize sealed file")
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base + r"\dsize.sealed\shell\open\command") as k:
+                winreg.SetValue(k, "", winreg.REG_SZ, dee_open_command())
+        else:
+            for sub in (r"\dsize.sealed\shell\open\command", r"\dsize.sealed\shell\open", r"\dsize.sealed\shell",
+                        r"\dsize.sealed"):
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, base + sub)
+                except OSError:
+                    pass
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base + r"\.dee") as k:
+                    mine = winreg.QueryValue(k, None) == "dsize.sealed"
+                if mine:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, base + r"\.dee")
+            except OSError:
+                pass
+        try:
+            import ctypes
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)      # SHCNE_ASSOCCHANGED
+        except Exception:
+            pass
+        return None
+    except OSError as ex:
+        return str(ex)
+
+
+def ask_secret(prompt):
+    """Hidden passphrase prompt (nothing is shown while typing). Tests replace this."""
+    import getpass
+    return getpass.getpass(prompt)
+
+
+def pass_problem(pw):
+    if len(pw) < DEE_MIN_PASS:
+        return "at least %d characters, please (4 or more random words are best)" % DEE_MIN_PASS
+    if len(set(pw)) < 4:
+        return "that is too repetitive - use 4 or more random words"
+    return None
+
+
+class Stamp(Live):
+    """1.15 seal / unseal: wax-seal stamp. Sealing: files drop into a box, Dee holds the stamp over it, eyes fill.
+    Checking: the box is shut and Dee reads it back. Unsealing: the seal cracks open (◉ -> ○)."""
+    def __init__(self, mode, total_bytes):
+        self.mode, self.total, self.bytes, self.name = mode, max(total_bytes, 1), 0, ""
+        Live.__init__(self, self._render)
+
+    def add(self, k):
+        self.bytes += k
+        self.poke()
+
+    def item(self, name):
+        self.name = name
+        self.poke(True)
+
+    def phase(self, mode, total=None):
+        self.mode, self.bytes = mode, 0
+        if total is not None:
+            self.total = max(total, 1)
+        self.poke(True)
+
+    def _render(self, tick):
+        frac = max(0.0, min(1.0, self.bytes / float(self.total)))
+        dot = " %s " % T.g("dot")
+        tm = T.c("meta", clock(self.t0, frac))
+        words = {"seal": "sealing", "check": "checking", "unseal": "unsealing", "list": "reading"}[self.mode]
+        amount = "%s of %s" % (hs(self.bytes), hs(self.total))
+        if not T.animate:
+            return ["  " + dot.join(x for x in ("%s %.0f%%" % (words, frac * 100), amount, T.c("meta", self.name), tm) if x)]
+        w = 8
+        full = int(round(frac * w))
+        box = "[" + T.c("dee", T.g("sealbox") * full) + T.c("dust", T.g("bin") * (w - full)) + "]"
+        face = T.face("working", frac, tick)
+        if self.mode == "seal":
+            art = "%s %s %s%s %s" % (T.c("dust", T.g("box") * 3), T.c("meta", T.g("line") + T.g("head")), box,
+                                     T.c("warn", T.g("stamp")), face)
+        elif self.mode in ("check", "list"):
+            art = "%s %s %s" % (box, T.c("error", T.g("seal")), face)
+        else:
+            mark = T.g("seal") if tick % 6 < 3 else T.g("cracked")
+            art = "%s %s %s %s" % (T.c("error", mark), face, T.c("meta", T.g("line") + T.g("head")), box)
+        return ["  %s  %s  %s" % (art, T.c("eyes", "%3.0f%%" % (frac * 100)), words),
+                "  " + dot.join(x for x in (amount, T.c("meta", self.name), tm) if x)]
+
+# ---------- 1.15: Hunter - run a saved hunt profile, visibly, with the PC's owner present (spec 11) ----------
+# Boundary agreed with Chokepoint Labs: Hunter always runs in a normal visible window with someone at the keyboard.
+# It shows the splash, a plan screen that waits for the owner, and the report. It never copies silently, never
+# starts on USB insert, at log-on or on a schedule, and the profile format has no field for any of that.
+HUNT_KEYS = ("name", "search", "name_contains", "text_contains", "types", "size", "modified", "exclude",
+             "include_system", "action", "destination", "layout", "verify", "notes")
+HUNT_FORBIDDEN = ("silent", "hidden", "hide", "quiet", "autorun", "auto_run", "autostart", "auto_start", "startup",
+                  "schedule", "background", "minimi", "stealth", "on_insert", "usb", "logon", "login", "invisible",
+                  "no_report", "noreport", "no_splash", "nosplash", "no_plan", "skip_plan")
+HUNT_TYPE_WORDS = {"pdf": "pdf", "word": "word", "excel": "excel", "ppt": "ppt", "powerpoint": "ppt", "text": "text",
+                   "document": "document", "documents": "document", "docs": "document", "image": "image",
+                   "images": "image", "photo": "image", "photos": "image", "picture": "image", "pictures": "image",
+                   "video": "video", "videos": "video", "audio": "audio", "music": "audio", "archive": "archive",
+                   "archives": "archive", "program": "program", "programs": "program"}
+HUNT_TEMPLATE = collections.OrderedDict([
+    ("name", "Tax papers 2023"),
+    ("search", ["%USERPROFILE%\\Documents", "%USERPROFILE%\\Desktop", "%USERPROFILE%\\Downloads"]),
+    ("name_contains", ["tax", "invoice"]),
+    ("text_contains", []),
+    ("types", ["pdf", "excel", "word"]),
+    ("size", {"min": "1KB", "max": "50MB"}),
+    ("modified", {"after": "2023-01-01", "before": ""}),
+    ("exclude", ["node_modules", "Temp"]),
+    ("include_system", False),
+    ("action", "copy"),
+    ("destination", "hunts\\results"),
+    ("layout", "tree"),
+    ("notes", "Copies matches to the destination; the originals are not touched. Edit any value, then: hunt <name>"),
+])
+
+
+def app_dir():
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def hunt_dirs():
+    """Where hunt profiles live: <dsize folder>\\hunts (portable zip), and the data folder's hunts."""
+    out = [os.path.join(app_dir(), "hunts"), os.path.join(data_dir(), "hunts")]
+    return [d for i, d in enumerate(out) if d not in out[:i]]
+
+
+def hunt_slug(name):
+    s = re.sub(r"[^\w\-]+", "-", (name or "").strip().lower(), flags=re.U).strip("-")
+    return s[:60] or "hunt"
+
+
+def hunt_profiles():
+    """{slug: path} of every profile found (the dsize folder wins over the data folder)."""
+    out = collections.OrderedDict()
+    for d in hunt_dirs():
+        for p in sorted(glob.glob(os.path.join(d, "*.json"))):
+            out.setdefault(os.path.splitext(os.path.basename(p))[0].lower(), p)
+    return out
+
+
+def hunt_find(word):
+    """Profile path for a name, a slug or a path, or None."""
+    w = (word or "").strip().strip('"')
+    if not w:
+        return None
+    if os.path.isfile(w):
+        return os.path.abspath(w)
+    profs = hunt_profiles()
+    for key in (w.lower(), hunt_slug(w), os.path.splitext(w)[0].lower()):
+        if key in profs:
+            return profs[key]
+    return None
+
+
+def _expand(p):
+    p = os.path.expandvars(os.path.expanduser(p.strip()))
+    if IS_WIN and re.match(r"^[A-Za-z]:$", p):
+        p += "\\"
+    return p
+
+
+def _hunt_date(text, field):
+    t = str(text or "").strip()
+    if not t:
+        return None
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", t)
+    if m:
+        try:
+            return time.mktime((int(m.group(1)), int(m.group(2)), int(m.group(3)), 0, 0, 0, 0, 0, -1))
+        except (OverflowError, ValueError):
+            raise ValueError("%s: %s is not a date" % (field, t))
+    sec = parse_age(t)
+    if sec is None:
+        raise ValueError("%s: use a date like 2023-01-31, or an age like 6m or 2y (got %s)" % (field, t))
+    return time.time() - sec
+
+
+def hunt_load(path):
+    """Read and check a profile. Returns (profile dict with parsed values, [notes]); ValueError when it can't run."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            raw = json.load(f, object_pairs_hook=collections.OrderedDict)
+    except ValueError as ex:
+        raise ValueError("%s is not valid JSON: %s" % (os.path.basename(path), ex))
+    if not isinstance(raw, dict):
+        raise ValueError("a hunt profile is a JSON object { ... }")
+    bad = [k for k in raw if any(w in k.lower().replace("-", "_") for w in HUNT_FORBIDDEN)]
+    if bad:
+        raise ValueError("this profile has %s. Hunter only runs visibly, with the PC's owner watching, and always"
+                         " shows its plan and report - remove %s to use it" % (
+                             ", ".join('"%s"' % k for k in bad), "that field" if len(bad) == 1 else "those fields"))
+    notes = ["unknown field \"%s\" is ignored" % k for k in raw if k not in HUNT_KEYS]
+
+    def words(key):
+        v = raw.get(key) or []
+        if isinstance(v, str):
+            v = [v]
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            raise ValueError("%s must be a list of words, e.g. [\"tax\", \"invoice\"]" % key)
+        return [x.strip() for x in v if x.strip()]
+    prof = {"name": str(raw.get("name") or os.path.splitext(os.path.basename(path))[0]), "path": path}
+    prof["search_raw"] = words("search")
+    if not prof["search_raw"]:
+        raise ValueError("search is empty - list the folders to look in, e.g. [\"%USERPROFILE%\\\\Documents\"]")
+    prof["search"] = [_expand(p) for p in prof["search_raw"]]
+    prof["name_contains"] = [w.lower() for w in words("name_contains")]
+    prof["text_contains"] = [w.lower() for w in words("text_contains")]
+    prof["exclude"] = [w.lower() for w in words("exclude")]
+    kinds, exts = set(), set()
+    for t in words("types"):
+        low = t.lower()
+        if low in HUNT_TYPE_WORDS:
+            kinds.add(HUNT_TYPE_WORDS[low])
+        elif re.match(r"^\.?[\w\-]{1,12}$", low):
+            exts.add("." + low.lstrip("."))
+        else:
+            raise ValueError("types: %s is not a type or extension (pdf, word, excel, image, video, ..., or jpg)" % t)
+    prof["kinds"], prof["exts"] = kinds, exts
+    size = raw.get("size") or {}
+    if not isinstance(size, dict):
+        raise ValueError('size is {"min": "10KB", "max": "50MB"}')
+    prof["min"] = prof["max"] = None
+    for k in ("min", "max"):
+        v = size.get(k)
+        if v not in (None, "", 0):
+            b = parse_size(str(v)) if not isinstance(v, (int, float)) else int(v)
+            if b is None:
+                raise ValueError("size %s: %s is not a size (10KB, 5MB, 2GB)" % (k, v))
+            prof[k] = b
+    mod = raw.get("modified") or {}
+    if not isinstance(mod, dict):
+        raise ValueError('modified is {"after": "2023-01-01", "before": "2y"}')
+    prof["after"] = _hunt_date(mod.get("after"), "modified after")
+    prof["before"] = _hunt_date(mod.get("before"), "modified before")
+    prof["after_raw"], prof["before_raw"] = str(mod.get("after") or ""), str(mod.get("before") or "")
+    prof["include_system"] = bool(raw.get("include_system"))
+    act = str(raw.get("action") or "copy").lower()
+    if act not in ("copy", "move"):
+        raise ValueError("action is \"copy\" (the default) or \"move\"")
+    prof["action"] = act
+    lay = str(raw.get("layout") or "tree").lower()
+    if lay not in ("tree", "flat"):
+        raise ValueError("layout is \"tree\" (keep the folder structure, the default) or \"flat\"")
+    prof["layout"] = lay
+    prof["verify"] = raw.get("verify", True) is not False
+    dest = str(raw.get("destination") or "hunts\\results")
+    dest = _expand(dest.replace("/", os.sep).replace("\\", os.sep))
+    prof["destination"] = os.path.normpath(dest if os.path.isabs(dest) else os.path.join(app_dir(), dest))
+    if not (prof["name_contains"] or prof["text_contains"] or kinds or exts or prof["min"] or prof["max"]
+            or prof["after"] or prof["before"]):
+        raise ValueError("this profile has no filter at all, so it would copy every file - add name_contains,"
+                         " types, size or modified")
+    return prof, notes
+
+
+def hunt_filters_text(prof):
+    out = []
+    if prof["name_contains"]:
+        out.append("name has %s" % " or ".join(prof["name_contains"]))
+    if prof["text_contains"]:
+        out.append("text has %s" % " and ".join(prof["text_contains"]))
+    kinds = sorted(prof["kinds"]) + sorted(prof["exts"])
+    if kinds:
+        out.append(", ".join(kinds))
+    if prof["min"] or prof["max"]:
+        out.append("%s to %s" % (hs(prof["min"]) if prof["min"] else "any size", hs(prof["max"]) if prof["max"] else "any"))
+    if prof["after"]:
+        out.append("changed after %s" % fd(prof["after"]))
+    if prof["before"]:
+        out.append("changed before %s" % fd(prof["before"]))
+    if prof["exclude"]:
+        out.append("not in folders named %s" % ", ".join(prof["exclude"]))
+    return out
+
+
+def hunt_type_ok(prof, path):
+    if not prof["kinds"] and not prof["exts"]:
+        return True
+    ext = os.path.splitext(path)[1].lower()
+    if ext in prof["exts"]:
+        return True
+    k = doc_kind(path)
+    if k and (k in prof["kinds"] or "document" in prof["kinds"]):
+        return True
+    g = file_group(path)
+    return g in prof["kinds"]
+
+
+def hunt_name_ok(prof, name):
+    if not prof["name_contains"]:
+        return True
+    low = name.lower()
+    for w in prof["name_contains"]:
+        if any(c in w for c in "*?"):
+            if fnmatch.fnmatch(low, w):
+                return True
+        elif w in low:
+            return True
+    return False
+
+
+def hunt_text_ok(prof, path, size):
+    """True / False, or None when the file can't be read inside (not a document, protected...)."""
+    if not prof["text_contains"]:
+        return True
+    if not doc_kind(path):
+        return False
+    text, why = doc_text(path, size)
+    if text is None:
+        return None
+    low = text.lower()
+    if all(t in low for t in prof["text_contains"]):
+        return True
+    if path.lower().endswith(".pdf"):
+        sq = re.sub(r"\s+", "", low)
+        return all(re.sub(r"\s+", "", t) in sq for t in prof["text_contains"])
+    return False
+
+
+def hunt_search(prof, skip=(), on_progress=None):
+    """Walk the profile's folders on disk. Returns (matches [(size, mtime, path, root)], stats dict).
+    Links and junctions are not followed; system/app folders are left out unless include_system;
+    the destination and dsize's data folder are never searched. Ctrl+C stops (stats['stopped'])."""
+    stats = {"files": 0, "folders": 0, "unreadable": 0, "system": 0, "unread_text": 0, "online": 0, "stopped": False,
+             "missing": []}
+    skip = [os.path.normcase(os.path.abspath(s)).rstrip("\\/") for s in skip if s]
+    matches, seen = [], set()
+
+    def skipped(p):
+        np = os.path.normcase(p).rstrip("\\/")
+        return any(np == s or np.startswith(s + os.sep) for s in skip)
+    try:
+        for root in prof["search"]:
+            if not os.path.isdir(lp(root)):
+                stats["missing"].append(root)
+                continue
+            stack = [root]
+            while stack:
+                d = stack.pop()
+                if skipped(d):
+                    continue
+                stats["folders"] += 1
+                try:
+                    it = os.scandir(lp(d))
+                except OSError:
+                    stats["unreadable"] += 1
+                    continue
+                with it:
+                    for e in it:
+                        p = os.path.join(d, e.name)
+                        try:
+                            if e.is_symlink() or is_link(p):
+                                continue
+                            if e.is_dir(follow_symlinks=False):
+                                if e.name.lower() in prof["exclude"]:
+                                    continue
+                                if not prof["include_system"] and system_reason(p, is_file=False, deep=False):
+                                    stats["system"] += 1
+                                    continue
+                                stack.append(p)
+                                continue
+                            if not e.is_file(follow_symlinks=False):
+                                continue
+                            stats["files"] += 1
+                            if on_progress and stats["files"] % 200 == 0:
+                                on_progress(stats, len(matches), d)
+                            if not hunt_name_ok(prof, e.name) or not hunt_type_ok(prof, e.name):
+                                continue
+                            st = e.stat(follow_symlinks=False)
+                            sz, mt = st.st_size, st.st_mtime
+                            if (prof["min"] and sz < prof["min"]) or (prof["max"] and sz > prof["max"]):
+                                continue
+                            if (prof["after"] and mt < prof["after"]) or (prof["before"] and mt >= prof["before"]):
+                                continue
+                            if not prof["include_system"] and system_reason(p, is_file=True, deep=False):
+                                stats["system"] += 1
+                                continue
+                            if getattr(st, "st_file_attributes", 0) & CLOUD_ATTRS:
+                                stats["online"] += 1          # online-only cloud file: copying would download it
+                                continue
+                            ok = hunt_text_ok(prof, p, sz)
+                            if ok is None:
+                                stats["unread_text"] += 1
+                                continue
+                            if not ok:
+                                continue
+                            key = os.path.normcase(os.path.abspath(p))
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            matches.append((sz, mt, disp(p), root))
+                            if on_progress:
+                                on_progress(stats, len(matches), d)
+                        except OSError:
+                            stats["unreadable"] += 1
+    except KeyboardInterrupt:
+        stats["stopped"] = True
+    return matches, stats
+
+
+def hunt_target(run_dir, path, root, layout):
+    """Where one match goes: tree = <run>\\<drive>\\<folders>\\name (the original structure), flat = side by side."""
+    if layout == "flat":
+        return run_dir, os.path.basename(path)
+    drive, rest = os.path.splitdrive(os.path.dirname(disp(path)))
+    parts = [drive.rstrip(":").strip("\\/") or "root"] if drive else []
+    parts += [_safe_part(x) for x in re.split(r"[\\/]", rest) if x]
+    return os.path.join(run_dir, *parts), os.path.basename(path)
+
+
+def hunt_report_html(prof, info, rows, stats):
+    """hunt_report.html: when, which PC and user, the profile, folders searched, filters, and every file."""
+    head = [("When", _esc(time.strftime("%Y-%m-%d %H:%M", time.localtime(info["started"])))),
+            ("Computer", _esc(platform.node() or "-")),
+            ("User", _esc(os.environ.get("USERNAME") or os.environ.get("USER") or "-")),
+            ("Profile", "%s <span class=\"meta\">(%s)</span>" % (_esc(prof["name"]), _esc(prof["path"]))),
+            ("Folders searched", "<br>".join(_esc(p) for p in prof["search"])),
+            ("Looking for", _esc(" · ".join(hunt_filters_text(prof)))),
+            ("Action", "<span class=\"%s\">%s</span>" % ("warn" if prof["action"] == "move" else "ok",
+                                                         "MOVE" if prof["action"] == "move" else
+                                                         "COPY (the originals were not touched)")),
+            ("Destination", _esc(info["run_dir"])),
+            ("Checked", "%s files in %s folders" % ("{:,}".format(stats["files"]), "{:,}".format(stats["folders"]))),
+            ("Duration", _esc(hms(info["ended"] - info["started"])))]
+    if stats.get("stopped"):
+        head.append(("Stopped", "<span class=\"warn\">the search was stopped with Ctrl+C before the end</span>"))
+    done = [r for r in rows if r[4] in ("copied", "moved", "renamed")]
+    body = [h_cards([("Matched", "{:,}".format(len(rows))), ("Done", "{:,}".format(len(done))),
+                     ("Size", hs(sum(r[0] for r in done))), ("Failed", "{:,}".format(sum(1 for r in rows if r[4] == "FAILED")))]),
+            "<h2>The hunt</h2>", h_kv(head), "<h2>Files</h2>"]
+    trs = []
+    for i, (sz, mt, src, dst, res, note) in enumerate(rows, 1):
+        cls = "err" if res == "FAILED" else "warn" if res in ("not copied", "skipped") else "ok"
+        trs.append([i, hs(sz), fd(mt), ("html", "<span class=\"%s\">%s</span>%s" % (
+            cls, _esc(res), (" <span class=\"meta\">(%s)</span>" % _esc(note)) if note else "")), src,
+            ("html", "&rarr; %s" % _esc(dst)) if dst else ""])
+    body.append(h_table(["#", "Size", "Modified", "Result", "Found at", "Copied to"], trs,
+                        ["n", "sz", "dt", "", "p", "p"]))
+    extra = []
+    if stats.get("missing"):
+        extra.append("Folders not found: %s" % ", ".join(stats["missing"]))
+    for k, what in (("system", "system/app files or folders left out"), ("unreadable", "items could not be read"),
+                    ("online", "online-only cloud files skipped (not downloaded)"),
+                    ("unread_text", "documents could not be read inside (protected or damaged)")):
+        if stats.get(k):
+            extra.append("%s %s" % ("{:,}".format(stats[k]), what))
+    if extra:
+        body.append("<h2>Notes</h2><ul>%s</ul>" % "".join("<li>%s</li>" % _esc(x) for x in extra))
+    sub = "%s &middot; %s &middot; run in a visible window with the owner present" % (
+        _esc(prof["name"]), _esc(time.strftime("%Y-%m-%d %H:%M", time.localtime(info["started"]))))
+    return html_page("Hunt report - %s" % prof["name"], "Hunt: %s" % prof["name"], sub, "".join(body))
+
+# ---------- 1.15: Hunter run and unseal flows (shared by the commands inside dsize and by --hunt / --unseal) ----------
+def interactive():
+    """Is someone at the keyboard of a visible console? Hunter refuses to run otherwise. Tests replace this."""
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _outside_profile(p):
+    home = os.path.normcase(os.path.abspath(os.path.expanduser("~"))).rstrip("\\/")
+    a = os.path.normcase(os.path.abspath(p)).rstrip("\\/")
+    return not (a == home or a.startswith(home + os.sep))
+
+
+def hunt_plan_lines(prof):
+    """The plan screen: every folder, every filter, the action and the destination with its free space."""
+    lab = lambda t: T.c("meta", "%-10s" % t)
+    lines = []
+    for i, p in enumerate(prof["search"]):
+        tag = ""
+        if not os.path.isdir(lp(p)):
+            tag = T.c("warn", "  (not found - skipped)")
+        elif _outside_profile(p):
+            tag = T.c("warn", "  (outside your user folder)")
+        lines.append("%s %s%s" % (lab("Searching" if i == 0 else ""), T.c("warn" if tag else "eyes", p), tag))
+    filt = hunt_filters_text(prof)
+    for i, f in enumerate(filt):
+        lines.append("%s %s" % (lab("For" if i == 0 else ""), T.c("eyes", f)))
+    if prof["text_contains"]:
+        lines.append("%s %s" % (lab(""), T.c("meta", "(reading inside documents makes the search slower)")))
+    if prof["action"] == "move":
+        lines.append("%s %s" % (lab("Action"), T.c("warn", "MOVE (the originals leave their folders; typed MOVE phrase)")))
+    else:
+        lines.append("%s %s" % (lab("Action"), T.c("ok", "COPY (the originals are not touched)")))
+    free = free_space(prof["destination"])
+    lines.append("%s %s%s" % (lab("To"), T.c("eyes", prof["destination"]),
+                              T.c("meta", "  (%s free)" % hs(free)) if free is not None else ""))
+    lines.append("%s %s" % (lab("Layout"), T.c("meta", "same folders as the originals (tree)" if prof["layout"] == "tree"
+                                                else "all side by side (flat)")))
+    if not prof["include_system"]:
+        lines.append("%s %s" % (lab(""), T.c("meta", "system and program folders are left out")))
+    return lines
+
+
+def show_hunt_plan(prof, notes=()):
+    lines = hunt_plan_lines(prof)
+    title = "Hunt: %s" % prof["name"]
+    if T.unicode and T.color != "none":
+        width = min(max([vis_len(l) for l in lines] + [len(title) + 4]) + 2, term_cols() - 4)
+        fr = lambda s: T.c("brand.3", s)
+        top = fr("┌─ ") + T.c("eyes", title) + fr(" " + "─" * max(width - len(title) - 3, 1) + "┐")
+        print("  " + top)
+        for l in lines:
+            print("  %s %s%s %s" % (fr("│"), fit(l, width - 2), " " * max(width - 2 - vis_len(fit(l, width - 2)), 0), fr("│")))
+        print("  " + fr("└" + "─" * width + "┘"))
+    else:
+        print(title)
+        for l in lines:
+            print("  " + l)
+    for n in notes:
+        print("  " + T.c("meta", "Note: " + n))
+    print("  " + T.c("meta", "Profile: %s" % prof["path"]))
+
+
+def hunt_wait(auto=False, seconds=5):
+    """The owner says go. Enter starts; anything else (or Esc) cancels. auto: a visible countdown, any key cancels."""
+    if auto:
+        _drain_keys()
+        for left in range(seconds, 0, -1):
+            sys.stdout.write("\r  %s Starting in %d%s press any key to cancel. " % (
+                T.face("thinking", None, left) or "", left, T.g("ell")))
+            sys.stdout.flush()
+            t_end = time.time() + 1.0
+            while time.time() < t_end:
+                if _key_pressed():
+                    _drain_keys()
+                    print("\n  Cancelled - nothing was searched or copied.")
+                    return False
+                time.sleep(0.05)
+        print()
+        return True
+    try:
+        ans = input("  Press Enter to start, or type n (or Esc) to cancel: ")
+    except (EOFError, KeyboardInterrupt):
+        ans = "n"
+    if ans.strip():
+        print("  Cancelled - nothing was searched or copied.")
+        return False
+    return True
+
+
+def hunt_run(prof, notes=(), auto=False):
+    """Plan screen, the owner's go, search, copy (or move after the typed phrase), report. Returns the result
+    rows [(size, mtime, source, destination, result, note)] or None when it did not run."""
+    if not interactive():
+        print("Hunter runs only in a visible window with someone at the keyboard (the PC's owner, agreeing)."
+              " Start it from dsize or dsize-hunt.cmd in a normal window.")
+        return None
+    show_hunt_plan(prof, notes)
+    why = protected_reason(prof["destination"])
+    if why and why != "drive root":
+        print("%s The destination %s is protected (%s). Choose another destination in the profile."
+              % (T.mark("warn"), prof["destination"], why))
+        return None
+    if not hunt_wait(auto):
+        return None
+    info = {"started": time.time()}
+    stamp = new_stamp("hunt", "moves")
+    run_dir = os.path.join(prof["destination"], "%s_%s" % (hunt_slug(prof["name"]), stamp))
+    info["run_dir"] = run_dir
+    job = Job("searching")
+    job.start()
+
+    def prog(stats, nmatch, folder):
+        job.set(stats["files"], disp(folder), "%s match%s" % ("{:,}".format(nmatch), "" if nmatch == 1 else "es"))
+    try:
+        matches, stats = hunt_search(prof, skip=(prof["destination"], data_dir()), on_progress=prog)
+    finally:
+        job.close()
+    total = sum(m[0] for m in matches)
+    print("%s %s file%s checked in %s folder%s %s %s match%s (%s)%s" % (
+        T.mark("warn" if stats["stopped"] else "done"), "{:,}".format(stats["files"]), "" if stats["files"] == 1 else "s",
+        "{:,}".format(stats["folders"]), "" if stats["folders"] == 1 else "s",
+        T.g("dot"), "{:,}".format(len(matches)), "" if len(matches) == 1 else "es", hs(total),
+        "  - stopped with Ctrl+C" if stats["stopped"] else ""))
+    for k, what in (("missing", "folder(s) not found"), ("system", "system/app items left out"),
+                    ("unreadable", "items unreadable"), ("online", "online-only cloud files skipped"),
+                    ("unread_text", "documents unreadable inside")):
+        v = len(stats[k]) if k == "missing" else stats[k]
+        if v:
+            print("  %s" % T.c("meta", "%s %s" % ("{:,}".format(v), what)))
+    rows = []
+    move = prof["action"] == "move"
+    matches.sort(key=lambda m: m[2].lower())
+    if matches and move:
+        rows = _hunt_move_confirm(prof, matches)
+        if rows is None:
+            rows = [(sz, mt, p, "", "not copied", "move cancelled") for sz, mt, p, _ in matches]
+            matches = []
+    free = free_space(prof["destination"])
+    if matches and free is not None and total * 1.01 > free and not move:
+        print("%s Not enough free space at %s: needs %s, %s free. Nothing was copied."
+              % (T.mark("warn"), prof["destination"], hs(total * 1.01), hs(free)))
+        rows = [(sz, mt, p, "", "not copied", "not enough free space") for sz, mt, p, _ in matches]
+        matches = []
+    try:
+        os.makedirs(lp(run_dir), exist_ok=True)
+    except OSError as ex:
+        print("%s Could not make %s: %s" % (T.mark("error"), run_dir, ex))
+        return None
+    if matches:
+        rows += _hunt_copy(prof, matches, run_dir, stamp, move)
+    info["ended"] = time.time()
+    manifest = os.path.join(data_dir(), "hunt_%s.csv" % stamp)
+    with open(manifest, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["source", "destination", "size_bytes", "result", "note"])
+        for sz, mt, src, dst, res, note in rows:
+            w.writerow([src, dst, sz, res, note])
+    rep = os.path.join(run_dir, "hunt_report.html")
+    with open(lp(rep), "w", encoding="utf-8") as f:
+        f.write(hunt_report_html(prof, info, rows, stats))
+    log_action("hunt", sum(r[0] for r in rows if r[4] in ("copied", "moved", "renamed")), prof["path"],
+               "%d matched, report %s" % (len(rows), rep))
+    done = [r for r in rows if r[4] in ("copied", "moved", "renamed")]
+    failed = sum(1 for r in rows if r[4] == "FAILED")
+    state = "warn" if failed or stats["stopped"] or len(done) < len(rows) else "done"
+    print("%s %d file%s %s %s %s%s" % (T.mark(state), len(done), "" if len(done) == 1 else "s",
+                                        "moved" if move else "copied", T.g("dot"), hs(sum(r[0] for r in done)),
+                                        ("  (%d failed)" % failed) if failed else ""))
+    err = open_report(rep)
+    print("  %s %s" % ("Report:" if err else "Report opened in your browser:", rep))
+    print("  " + T.c("meta", "List: %s" % manifest))
+    return rows
+
+
+def _hunt_move_confirm(prof, matches):
+    """Move needs the typed MOVE phrase, also with --auto. Returns [] to go ahead, None when cancelled."""
+    print("%sMove %d file%s (%s) out of their folders into %s:%s" % (
+        C["danger"], len(matches), "" if len(matches) == 1 else "s", hs(sum(m[0] for m in matches)),
+        prof["destination"], C["x"]))
+    for i, (sz, mt, p, _) in enumerate(matches[:30], 1):
+        print("  %s  %s %s" % (T.num(i), T.size(hs(sz)), p))
+    if len(matches) > 30:
+        print("  ... and %d more (all of them are in the report afterwards)" % (len(matches) - 30))
+    phrase = "MOVE %d" % len(matches)
+    try:
+        ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+    except (EOFError, KeyboardInterrupt):
+        ans = ""
+    if ans.strip() != phrase:
+        print("Cancelled - nothing was moved.")
+        return None
+    return []
+
+
+def _hunt_copy(prof, matches, run_dir, stamp, move):
+    rows, moved = [], []
+    total = sum(m[0] for m in matches)
+    job = Carry("moving" if move else "copying", len(matches), total)
+    job.start()
+    stopped = False
+    try:
+        for i, (sz, mt, p, root) in enumerate(matches, 1):
+            job.item(i, os.path.basename(p))
+            folder, name = hunt_target(run_dir, p, root, prof["layout"])
+            res, note, final = "FAILED", "", ""
+            try:
+                os.makedirs(lp(folder), exist_ok=True)
+                final = unique_path(folder, name)
+                if move:
+                    why = protected_reason(p)
+                    st = os.lstat(lp(p))
+                    if why:
+                        res, note, final = "skipped", "protected (%s)" % why, ""
+                    elif is_read_only(st):
+                        res, note, final = "skipped", "read-only - left where it is", ""
+                    elif same_volume(p, folder):
+                        os.rename(lp(p), lp(final))
+                        job.add_bytes(sz)
+                        res = "moved"
+                    else:
+                        copy_verified(p, final, fast=not prof["verify"], on_bytes=job.add_bytes)
+                        os.remove(lp(p))
+                        res = "moved"
+                    if res == "moved":
+                        moved.append((p, final, sz))
+                else:
+                    copy_verified(p, final, fast=not prof["verify"], on_bytes=job.add_bytes)
+                    res = "copied"
+                if res in ("copied", "moved") and os.path.basename(final) != name:
+                    note = "arrived as %s" % os.path.basename(final)
+            except KeyboardInterrupt:
+                stopped = True
+                rows.append((sz, mt, p, "", "not copied", "stopped with Ctrl+C"))
+                break
+            except (OSError, CopyFailed) as ex:
+                res, note, final = "FAILED", str(ex) + busy_note(ex, p), ""
+            rows.append((sz, mt, p, final, res, note))
+            log_action("hunt-move" if move else "hunt-copy", sz, p, "%s -> %s%s" % (res, final or "-",
+                                                                                    " (%s)" % note if note else ""))
+            job.say("  %s  %s" % (T.c("error" if res == "FAILED" else "warn" if res == "skipped" else "ok", "%-8s" % res),
+                                  p + (T.c("meta", "  (%s)" % note) if note else "")))
+    finally:
+        job.close()
+    if stopped:
+        done = set(r[2] for r in rows)
+        rows += [(sz, mt, p, "", "not copied", "stopped with Ctrl+C") for sz, mt, p, _ in matches if p not in done]
+        print("  Stopped with Ctrl+C: the half-written copy was removed; everything listed above is complete.")
+    if moved:
+        with open(os.path.join(data_dir(), "moves_%s.csv" % stamp), "w", newline="", encoding="utf-8-sig") as f:
+            mw = csv.writer(f)
+            mw.writerow(["original", "moved_to", "size_bytes", "type"])
+            for p, final, sz in moved:
+                mw.writerow([p, final, sz, "file"])
+        print("  " + T.hint("Undo the move with:  restore %s" % stamp))
+    return rows
+
+
+def hunt_cli(word, auto=False):
+    """dsize --hunt <profile> [--auto] (dsize-hunt.cmd). No profile: list them and ask."""
+    profs = hunt_profiles()
+    path = hunt_find(word) if word else None
+    if not path:
+        if word:
+            print("No hunt profile called %s." % word)
+        if not profs:
+            print("No hunt profiles yet. Inside dsize:  hunt new <name>  makes one to edit (in %s)." % hunt_dirs()[0])
+            return
+        print("Hunt profiles:")
+        keys = list(profs)
+        for i, k in enumerate(keys, 1):
+            print("  %s  %s" % (T.num(i), k))
+        try:
+            ans = input("Run which?  number or name (Enter = cancel): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if not ans:
+            return
+        path = profs[keys[int(ans) - 1]] if ans.isdigit() and 0 < int(ans) <= len(keys) else hunt_find(ans)
+        if not path:
+            print("No hunt profile called %s." % ans)
+            return
+    try:
+        prof, notes = hunt_load(path)
+    except ValueError as ex:
+        print("%s %s" % (T.mark("warn"), ex))
+        return
+    hunt_run(prof, notes, auto=auto)
+
+
+def unseal_flow(path, dest_parent=None, list_only=False):
+    """Ask the passphrase (3 tries), then list or unpack with the cracking-seal animation. Returns the result dict
+    or None. Used by unseal inside dsize and by a .dee double-click (--unseal)."""
+    try:
+        with open(lp(path), "rb") as f:
+            info, _ = read_dee_header(f)
+    except OSError as ex:
+        print("Can't open %s: %s" % (path, ex))
+        return None
+    except DeeError as ex:
+        print("%s %s: %s." % (T.mark("warn"), path, ex))
+        return None
+    size = os.path.getsize(lp(path))
+    if not list_only:
+        dest_parent = dest_parent or os.path.dirname(os.path.abspath(path))
+        why = protected_reason(dest_parent)
+        if why and why != "drive root":
+            print("Refusing: %s is protected (%s). Add  to <folder>." % (dest_parent, why))
+            return None
+        try:
+            os.makedirs(lp(dest_parent), exist_ok=True)
+        except OSError as ex:
+            print("Could not make %s: %s" % (dest_parent, ex))
+            return None
+    print("%s %s  (%s, sealed with dsize format %d)" % (T.c("error", T.g("seal")), path, hs(size), info["version"]))
+
+    def space(nbytes):
+        free = free_space(dest_parent)
+        if free is not None and nbytes * 1.01 > free:
+            raise DeeError("not enough free space at %s: needs %s, %s free" % (dest_parent, hs(nbytes * 1.01), hs(free)))
+    for attempt in range(3):
+        try:
+            pw = ask_secret("Passphrase (hidden while you type; Enter on its own cancels): ")
+        except (EOFError, KeyboardInterrupt):
+            pw = ""
+        if not pw:
+            print("Cancelled - nothing was written.")
+            return None
+        job = Stamp("list" if list_only else "unseal", size)
+        job.start()
+        try:
+            res = unseal_read(path, pw, dest_parent, list_only=list_only, on_bytes=job.add,
+                              on_file=lambda n: job.item(n.split("/")[-1]), check_space=None if list_only else space)
+        except DeeWrongPass:
+            job.close()
+            print("%s Wrong passphrase, or this file was changed. Nothing was written.%s" % (
+                T.mark("warn"), "" if attempt == 2 else " Try again."))
+            continue
+        except DeeDamaged as ex:
+            job.close()
+            where = (" at %.0f%%" % (ex.frac * 100)) if ex.frac is not None else ""
+            print("%s %s is damaged%s: %s. Nothing was written." % (T.mark("error"), os.path.basename(path), where, ex))
+            log_action("unseal", size, path, "damaged: %s" % ex)
+            return None
+        except DeeError as ex:
+            job.close()
+            print("%s %s. Nothing was written." % (T.mark("warn"), str(ex)[:1].upper() + str(ex)[1:]))
+            return None
+        except KeyboardInterrupt:
+            job.close()
+            print("\n(cancelled - nothing was written)")
+            return None
+        except OSError as ex:
+            job.close()
+            print("%s %s. Nothing was written." % (T.mark("error"), ex))
+            return None
+        job.close()
+        n = len(res["files"])
+        if list_only:
+            print("%s %s holds %s file%s in %s folder%s, %s  %s every piece checks out" % (
+                T.mark("done"), os.path.basename(path), "{:,}".format(n), "" if n == 1 else "s",
+                "{:,}".format(res["folders"]), "" if res["folders"] == 1 else "s", hs(res["bytes"]), T.g("dot")))
+        else:
+            print("%s unsealed %s %s file%s (%s) to %s" % (T.mark("done"), T.c("meta", T.g("cracked")), "{:,}".format(n),
+                                                           "" if n == 1 else "s", hs(res["bytes"]), res["dest"]))
+            log_action("unseal", res["bytes"], path, "ok -> %s" % res["dest"])
+        if res["refused"]:
+            print("  %s" % T.c("warn", "%d entr%s refused for safety (links, devices or names pointing outside):"
+                               % (len(res["refused"]), "y" if len(res["refused"]) == 1 else "ies")))
+            for name, why in res["refused"][:10]:
+                print("    %s - %s" % (name, why))
+        if res["renamed"]:
+            print("  %s" % T.c("meta", "%d file%s arrived as 'name (2)' because Windows sees the names as the same."
+                               % (res["renamed"], "" if res["renamed"] == 1 else "s")))
+        return res
+    return None
+
+
+def cli_unseal(path):
+    """A .dee double-click (registered with  seal register): unseal next to the file, show it, wait for Enter."""
+    path = os.path.abspath(path)
+    print("dsize %s %s unseal" % (VERSION, T.g("dot")))
+    if not os.path.isfile(lp(path)):
+        print("%s is not there." % path)
+    else:
+        res = unseal_flow(path)
+        if res and res.get("dest"):
+            explorer_select(res["dest"])
+    try:
+        input("\nPress Enter to close. ")
+    except (EOFError, KeyboardInterrupt):
+        pass
 
 
 # ---------- interactive browser ----------
@@ -6395,7 +8256,7 @@ rescan drive   the whole drive this folder is on
     LIMIT_REFUSE = ("delete", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
                     "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
-                    "sort", "lookup", "whouses", "close", "end")
+                    "sort", "lookup", "whouses", "close", "end", "seal", "unseal", "hunt", "snap", "export")
 
     def _cap(self, n):
         """A command's own row count, or all rows while a limit is in force (the limit then picks them)."""
@@ -7873,9 +9734,24 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if self.last_list:
             print("%s(cd <#> uses the order above; print/move/delete use the grown folders + new files)%s" % (C["d"], C["x"]))
 
+    # --- 1.15: reports (export html), snapshots and compare ---
     def do_export(self, arg):
-        """export [file.csv]   save folder sizes (from here, 4 levels) + big files to CSV (in dsize_reports)"""
-        fn = arg.strip().strip('"') or "export_%s.csv" % time.strftime("%Y%m%d_%H%M%S")
+        """export [file.csv] | export csv [file] | export html [file]   save this folder as a report (in dsize_reports)
+                 export / export csv   folder sizes (from here, 4 levels) + big files as CSV (opens in Excel)
+                 export html           one self-contained web page: summary, a treemap you can click into
+                                       (colour by type or by age), biggest folders and files, types and ages.
+                                       No internet needed; it opens in your browser."""
+        words = arg.split()
+        kind = "csv"
+        if words and words[0].lower() in ("html", "htm", "csv", "web"):
+            kind = "csv" if words[0].lower() == "csv" else "html"
+            words = words[1:]
+        name = " ".join(words).strip().strip('"')
+        if kind == "csv" and name.lower().endswith((".html", ".htm")):
+            kind = "html"
+        if kind == "html":
+            return self._export_html(name)
+        fn = name or "export_%s.csv" % time.strftime("%Y%m%d_%H%M%S")
         if not os.path.isabs(fn):
             fn = os.path.join(reports_dir(), fn)
         with open(fn, "w", newline="", encoding="utf-8-sig") as f:
@@ -7890,6 +9766,699 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             for sz, mt, p in sorted(self._big_here(), reverse=True):
                 w.writerow(["file", sz, hs(sz), 1, fd(mt), p])
         print("Saved %s" % fn)
+        print(T.hint("A web page with a treemap instead:  export html"))
+
+    def _export_html(self, name):
+        if T.faces:
+            print("  %s building the report for %s" % (T.face("thinking", None, 1), self.cur.path()))
+        page = scan_report_html(self.cur, self.sc, self._big_here())
+        fn = name or "report_%s_%s.html" % (_safe_part(os.path.basename(self.cur.path().rstrip("\\/")) or
+                                                        os.path.splitdrive(self.cur.path())[0].rstrip(":") or "root"),
+                                             time.strftime("%Y%m%d_%H%M%S"))
+        p = write_report(page, fn)
+        err = open_report(p)
+        print("%s report saved %s %s%s" % (T.mark("done"), T.g("dot"), p, "" if err else "  (opened in your browser)"))
+
+    def do_snap(self, arg):
+        """snap | snap save [name] | snap delete <name|#> | snap auto [on|off]   snapshots of this scan, for compare
+                 snap save before-cleanup   keep the whole scan as it is now, under a name
+                 snap / snap list [all]     the snapshots of this drive (all: every drive), numbered
+                 snap delete 2              remove one (asks first)
+                 snap auto off              stop the automatic daily snapshot (one per drive per day, the
+                                            first full scan of the day; the last 10 days are kept)
+                 Then:  compare before-cleanup   (or compare 2) shows what grew, shrank, appeared or vanished."""
+        words = arg.split()
+        sub = words[0].lower() if words else "list"
+        rest = " ".join(words[1:]).strip().strip('"')
+        if sub in ("list", "ls", "all"):
+            return self._snap_list(all_drives=(sub == "all" or rest.lower() == "all"))
+        if sub in ("save", "take", "new"):
+            name = rest or time.strftime("%Y-%m-%d_%H%M")
+            if not SNAP_NAME_RE.match(name) or name.lower().startswith("auto-") or name.strip(" .") != name:
+                print(T.hint("A snapshot name uses letters, numbers, spaces, - _ . (up to 40), not starting with auto-:"
+                             "  snap save before-cleanup"))
+                return
+            if os.path.exists(snap_files(snap_tag(self.sc.root), name)[0]):
+                print(T.hint("There is already a snapshot called %s. Pick another name, or  snap delete %s  first."
+                             % (name, name)))
+                return
+            if T.faces:
+                print("  %s saving snapshot \"%s\" of %s" % (T.face("thinking", None, 2), name, self.sc.root))
+            info = snap_save(self.top_node, self.sc, name)
+            print("%s snapshot \"%s\" saved: %s, %s files %s %s on disk" % (
+                T.mark("done"), name, hs(info["size"]), "{:,}".format(info["files"]), T.g("dot"), hs(info["bytes"])))
+            print(T.hint("Later, after a change:  compare %s" % (name if " " not in name else '"%s"' % name)))
+            return
+        if sub in ("delete", "del", "remove", "rm"):
+            info = self._snap_pick(rest)
+            if info is None:
+                return
+            try:
+                ans = input("Delete snapshot \"%s\" of %s (%s)? [y/N] " % (info["name"], info["root"], fd(info["created"])))
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans.strip().lower() not in ("y", "yes"):
+                print("Cancelled - nothing was changed.")
+                return
+            snap_delete(info)
+            print("Snapshot \"%s\" deleted." % info["name"])
+            return
+        if sub == "auto":
+            if rest.lower() in ("on", "off"):
+                save_setting("snap_auto", None if rest.lower() == "on" else "off")
+            state = "off" if load_settings().get("snap_auto") == "off" else "on"
+            print("Automatic daily snapshot: %s." % state)
+            print(T.hint("snap auto on | snap auto off"))
+            return
+        print(T.hint("snap | snap save [name] | snap delete <name|#> | snap auto on|off   (help snap)"))
+
+    def _snap_list(self, all_drives=False):
+        snaps = snap_all(None if all_drives else self.sc.root)
+        self.snap_list = snaps
+        if not snaps:
+            print("No snapshots of %s yet. Save one with  snap save <name>  (an automatic one is kept for each day you"
+                  " scan, unless  snap auto off)." % self.sc.root)
+            return
+        print("%sSnapshots of %s (newest first)%s" % (C["b"], "every drive" if all_drives else self.sc.root, C["x"]))
+        for i, s in enumerate(snaps, 1):
+            print("  %s  %-24s %s  %s  %s files  %s%s" % (
+                T.num(i), s["name"], T.date(fd(s["created"]) + time.strftime(" %H:%M", time.localtime(s["created"]))),
+                T.size(hs(s["size"])), T.count(s["files"]), T.c("meta", "%s on disk" % hs(s.get("bytes", 0))),
+                (" " + T.c("meta", s["root"])) if all_drives else (" " + T.c("meta", "auto") if s.get("auto") else "")))
+        print(T.hint("compare <name|#>  (with the scan now) | compare <#> <#>  (two snapshots) | add  html  for a"
+                     " web page", "meta"))
+
+    def _snap_pick(self, word, quiet=False):
+        w = (word or "").strip().strip('"')
+        if not w:
+            if not quiet:
+                print(T.hint("Say which snapshot: a name or its number in  snap list"))
+            return None
+        snaps = getattr(self, "snap_list", None) or snap_all(self.sc.root)
+        if w.isdigit():
+            i = int(w)
+            if 1 <= i <= len(snaps):
+                return snaps[i - 1]
+            if not quiet:
+                print("No snapshot number %s (snap list shows %d)." % (w, len(snaps)))
+            return None
+        for s in snap_all(self.sc.root) + snap_all():
+            if s["name"].lower() == w.lower():
+                return s
+        if not quiet:
+            print(T.hint("No snapshot called %s. snap list shows them." % w))
+        return None
+
+    def do_compare(self, arg):
+        """compare <snapshot|#|prev> [<snapshot|#>] [html]   what grew, shrank, appeared or vanished here
+                 compare before-cleanup     that snapshot against the scan you are looking at, in this folder
+                 compare 3 1                two snapshots (older first)
+                 compare prev               the previous scan of this drive (the same as diff)
+                 ... html                   also write it as a web page and open it
+                 Numbers in the list go into folders that grew:  cd 2,  open 2,  print ..."""
+        words = re.findall(r'"[^"]*"|\S+', arg)
+        html_out = any(w.lower() in ("html", "--html", "web") for w in words)
+        words = [w.strip('"') for w in words if w.lower() not in ("html", "--html", "web")]
+        if not words:
+            print(T.hint("compare <snapshot|#|prev> [<snapshot|#>] [html]   e.g.  compare before-cleanup  (snap list"
+                         " shows them)"))
+            self._snap_list()
+            return
+        if len(words) > 2:
+            print(T.hint("Put a name with spaces in quotes:  compare \"before clean up\""))
+            return
+        olds = []
+        for w in words:
+            if w.lower() in ("prev", "previous", "last"):
+                pp = prev_path(self.cache_file) if self.cache_file else None
+                if not pp or not os.path.exists(pp):
+                    print("No previous scan saved yet. It is kept automatically each time you rescan this path.")
+                    return
+                with open(pp, "rb") as f:
+                    r, s = pickle.load(f)
+                olds.append(("previous scan (%s)" % fd(getattr(s, "scanned_at", 0) or os.path.getmtime(pp)), r, s))
+                continue
+            info = self._snap_pick(w)
+            if info is None:
+                return
+            if T.faces:
+                print("  %s comparing with snapshot \"%s\" (%s)" % (T.face("thinking", None, 3), info["name"],
+                                                                    fd(info["created"])))
+            try:
+                r, s = snap_load(info)
+            except Exception as ex:
+                print("%s Could not read snapshot \"%s\": %s" % (T.mark("error"), info["name"], ex))
+                return
+            olds.append(("snapshot \"%s\" (%s)" % (info["name"], fd(info["created"])), r, s))
+        here = self.cur.path()
+        if len(olds) == 1:
+            (old_label, oroot, osc), new_label, nroot, nsc = olds[0], "the scan now (%s)" % (
+                fd(getattr(self.sc, "scanned_at", 0)) or "this session"), self.top_node, self.sc
+            new_node = self.cur
+        else:
+            (old_label, oroot, osc), (new_label, nroot, nsc) = olds
+            new_node = find_node(nroot, here)
+        old_node = find_node(oroot, here)
+        if old_node is None and new_node is None:
+            print("%s is not part of %s." % (here, "these snapshots" if len(olds) > 1 else old_label))
+            return
+        res = compare_trees(old_node, osc, new_node, nsc)
+        self._show_compare(here, res, old_label, new_label, live=len(olds) == 1)
+        if html_out:
+            p = write_report(compare_report_html(here, res, old_label, new_label),
+                             "compare_%s.html" % time.strftime("%Y%m%d_%H%M%S"))
+            err = open_report(p)
+            print("%s report saved %s %s%s" % (T.mark("done"), T.g("dot"), p, "" if err else "  (opened in your browser)"))
+        elif res["rows"] or res["new_big"]:
+            print(T.hint("As a web page:  compare %s html" % " ".join('"%s"' % w if " " in w else w for w in words), "meta"))
+
+    def _show_compare(self, here, res, old_label, new_label, live=True, n=25):
+        d = res["new_size"] - res["old_size"]
+        print("%sCompared %s with %s:%s" % (C["b"], old_label, new_label, C["x"]))
+        print("  %s %s %s %s (%s)" % (here, T.size(hs(res["old_size"]), 0), T.g("arrow"), T.size(hs(res["new_size"]), 0),
+                                      T.c("error" if d > 0 else "ok", hsd(d))))
+        rows = res["rows"][:self._cap(n)]
+        keep, nav = [], []
+        for d2, name, now_n, was_n in rows:
+            tag = "" if now_n and was_n else " (new)" if now_n else " (gone)"
+            i = len(nav) + 1 if (now_n is not None and live) else None
+            if i:
+                nav.append(now_n)
+                keep.append(("folder", now_n.size, now_n.newest, now_n.path()))
+            print("  %s %s %s  %s%s" % (T.num(i) if i else "   ", T.c("error" if d2 > 0 else "ok", "%-11s" % hsd(d2)),
+                                        T.size(hs(now_n.size if now_n else 0)), name, tag))
+        if not res["rows"]:
+            print("  No change in the sub-folders here.")
+        elif len(res["rows"]) > len(rows):
+            print("  " + T.c("meta", "... %d more changed folders (the html page lists up to 300)" % (len(res["rows"]) - len(rows))))
+        if res["own"]:
+            print("  %-11s files directly in this folder" % hsd(res["own"]))
+        nb = res["new_big"]
+        if nb:
+            print("%sNew big files (%d, %s):%s" % (C["b"], len(nb), hs(sum(b[0] for b in nb)), C["x"]))
+            for sz, mt, p in nb[:10]:
+                i = len(keep) + 1 if live else None
+                if live:
+                    keep.append(("file", sz, mt, p))
+                print("  %s %s %s  %s" % (T.num(i) if i else "   ", T.size(hs(sz)), T.date(fd(mt)), p))
+        gb = res["gone_big"]
+        if gb:
+            print("%sBig files that are gone (%d, %s):%s" % (C["b"], len(gb), hs(sum(b[0] for b in gb)), C["x"]))
+            for sz, mt, p in gb[:5]:
+                print("      %s %s  %s" % (T.size(hs(sz)), T.date(fd(mt)), T.c("meta", p)))
+        print("%s %s shrank %s %s grew %s %d new big file%s" % (
+            T.mark("done"), T.c("ok", hs(res["shrank"])), T.g("dot"), T.c("error", hs(res["grew"])), T.g("dot"),
+            len(nb), "" if len(nb) == 1 else "s"))
+        if live and keep:
+            self.last_list = nav
+            self.remember("compare in %s" % here, keep)
+            print(T.hint("cd <#> goes into a folder that changed; open/show/print use these numbers", "meta"))
+
+    # --- 1.15: Hunter ---
+    def do_hunt(self, arg):
+        r"""hunt | hunt <name> | hunt new <name> | hunt edit <name> | hunt show <name> | hunt folder   run saved hunts
+                 A hunt profile (a small .json file in dsize's hunts folder) says where to look, what to look for
+                 (name words, types, size, dates, words inside documents) and where to COPY what it finds.
+                 hunt new Tax papers   make a profile to edit (opens in Notepad)
+                 hunt Tax papers       show the plan; Enter starts it, n cancels. Matches are copied (the
+                                       originals are not touched) into <destination>\<name>_<date_time>\ with
+                                       hunt_report.html, which opens in your browser.
+                 hunt show <name>      the plan only;  hunt  lists the profiles
+                 Hunter always runs in this visible window with you at the keyboard: it shows its plan, waits for
+                 you, and writes the report. "action": "move" in a profile still needs the typed MOVE phrase.
+                 Outside dsize: dsize-hunt.cmd (double-click), or  dsize --hunt <name> [--auto]  (5 s countdown)."""
+        words = arg.split()
+        sub = words[0].lower() if words else ""
+        rest = " ".join(words[1:]).strip().strip('"')
+        if not sub or sub in ("list", "ls"):
+            return self._hunt_list()
+        if sub == "folder":
+            d = self._hunt_home()
+            err = launch(d)
+            print("Hunt profiles: %s%s" % (d, "" if err else "  (opened)"))
+            return
+        if sub in ("new", "make", "create"):
+            return self._hunt_new(rest)
+        if sub in ("edit", "open"):
+            path = self._hunt_path(rest)
+            if path:
+                self._edit(path)
+            return
+        if sub in ("show", "plan", "check"):
+            path = self._hunt_path(rest)
+            if not path:
+                return
+            try:
+                prof, notes = hunt_load(path)
+            except ValueError as ex:
+                print("%s %s" % (T.mark("warn"), ex))
+                return
+            show_hunt_plan(prof, notes)
+            print(T.hint("Run it:  hunt %s" % prof["name"]))
+            return
+        if sub == "run":
+            words = words[1:]
+        path = self._hunt_path(" ".join(words).strip('"'))
+        if not path:
+            return
+        try:
+            prof, notes = hunt_load(path)
+        except ValueError as ex:
+            print("%s %s" % (T.mark("warn"), ex))
+            print(T.hint("Fix it:  hunt edit %s" % os.path.splitext(os.path.basename(path))[0]))
+            return
+        rows = hunt_run(prof, notes)
+        if rows:
+            got = [("file", r[0], r[1], r[3]) for r in rows if r[4] in ("copied", "moved", "renamed") and r[3]]
+            if prof["action"] == "move":
+                self._after()
+            if got:
+                self.remember("hunt %s results" % prof["name"], got)
+                print(T.hint("The copies are a numbered list now: open 1 | show 1 | mem add 1-3 | sort date", "meta"))
+
+    def _hunt_home(self):
+        for d in hunt_dirs():
+            try:
+                os.makedirs(d, exist_ok=True)
+                probe = os.path.join(d, ".dsize_write_test")
+                with open(probe, "w") as f:
+                    f.write("x")
+                os.remove(probe)
+                return d
+            except OSError:
+                continue
+        return hunt_dirs()[-1]
+
+    def _hunt_path(self, word):
+        if not word:
+            print(T.hint("Say which hunt:  hunt <name>   (hunt lists them,  hunt new <name>  makes one)"))
+            return None
+        profs = hunt_profiles()
+        if word.isdigit() and getattr(self, "hunt_list", None) and 0 < int(word) <= len(self.hunt_list):
+            return self.hunt_list[int(word) - 1]
+        path = hunt_find(word)
+        if not path:
+            print(T.hint("No hunt profile called %s. %s" % (word, "hunt lists them." if profs else
+                                                                "Make one:  hunt new %s" % word)))
+        return path
+
+    def _hunt_list(self):
+        profs = hunt_profiles()
+        self.hunt_list = list(profs.values())
+        if not profs:
+            print("No hunt profiles yet. %s" % T.hint("Make one:  hunt new Tax papers   (it opens in Notepad to edit)"))
+            print(T.c("meta", "Profiles live in %s" % self._hunt_home()))
+            return
+        print("%sHunt profiles%s" % (C["b"], C["x"]))
+        for i, p in enumerate(self.hunt_list, 1):
+            try:
+                prof, notes = hunt_load(p)
+                desc = "%s %s %s folder%s %s %s" % (prof["action"].upper(), T.g("dot"), len(prof["search"]),
+                                                    "" if len(prof["search"]) == 1 else "s", T.g("dot"),
+                                                    "; ".join(hunt_filters_text(prof))[:60])
+                name = prof["name"]
+            except ValueError as ex:
+                name, desc = os.path.splitext(os.path.basename(p))[0], T.c("warn", "can't run: %s" % str(ex)[:60])
+            print("  %s  %-24s %s" % (T.num(i), name, T.c("meta", desc)))
+        print(T.hint("hunt <#|name> runs one (plan first) | hunt show <#> | hunt edit <#> | hunt new <name>", "meta"))
+
+    def _hunt_new(self, name):
+        if not name:
+            print(T.hint("Give it a name:  hunt new Tax papers"))
+            return
+        d = self._hunt_home()
+        path = os.path.join(d, hunt_slug(name) + ".json")
+        if os.path.exists(path):
+            print(T.hint("%s already exists. Edit it:  hunt edit %s" % (path, hunt_slug(name))))
+            return
+        prof = collections.OrderedDict(HUNT_TEMPLATE)
+        prof["name"] = name
+        if not IS_WIN:
+            prof["search"] = ["~/Documents", "~/Desktop", "~/Downloads"]
+            prof["destination"] = "hunts/results"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(prof, f, indent=2, ensure_ascii=False)
+        print("%s made %s" % (T.mark("done"), path))
+        print("  It looks in Documents, Desktop and Downloads for PDF, Excel and Word files with tax or invoice in"
+              " the name, and COPIES them to %s." % os.path.join(app_dir(), "hunts", "results"))
+        print(T.hint("Change it to what you are looking for and save, then:  hunt show %s   and   hunt %s"
+                     % (hunt_slug(name), hunt_slug(name))))
+        self._edit(path)
+
+    def _edit(self, path):
+        if IS_WIN:
+            try:
+                import subprocess
+                subprocess.Popen(["notepad.exe", path])
+                print("Opened in Notepad: %s" % path)
+                return
+            except OSError:
+                pass
+        print("Edit it with any text editor: %s" % path)
+
+    # --- 1.15: seal / unseal (.dee passphrase lock) ---
+    SEAL_NOTES = (
+        "There is NO passphrase recovery. Forget it and the files are gone for good - nobody, including"
+        " Chokepoint Labs, can open them.",
+        "Protects against: a lost USB stick or laptop, a file sent by email or cloud, someone browsing a shared PC.",
+        "Does not protect against: a weak passphrase, malware or a keylogger, the originals left behind, or"
+        " anyone seeing the file's size. For high stakes use VeraCrypt or 7-Zip AES-256.",
+        "dsize's .dee format is built from standard parts (scrypt, SHAKE-256, BLAKE2b) but the way they are"
+        " combined has not been reviewed by a cryptographer.")
+
+    def do_seal(self, arg):
+        r"""seal <mem [#s|@word] | #s | path> [to <file.dee|folder>] [remove]   lock files in one .dee with a passphrase
+                 seal mem to D:\Out\trip     every file in the basket into D:\Out\trip.dee
+                 seal 1-3 to D:\Out\trip     items (files or folders) from the last list
+                 seal 4                      one item: <name>.dee next to it
+                 ... remove                  after the .dee is checked, offer the normal delete for the originals
+                 seal info <file.dee|#>      the unlocked header only (format, settings), no names
+                 seal register | seal unregister   double-click opens .dee files in dsize (your account only)
+                 The passphrase is typed twice at a hidden prompt (10+ characters; 4 or more random words are
+                 best). It is never saved or logged. There is NO recovery: a forgotten passphrase means the files
+                 are gone for good. Open with  unseal  in dsize on any computer (Windows, Mac or Linux).
+                 After sealing, dsize reads the whole .dee back and checks every file before saying it is done."""
+        words = arg.split()
+        sub = words[0].lower() if words else ""
+        if not sub:
+            print(T.hint("seal <mem|#s|path> [to <file.dee>] [remove] | seal info <file> | seal register   (help seal)"))
+            reg = dee_registered()
+            if IS_WIN:
+                print("Double-click on .dee files: %s" % ("opens dsize (seal unregister turns it off)" if reg else
+                                                          "not set up (seal register)"))
+            return
+        if sub == "info":
+            return self._seal_info(" ".join(words[1:]))
+        if sub in ("register", "unregister"):
+            if not IS_WIN:
+                print("Double-click registration is for Windows.")
+                return
+            err = dee_register(sub == "register")
+            if err:
+                print("%s Could not change the registration: %s" % (T.mark("warn"), err))
+            elif sub == "register":
+                save_setting("dee_offer", None)
+                print("%s .dee files now open in dsize with a double-click (for your Windows account only, no admin)."
+                      % T.mark("done"))
+                print(T.c("meta", "  Runs: %s" % dee_open_command()))
+            else:
+                print("%s .dee files no longer open in dsize with a double-click." % T.mark("done"))
+            return
+        text = " %s " % arg.strip()
+        low = text.lower()
+        dest = None
+        opts = set()
+        if " to " in low:
+            i = low.index(" to ")
+            src, rest = text[:i], text[i + 4:].strip()
+            toks = re.findall(r'"[^"]*"|\S+', rest)
+            while toks and toks[-1].lower() in ("remove",):
+                opts.add(toks.pop().lower())
+            dest = " ".join(t.strip('"') for t in toks).strip()
+            if not dest:
+                print(T.hint("Say where to:  seal mem to D:\\Out\\trip"))
+                return
+        else:
+            src = text
+        toks = re.findall(r'"[^"]*"|\S+', src)
+        opts |= set(t.lower() for t in toks if t.lower() in ("remove",))
+        src = " ".join(t for t in toks if t.lower() not in ("remove",)).strip()
+        rows = self._seal_source(src)
+        if not rows:
+            return
+        rows, bad = self._seal_ready(rows)
+        out = self._seal_out(rows, dest)
+        if out is None:
+            return
+        self._seal(rows, bad, out, "remove" in opts)
+
+    def _seal_source(self, src):
+        if not src:
+            print(T.hint("Say what: seal mem (the basket), numbers from the last list (seal 1-3), or a path"))
+            return None
+        if self._mem_word(src) is not None or re.match(r"^(all|\d+(-\d+)?)([ ,]+(\d+(-\d+)?))*$", src.strip(), re.I):
+            return self._pick(src, "seal")
+        p = src.strip('"')
+        p = norm_root(p if os.path.isabs(p) or p[1:2] == ":" else os.path.join(self.cur.path(), p))
+        if not os.path.exists(lp(p)):
+            print("%s is not there." % p)
+            return None
+        try:
+            st = os.stat(lp(p))
+        except OSError as ex:
+            print("Can't read %s: %s" % (p, ex))
+            return None
+        if os.path.isdir(lp(p)):
+            return [("folder", sum(s for _, s in tree_files(p)), st.st_mtime, p)]
+        return [("file", st.st_size, st.st_mtime, p)]
+
+    def _seal_ready(self, rows):
+        ok, bad, seen = [], [], []
+        for t, sz, mt, p in sorted(rows, key=lambda r: len(r[3])):
+            np = os.path.normcase(p).rstrip("\\/")
+            if not os.path.exists(lp(p)):
+                bad.append((p, "no longer there"))
+            elif any(np == s or np.startswith(s + os.sep) for s in seen):
+                bad.append((p, "already included in a selected folder"))
+            elif t == "folder" and is_link(p):
+                bad.append((p, "a link - seal the folder it points to instead"))
+            elif t == "file" and p.lower().endswith(".dee"):
+                bad.append((p, "already sealed"))
+            else:
+                if t == "folder":
+                    sz = sum(s for _, s in tree_files(p))
+                ok.append((t, sz, mt, p))
+                seen.append(np)
+        return ok, bad
+
+    def _seal_out(self, rows, dest):
+        if not rows:
+            print("Nothing to seal.")
+            return None
+        if dest:
+            d = dest.strip('"')
+            d = norm_root(d if os.path.isabs(d) or d[1:2] == ":" else os.path.join(self.cur.path(), d))
+            out = os.path.join(d, os.path.basename(rows[0][3].rstrip("\\/")) + ".dee") if os.path.isdir(lp(d)) else \
+                (d if d.lower().endswith(".dee") else d + ".dee")
+        elif len(rows) == 1:
+            out = rows[0][3].rstrip("\\/") + ".dee"
+        else:
+            out = os.path.join(os.path.dirname(rows[0][3].rstrip("\\/")), "sealed_%s.dee" % time.strftime("%Y%m%d_%H%M"))
+        folder, name = os.path.dirname(out), os.path.basename(out)
+        bad = name_problem(name)
+        if bad:
+            print("Refusing: %s - %s." % (name, bad))
+            return None
+        why = protected_reason(folder)
+        if why and why != "drive root":
+            print("Refusing: %s is protected (%s). Name another place with  to <folder>." % (folder, why))
+            return None
+        for t, sz, mt, p in rows:
+            if t == "folder" and inside(out, p):
+                print("Refusing: the .dee would land inside %s, which is being sealed. Add  to <another folder>." % p)
+                return None
+        if os.path.exists(lp(out)):
+            out = unique_path(folder, name)
+        return out
+
+    def _seal(self, rows, bad, out, remove):
+        entries, links, unread = seal_plan([(t, p) for t, sz, mt, p in rows])
+        bad = bad + unread
+        total = sum(e[3] for e in entries)
+        nfiles = sum(1 for e in entries if not e[2])
+        folder = os.path.dirname(out)
+        free = free_space(folder)
+        need = total * 1.01 + nfiles * 2048 + (1 << 20)
+        if free is not None and need > free:
+            print("%s Not enough free space at %s: the .dee needs up to %s, %s free. Nothing was sealed."
+                  % (T.mark("warn"), folder, hs(need), hs(free)))
+            return
+        fs = (fs_name(folder) or "").upper()
+        if fs.startswith("FAT") and total > FAT_MAX:
+            print("%s %s is a %s drive, which can't hold a file over 4 GB, and this .dee would be about %s. Seal to"
+                  " an NTFS or exFAT drive, or seal fewer items." % (T.mark("warn"), folder, fs, hs(total)))
+            return
+        packed = mostly_packed(entries)
+        notes = ["Into: %s  (%s files%s%s)" % (out, "{:,}".format(nfiles), ", not compressed: mostly photos, video or"
+                                                " archives already" if packed else ", compressed",
+                                                ", %d link%s left out" % (links, "" if links == 1 else "s") if links else "")]
+        if total > 4 * 1024 ** 3:
+            notes.append("About %s to seal and check (around 80 MB/s on a fast drive)." % hms(total * 2 / 80e6))
+        notes.append("After sealing, every byte is read back and each file checked (SHA-256) before it says done.")
+        if remove:
+            notes.append("Then the normal delete confirmation is offered for the originals (Recycle Bin).")
+        for n in self.SEAL_NOTES:
+            notes.append(T.c("warn", n) if n.startswith("There is NO") else n)
+        q = "Seal %d item%s (%s) into %s?" % (len(rows), "" if len(rows) == 1 else "s", hs(total), os.path.basename(out))
+        source = self.MEM_DESC if getattr(self, "pick_mem", False) else getattr(self, "pick_desc", None)
+        if not self._confirm("Seal with a passphrase:", rows, bad, None, notes, source, question=q):
+            return
+        pw = self._new_passphrase()
+        if pw is None:
+            return
+        job = Stamp("seal", total)
+        job.start()
+        try:
+            shas = seal_write(out, entries, pw, compress=not packed, on_bytes=job.add,
+                              on_file=lambda n: job.item(n.split("/")[-1]))
+            size = os.path.getsize(lp(out))
+            job.phase("check", size)
+            job.item(os.path.basename(out))
+            problem = seal_check(out, pw, shas, on_bytes=job.add)
+        except KeyboardInterrupt:
+            job.close()
+            print("\n(cancelled - the half-written .dee was removed; the originals are untouched)")
+            return
+        except (OSError, DeeError) as ex:
+            job.close()
+            print("%s Sealing failed: %s. The half-written .dee was removed; the originals are untouched."
+                  % (T.mark("error"), ex))
+            log_action("seal", total, out, "FAILED: %s" % ex)
+            return
+        job.close()
+        if problem:
+            print("%s The new .dee did not check out (%s). It was removed; the originals are untouched. The disk"
+                  " may be failing - try another place." % (T.mark("error"), problem))
+            _drop_copy(out)
+            log_action("seal", total, out, "check failed: %s" % problem)
+            return
+        for t, sz, mt, p in rows:
+            log_action("seal", sz, p, "sealed into %s" % out)
+        print("%s sealed and checked %s %s (%s, %s file%s)" % (
+            T.mark("done"), T.c("error", T.g("seal")), out, hs(size), "{:,}".format(nfiles), "" if nfiles == 1 else "s"))
+        print(T.hint("Open it on any computer with dsize:  unseal \"%s\"   (unseal ... list shows what is inside)" % out))
+        added = self._tree_add("file", out)
+        if added and self.cache_file:
+            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+        self._offer_dee_register()
+        if remove:
+            print("%sThe originals are still there.%s Deleted files can often be recovered (Recycle Bin, and on SSDs"
+                  " even after a permanent delete); dsize does not claim a secure wipe." % (C["b"], C["x"]))
+            self.last_rows = ("sealed into %s" % out, list(rows))
+            self.pick_mem = False
+            self.do_delete("all" if IS_WIN else "all --permanent")
+
+    def _new_passphrase(self):
+        print("Choose a passphrase: 10 or more characters; 4 or more random words are best. It is hidden while you"
+              " type and never saved.")
+        for _ in range(3):
+            try:
+                a = ask_secret("Passphrase: ")
+                if not a:
+                    print("Cancelled - nothing was sealed.")
+                    return None
+                why = pass_problem(a)
+                if why:
+                    print("  %s" % why)
+                    continue
+                b = ask_secret("Same again: ")
+            except (EOFError, KeyboardInterrupt):
+                print("\nCancelled - nothing was sealed.")
+                return None
+            if a != b and unicodedata.normalize("NFC", a) != unicodedata.normalize("NFC", b):
+                print("  The two do not match. Try again.")
+                continue
+            return a
+        print("Cancelled - nothing was sealed.")
+        return None
+
+    def _offer_dee_register(self):
+        if not IS_WIN or dee_registered() or load_settings().get("dee_offer") == "no":
+            return
+        try:
+            ans = input("Open .dee files in dsize with a double-click? (your Windows account only, no admin) [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip().lower() in ("y", "yes"):
+            err = dee_register(True)
+            print("  %s" % ("Done: a double-click on a .dee now opens dsize at unseal." if not err else
+                            "Could not register: %s" % err))
+        else:
+            save_setting("dee_offer", "no")
+            print("  " + T.hint("Not asked again. Later:  seal register"))
+
+    def _dee_arg(self, text):
+        text = text.strip().strip('"')
+        if not text:
+            return None
+        got = self._file_arg(text)
+        if not got:
+            return None
+        p = got[0]
+        if not os.path.isfile(lp(p)) and os.path.isfile(lp(p + ".dee")):
+            p += ".dee"
+        if not os.path.isfile(lp(p)):
+            print("%s is not there." % p)
+            return None
+        return p
+
+    def _seal_info(self, text):
+        p = self._dee_arg(text)
+        if p is None:
+            print(T.hint("seal info <file.dee|#>"))
+            return
+        try:
+            with open(lp(p), "rb") as f:
+                info, _ = read_dee_header(f)
+        except (OSError, DeeError) as ex:
+            print("%s %s: %s" % (T.mark("warn"), p, ex))
+            return
+        mem = 128 * info["r"] * (1 << info["logn"])
+        print("%s %s  %s" % (T.c("error", T.g("seal")), p, T.size(hs(os.path.getsize(lp(p))), 0)))
+        for k, v in (("format", "dsize .dee version %d" % info["version"]),
+                     ("passphrase key", "scrypt N=2^%d r=%d p=%d (%s of memory per try)" % (info["logn"], info["r"],
+                                                                                          info["p"], hs(mem))),
+                     ("lock", "SHAKE-256 keystream + keyed BLAKE2b check per %s piece" % hs(info["chunk"])),
+                     ("compressed", "yes" if info["flags"] & DEE_FLAG_DEFLATE else "no")):
+            print("  %s %s" % (T.c("meta", "%-15s" % k), v))
+        print(T.c("meta", "  Names, sizes and dates are inside the sealed part:  unseal %s list" % os.path.basename(p)))
+
+    def do_unseal(self, arg):
+        r"""unseal <file.dee|#> [to <folder>] [list]   open a .dee made with seal (asks the passphrase)
+                 unseal trip.dee            unpack into trip_unsealed next to the file
+                 unseal trip.dee to D:\Work unpack into D:\Work\trip_unsealed
+                 unseal trip.dee list       names and sizes inside, nothing written
+                 Every piece is checked as it is read. A wrong passphrase, a changed or damaged file stops it, and
+                 nothing is written: dsize unpacks into a hidden folder and moves it into place only when every
+                 file matches its fingerprint. Names that would point outside the folder, links and devices are
+                 refused; nothing is ever overwritten (a second copy arrives as  name (2))."""
+        text = " %s " % arg.strip()
+        low = text.lower()
+        dest = None
+        if " to " in low:
+            i = low.index(" to ")
+            text, d = text[:i], text[i + 4:].strip().strip('"')
+            dest = norm_root(d if os.path.isabs(d) or d[1:2] == ":" else os.path.join(self.cur.path(), d))
+        toks = re.findall(r'"[^"]*"|\S+', text)
+        list_only = any(t.lower() in ("list", "ls") for t in toks)
+        toks = [t for t in toks if t.lower() not in ("list", "ls")]
+        p = self._dee_arg(" ".join(toks))
+        if p is None:
+            if not toks:
+                print(T.hint("unseal <file.dee|#> [to <folder>] [list]"))
+            return
+        res = unseal_flow(p, dest, list_only=list_only)
+        if not res:
+            return
+        if list_only:
+            rows = sorted(res["files"], key=lambda r: r[0].lower())
+            for i, (name, sz, mt) in enumerate(rows[:self._cap(200)], 1):
+                print("  %s  %s %s  %s" % (T.num(i), T.size(hs(sz)), T.date(fd(mt)), name))
+            if len(rows) > 200:
+                print("  " + T.c("meta", "... and %d more" % (len(rows) - 200)))
+            print(T.hint("Unpack:  unseal %s   or  unseal %s to <folder>" % (os.path.basename(p), os.path.basename(p))))
+            return
+        dest_dir = res["dest"]
+        got = []
+        for name, sz, mt in res["files"]:
+            parts = dee_safe_name(name)
+            if parts:
+                got.append(("file", sz, mt, os.path.join(dest_dir, *parts)))
+        if self._tree_add("folder", dest_dir) and self.cache_file:
+            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+        if got:
+            self.remember("unsealed into %s" % dest_dir, sorted(got, key=lambda r: r[3].lower()))
+            print(T.hint("show 1 opens Explorer there | open 1 | the files are the numbered list now", "meta"))
 
     def remember(self, desc, rows):
         self.last_rows = (desc, rows)
@@ -12138,7 +14707,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         fam = {"Drives": "look", "Rescan": "look", "Navigate": "look", "Tree": "look", "Analyse": "look",
                "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
                "Meta": "look", "Docs": "look", "Media": "look", "Open": "look", "Hash": "tools", "Disk": "tools",
-               "Change": "change", "Gather": "change", "Bin": "change", "Limit": "look", "Sort": "look", "In": "tools", "Go": "look", "Colours": "settings", "Settings": "settings"}
+               "Change": "change", "Gather": "change", "Snap": "tools", "Hunt": "change", "Seal": "change", "Bin": "change", "Limit": "look", "Sort": "look", "In": "tools", "Go": "look", "Colours": "settings", "Settings": "settings"}
 
         def print(line):                   # 1.12.2: numbers in the guide have the list-number colour
             if T.families and C["b"] and line.startswith(C["b"]):     # 1.12.8: command-family colours
@@ -12173,7 +14742,14 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          basket (kept until cleared): mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s>"
               " | mem trace   - and  mem  works as input anywhere: hash mem, open mem 2, collect mem")
         print("          review: mem add <folder> too | mem label <#s> <word> | mem @<word> | mem keep @<word> to <folder>")
-        print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [file.csv]" % (C["b"], C["x"]))
+        print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [csv] [file]"
+              " | export html (web page with a treemap)" % (C["b"], C["x"]))
+        print("%sSnap    %s  snap save [name] | snap [all] | snap delete <name|#> | snap auto on|off | compare <name|#|prev>"
+              " [<name|#>] [html]" % (C["b"], C["x"]))
+        print("%sHunt    %s  hunt | hunt new <name> | hunt edit <name> | hunt show <name> | hunt <name>   (copies what a"
+              " saved profile finds; plan first)" % (C["b"], C["x"]))
+        print("%sSeal    %s  seal <mem|#s|path> [to <file>] [remove] | unseal <file|#> [to <folder>] [list] | seal info"
+              " <file> | seal register" % (C["b"], C["x"]))
         print("%sMeta    %s  meta <#s> | media/docs ... with artist=x camera=y author=z year>=2019 duration>10m | details"
               % (C["b"], C["x"]))
         print("%sDocs    %s  docs [pdf|word|excel|ppt|text] [n] [size] [name] [Ny] [new|old|name] [all] [contains <keywords>]"
@@ -12193,7 +14769,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sGather  %s  collect <mem|#s> [to <folder>] [move] [by <rule>|flat|tree] [fast] | bridge <mem|#s> [to <folder>]"
               " [symlink|hardlink|junction|shortcut] | unbridge <batch>" % (C["b"], C["x"]))
         print("          keep <mem [#s|@word]|#s> [to <folder>] [by <rule>|flat]   (copy, check, originals to the Bin)")
-        print("          layout [source|type|date|year|day|drive|label|ext|flat|{type}/{yyyy}|reset]   (default sub-folders)")
+        print("          layout [source|type|date|year|day|drive|label|ext|flat|{type}/{yyyy}|reset]   (default flat)")
         print("%sIn use  %s  whouses <#|path|here|mem #> (programs using a file or folder) | close <#> (ask it to close)"
               " | end <#> (force; typed END phrase)" % (C["b"], C["x"]))
         print("%sSort    %s  sort <size|date|age|name|path|ext|type|files> [asc|desc] (re-sort the list on screen)"
@@ -12224,6 +14800,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sKeep    %s  keep mem @<word> to <folder> [by type|by date|flat]   (copy, check, originals to the Bin)" % (b, x))
         print("%sBin     %s  bin (Recycle Bin) | bin restore <#s> | bin flush" % (b, x))
         print("%sChange  %s  delete <#s> | move <#s> | restore | rename <#> <new name> | mkdir <name>" % (b, x))
+        print("%sReports %s  export html (web page with a treemap) | snap save <name> | compare <name>" % (b, x))
+        print("%sSeal    %s  seal <#s|mem> to <file> | unseal <file>   (passphrase lock) | hunt <name>" % (b, x))
         print("%sGo back %s  goto <code>   (the code in the prompt)" % (b, x))
         print("%sSettings%s  anim [on|off] | plain [on|off] | colours | quit" % (b, x))
         print("More: help adv  (every command, with all options) | help <command>  (one command in detail, e.g.  help collect)")
@@ -12259,6 +14837,11 @@ def save_cache(cp, root, sc, rotate=True):
         os.replace(tmp, cp)
     except Exception as ex:
         print("(could not save scan cache: %s)" % ex)
+    if rotate and not os.environ.get("DSIZE_NO_SNAP"):
+        tag = snap_tag(sc.root)
+        today = "auto-%s" % time.strftime("%Y-%m-%d")
+        if not os.path.exists(snap_files(tag, today)[0]):     # 1.15: the first full scan of the day
+            snap_auto(root, sc)
 
 
 DRIVE_KINDS = {2: "USB/removable", 3: "local disk", 4: "network", 5: "CD/DVD", 6: "RAM disk"}
@@ -12993,6 +15576,11 @@ def main():
     look.add_argument("--console", choices=tuple(CONSOLE_PRESETS) + ("off",),
                       help="classic cmd window only: font/colour preset while dsize runs (inside: console)")
     ap.add_argument("--from-admin", action="store_true", help=argparse.SUPPRESS)   # started by the admin command
+    ap.add_argument("--hunt", nargs="?", const="", metavar="PROFILE",
+                    help="run a saved hunt profile (hunts folder) in this visible window: plan, Enter, report")
+    ap.add_argument("--auto", action="store_true",
+                    help="with --hunt: a visible 5-second countdown instead of pressing Enter (any key cancels)")
+    ap.add_argument("--unseal", metavar="FILE.dee", help="open a sealed .dee file (what a double-click runs)")
     look.add_argument("--theme-test", action="store_true", help="show colours, glyphs and every Dee state, then exit")
     # DSIZE_OPTIONS keeps look-and-feel flags for double-click starts, e.g.  setx DSIZE_OPTIONS "--plain"
     extra = os.environ.get("DSIZE_OPTIONS", "").split()
@@ -13020,6 +15608,19 @@ def main():
         SCAN_THREADS = saved["threads"]
     if a.theme_test:
         T.test_screen()
+        return
+    if a.unseal:
+        cli_unseal(a.unseal)
+        return
+    if a.hunt is not None:
+        T.splash = True
+        T.show_splash()                  # Hunter always shows the splash, its plan and its report (spec 11)
+        hunt_cli(a.hunt, auto=a.auto)
+        if interactive():                # the window stays open until the owner has read the result
+            try:
+                input("\nPress Enter to close. ")
+            except (EOFError, KeyboardInterrupt):
+                pass
         return
 
     sys.setrecursionlimit(10000)

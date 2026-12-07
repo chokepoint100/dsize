@@ -1,5 +1,26 @@
-dsize 1.14.7 - portable disk space auditor for Windows
-======================================================
+dsize 1.15 - portable disk space auditor for Windows
+====================================================
+
+REPORTS AND SNAPSHOTS (1.15)
+  export html                      this folder as a web page: summary, a treemap you can click into
+                                   (colour by type or by age), biggest folders and files. Opens in your browser.
+  snap save before-cleanup         keep the scan as it is now;  snap  lists them;  snap delete 2
+  compare before-cleanup           what grew, shrank, appeared or vanished since then (compare ... html)
+                                   One automatic snapshot per drive per day is kept for 10 days (snap auto off).
+
+HUNTER (1.15)
+  hunt new Tax papers              make a hunt profile (opens in Notepad): where to look, what to look for
+  hunt show tax-papers             the plan only;   hunt tax-papers   runs it: Enter starts, n cancels
+                                   Matches are COPIED (originals untouched) to the destination with
+                                   hunt_report.html. dsize-hunt.cmd runs a profile from a double-click.
+                                   Hunter always runs in a visible window with you there.
+
+SEAL AND UNSEAL (1.15)
+  seal 3  |  seal mem to D:\Out\trip   lock files and folders in one .dee file with a passphrase
+  unseal D:\Out\trip.dee          open it (any computer with dsize);  unseal trip.dee list  shows what is in it
+  seal register                    double-click on .dee files opens dsize (your Windows account only)
+  There is NO passphrase recovery: a forgotten passphrase means the files are gone for good.
+
 
   whouses 3 | whouses "D:\x\a.docx"  (1.14.7) which programs have it open;  close 1 | end 1
   sort size | sort date | sort ext | sort name desc   (1.14.6) re-sort the list on screen
