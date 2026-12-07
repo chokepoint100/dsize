@@ -7,6 +7,7 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 
 ## New in 1.14.7
 - Module: `find_users(paths)` -> `_users_rm` (rstrtmgr RmStartSession/RmRegisterResources/RmGetList; per file when <= USERS_PER_FILE 60, else one batch) or `_users_proc` (/proc fd links). `_proc_exe(pid)` (QueryFullProcessImageNameW + GetProcessTimes creation time), `end_refusal(u)` (NEVER_END, PID 0/4, critical, own pid), `proc_alive(pid, start)`, `ask_close(u)` (WM_CLOSE to visible windows / sc stop / SIGTERM), `force_end(u)` (identity check, TerminateProcess / SIGKILL), `busy_note(err, path)`.
+- LAYOUT_DEFAULT is "" (flat) again from 1.14.7 (Chokepoint Labs); `layout source` makes by-source the default.
 - Browser `do_whouses` (self.users list, not last_rows, so delete/move never act on processes), `_user_pick`, `_say_proc`, `do_close` (y/N, waits `close_wait` 10 s), `do_end` (phrase END <EXE> <pid>). `_targets` uses `_abs_path`.
 
 ## New in 1.14.6

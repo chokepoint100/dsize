@@ -3289,7 +3289,7 @@ LAYOUT_RULES = collections.OrderedDict([          # by <word>: template
     ("year", "{yyyy}"), ("day", "{yyyy}-{mm}-{dd}"), ("drive", "{drive}"), ("label", "{label}"), ("ext", "{ext}"),
     ("tree", "{path}"), ("flat", ""),
 ])
-LAYOUT_DEFAULT = "{source}"
+LAYOUT_DEFAULT = ""                                 # 1.14.7: flat by default (Chokepoint Labs); layout source = sub-folders
 LAYOUT_FIELDS = ("source", "type", "yyyy", "mm", "dd", "drive", "label", "ext", "path")
 ARCHIVE_EXT = set(".zip .rar .7z .tar .gz .tgz .bz2 .xz .iso .img .cab".split())
 PROGRAM_EXT = set(".exe .msi .msix .appx .bat .cmd .ps1 .apk .dmg .jar".split())
@@ -9310,8 +9310,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  layout type | source | date | year | day | drive | label | ext | tree | flat   set the default
                  layout {type}/{yyyy}   your own template; fields: {source} {type} {yyyy} {mm} {dd} {drive}
                                         {label} {ext} {path}  ( / makes sub-folders)
-                 layout reset           back to the default (by source folder)
-                 Any single collect/keep can still say  by <rule>  or  flat  for just that run."""
+                 layout reset           back to the default (flat: all side by side)
+                 Any single collect/keep can still say  by <rule>  or  flat  for just that run.
+                 1.14.7 (Chokepoint Labs): the default is flat;  layout source  makes sub-folders by source the default."""
         a = arg.strip().strip('"')
         if a.lower().startswith("by "):
             a = a[3:].strip()
@@ -9319,7 +9320,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             tpl = self._layout_default()
             print("Collect and keep put items %s." % ("all side by side (flat)" if tpl == "" else
                                                      "into sub-folders %s" % layout_name(tpl)))
-            print(T.hint("Change: layout type | layout date | layout {type}/{yyyy} | layout flat | layout reset"))
+            print(T.hint("Change: layout source | layout type | layout date | layout {type}/{yyyy} | layout flat | layout reset"))
             print(T.hint("Examples: by source  Holiday\\a.jpg   by type  Images\\a.jpg   by date  2024-07\\a.jpg", "meta"))
             return
         if a.lower() in ("reset", "default", "auto"):
@@ -9606,7 +9607,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  keep mem @keep to D:\Managed     keep everything you labelled keep
                  keep 1-4 to D:\Managed by type   items from the last list, sorted into Images, Videos, Documents...
                  keep mem                         to the folder you kept into last time
-                 by source (default) | by type | by date | by year | by drive | by label | by {type}/{yyyy} | flat
+                 flat (default) | by source | by type | by date | by year | by drive | by label | by {type}/{yyyy} | flat
                  Same safety as move and delete: protected folders refused, changed items left out, READ-ONLY and
                  cloud (EVERYWHERE) warnings, and PERMANENTLY where a drive has no Recycle Bin.
                  To move the originals instead of copy-then-remove:  collect move mem to <folder>"""

@@ -13,7 +13,7 @@ REVIEW AND KEEP (1.14.1)
   mem @keep                        show only those;  @keep works wherever mem takes numbers
   mem keep @keep to D:\Managed     copy + check every byte, then originals to the Recycle Bin (KEEP n)
                                    mem then points at the kept copies; next time 'to' can be left out
-  ... by type | by date | by source (default) | by {type}/{yyyy} | flat     sub-folders at the destination
+  ... by source | by type | by date | by {type}/{yyyy}   sub-folders at the destination (1.14.7: flat by default)
   layout type                      remember a default layout (layout reset = by source)
   collect move mem to D:\Managed   move the originals instead (MOVE phrase, restore undoes)
 
