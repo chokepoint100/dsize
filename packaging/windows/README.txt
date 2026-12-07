@@ -1,4 +1,4 @@
-dsize 1.14.3 - portable disk space auditor for Windows
+dsize 1.14.4 - portable disk space auditor for Windows
 ======================================================
 
   ls files deep                    (1.14.3) every file in this folder and all sub-folders, one numbered list
