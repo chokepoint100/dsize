@@ -2804,7 +2804,7 @@ class TestKeep1141(Base):
         out = self.run_cmd(b, "mem trace")
         self.assertIn("folder in place", out)
         out = self.run_cmd(b, "mem check in all")
-        self.assertIn("1 remembered folder(s) left out", out)
+        self.assertIn("1 remembered folder(s) or empty file(s) left out", out)
 
     def test_mem_add_from_list_takes_folders(self):
         b = self.browser()
@@ -3038,3 +3038,35 @@ class TestLsFilesDeep1143(Base):
         self.run_cmd(b, "cd a")
         out = self.run_cmd(b, "ls files")
         self.assertIn("3 files directly in", out)
+
+
+class TestMemAddMany1144(Base):
+    def test_several_paths_and_numbers_in_one_add(self):
+        b = self.browser()
+        out = self.run_cmd(b, 'mem add %s %s "%s"' % (self.big1, self.big2, self.folder_b))
+        self.assertIn("3 added", out)
+        self.assertEqual([i["type"] for i in b._mem_load()], ["file", "file", "folder"])
+        self.run_cmd(b, "cd a")
+        self.run_cmd(b, "ls files")
+        out = self.run_cmd(b, "mem add 3, %s" % os.path.join(self.root, "nope.txt"))
+        self.assertIn("skipped (not found)", out)
+        self.assertIn("1 added", out)
+
+    def test_path_with_spaces_and_relative(self):
+        p = write(os.path.join(self.root, "my folder", "a b.txt"), text="hello there")
+        b = self.browser()
+        out = self.run_cmd(b, "mem add %s" % p)                   # unquoted, but the whole thing exists
+        self.assertIn("1 added", out)
+        out = self.run_cmd(b, "mem add a%sbig1.bin" % os.sep)       # relative to the folder you are in
+        self.assertIn("1 added", out)
+
+    def test_empty_file_can_be_remembered(self):
+        e = write(os.path.join(self.root, "Old", "notes.txt"), text="")
+        e2 = write(os.path.join(self.root, "Old", "other.txt"), text="")
+        b = self.browser()
+        out = self.run_cmd(b, "mem add %s %s" % (e, e2))
+        self.assertIn("2 added", out)
+        out = self.run_cmd(b, "mem add %s" % e)
+        self.assertIn("already in memory", out)
+        out = self.run_cmd(b, "mem check in all")
+        self.assertIn("empty file(s) left out", out)

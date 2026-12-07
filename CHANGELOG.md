@@ -6,6 +6,17 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.14.4] - 2026-12-07
+
+A fix from Chokepoint Labs' 1.14.1 Windows test. Everything else on that sheet passed; the one X was adding four files by path. This build also carries 1.14.2 and 1.14.3, which still need their Windows test (one combined sheet).
+
+### Fixed
+- **`mem add` takes several paths at once.** Before, `mem add D:\x\a.jpg D:\x\b.mp4` read the whole line as one path and said "skipped (not there)". Now each path is added, and numbers and paths can be mixed (`mem add 3, D:\x\a.jpg`). Separate them with spaces or commas, and put a path that has spaces in quotes. A single path with spaces still works without quotes. A path that doesn't exist says "skipped (not found)" and the rest are still added.
+- **Empty files can go in mem.** A new text file made in Explorer is 0 bytes, and it used to be refused with "skipped (empty file)". It is now remembered by its path. `mem check` and `mem trace` leave empty files out of the content search, because every empty file has the same content.
+
+### Notes
+- Tested on Linux with Python 3.11, 3.12 and 3.13: 195 tests pass (4 skipped). The new tests cover several paths in one add, mixed numbers and paths, a missing path, unquoted and relative paths, and empty files.
+
 ## [1.14.3] - 2026-12-07
 
 Chokepoint Labs' request during testing: list every file under a folder at once.

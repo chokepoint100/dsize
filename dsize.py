@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.14.3"
+VERSION = "1.14.4"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -8370,28 +8370,43 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print(T.hint("Say which: mem add 1 3 5-7 (from the last list), mem add all, mem add here, or mem add <path>"))
             return
         t = text.strip().strip('"')
-        if t.lower() in ("here", "."):
-            paths = [("folder", self.cur.path())]
-        elif self._mem_word(t) is not None:
+        full = lambda x: norm_root(x if os.path.isabs(x) or x[1:2] == ":" else os.path.join(self.cur.path(), x))
+        if self._mem_word(t) is not None:
             print("Those are already in mem.")
             return
-        elif all(re.match(r"^(\d+(-\d+)?|all)$", w, re.I) for w in t.replace(",", " ").split()) \
-                and not os.path.exists(t):
+        if t.lower() not in ("here", ".") and os.path.exists(lp(full(t))):
+            tokens = [t]                      # one path (spaces and all)
+        else:                                 # 1.14.4: several numbers and/or paths in one go
+            tokens = [w.strip('"') for w in re.findall(r'"[^"]*"|[^\s,]+', text)]
+        nums = [w for w in tokens if re.match(r"^(\d+(-\d+)?|all)$", w, re.I) and not os.path.exists(lp(full(w)))]
+        paths = []
+        if nums:
             desc, rows = self.last_rows
             if (desc or "").startswith(self.BIN_DESC):
-                print(T.hint("Items in the Recycle Bin can't be remembered - put them back first:  bin restore %s" % t))
+                print(T.hint("Items in the Recycle Bin can't be remembered - put them back first:  bin restore %s"
+                             % " ".join(nums)))
                 return
             if not rows:
                 print("No list yet - list files or folders first (ls, top, find, media...) or give a full path.")
                 return
             try:
-                paths = [("folder" if rows[i][0] == "folder" else "file", rows[i][3]) for i in parse_sel(t, len(rows))]
+                paths = [("folder" if rows[i][0] == "folder" else "file", rows[i][3])
+                         for i in parse_sel(" ".join(nums), len(rows))]
             except ValueError as ex:
                 print("%s." % str(ex).capitalize())
                 return
-        else:
-            p = norm_root(t if os.path.isabs(t) or t[1:2] == ":" else os.path.join(self.cur.path(), t))
-            paths = [("folder" if os.path.isdir(lp(p)) else "file", p)]
+        for w in tokens:
+            if w in nums:
+                continue
+            if w.lower() in ("here", "."):
+                paths.append(("folder", self.cur.path()))
+                continue
+            p = full(w)
+            if not os.path.exists(lp(p)):
+                print("  skipped (not found): %s%s" % (p, "  - put a path with spaces in quotes" if " " in text.strip()
+                                                     and len(tokens) > 1 else ""))
+                continue
+            paths.append(("folder" if os.path.isdir(lp(p)) else "file", p))
         items = self._mem_load()
         have = set(i.get("sha256") for i in items if i.get("sha256"))
         folders = set(os.path.normcase(os.path.normpath(i["path"])) for i in items if i.get("type") == "folder")
@@ -8422,9 +8437,6 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 print("  skipped (not there): %s" % p)
                 continue
             st = os.stat(lp(p))
-            if st.st_size == 0:
-                print("  skipped (empty file): %s" % p)
-                continue
             sys.stdout.write("  fingerprinting %s (%s)..." % (os.path.basename(p), hs(st.st_size)))
             sys.stdout.flush()
             try:
@@ -8432,8 +8444,11 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             except OSError as ex:
                 print(" could not read it (%s)" % ex)
                 continue
-            if digest in have:
+            if digest in have and st.st_size:      # 1.14.4: empty files are kept apart by path (all look the same)
                 print(" already in memory (same content)")
+                continue
+            if not st.st_size and any(same_path(i["path"], p) for i in items):
+                print(" already in memory")
                 continue
             items.append({"type": "file", "path": p, "size": st.st_size, "mtime": st.st_mtime,
                           "quick": quick_hash(p, st.st_size), "sha256": digest, "added": stamp,
@@ -8473,9 +8488,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         scope = self._scope(scope_txt)
         if scope is None:
             return
-        nums = [n for n, it in enumerate(items, 1) if it.get("type", "file") == "file"]
+        nums = [n for n, it in enumerate(items, 1) if it.get("type", "file") == "file" and it["size"]]
         if len(nums) < len(items):              # 1.14.1: remembered folders are not looked for by content
-            print("  %s" % T.c("meta", "%d remembered folder(s) left out - mem check looks for copies of files"
+            print("  %s" % T.c("meta", "%d remembered folder(s) or empty file(s) left out - mem check looks for copies"
+                               " of files with content"
                                % (len(items) - len(nums))))
         items = [items[n - 1] for n in nums]
         if not items:
@@ -8582,7 +8598,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                     else T.c("warn", "folder missing (moved outside dsize, or deleted)")
             elif st is None:
                 state = T.c("warn", "missing")
-                lost.append(i)
+                if it["size"]:                  # an empty file can't be found by content
+                    lost.append(i)
             elif st.st_size != it["size"] or abs(st.st_mtime - (it.get("mtime") or st.st_mtime)) > 2:
                 state = T.c("warn", "changed since added (%s)" % fd(st.st_mtime))
             else:
