@@ -3171,3 +3171,67 @@ class TestSortLookup1146(Base):
         self.assertLessEqual(g[0]["size"], g[1]["size"])
         self.run_cmd(b, "sort size")
         self.assertGreaterEqual(b.dupes["groups"][0]["size"], b.dupes["groups"][1]["size"])
+
+
+@unittest.skipIf(sys.platform.startswith("win") or not os.path.isdir("/proc"), "uses /proc (Windows uses Restart Manager)")
+class TestWhoUses1147(Base):
+    def holder(self, path):
+        import subprocess
+        p = subprocess.Popen([sys.executable, "-c", "import sys,time; f=open(sys.argv[1]); print('ok', flush=True);"
+                              " time.sleep(60)", path], stdout=subprocess.PIPE)
+        p.stdout.readline()
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p
+
+    def test_lists_and_closes(self):
+        p = self.holder(self.big1)
+        b = self.browser()
+        b.close_wait = 3
+        out = self.run_cmd(b, "whouses %s" % self.big1)
+        self.assertIn("Programs using", out)
+        self.assertIn(str(p.pid), out)
+        out = self.run_cmd(b, "close 1", "n")
+        self.assertIn("Cancelled", out)
+        self.assertIsNone(p.poll())
+        out = self.run_cmd(b, "close 1", "y")
+        p.wait(5)
+        self.assertIn("closed", out)
+
+    def test_folder_and_end_phrase(self):
+        p = self.holder(os.path.join(self.folder_b, "deep", "y.bin"))
+        b = self.browser()
+        out = self.run_cmd(b, "whouses %s" % self.folder_b)
+        self.assertIn(os.path.join("deep", "y.bin"), out)
+        out = self.run_cmd(b, "end 1", "y")
+        self.assertIn("END ", out)
+        self.assertIn("Cancelled", out)
+        self.assertIsNone(p.poll())
+        phrase = "END %s %d" % (os.path.splitext(b.users[0]["name"] if not b.users[0].get("exe")
+                                                 else os.path.basename(b.users[0]["exe"]))[0].upper().replace(" ", "_"), p.pid)
+        out = self.run_cmd(b, "end 1", phrase)
+        p.wait(5)
+        self.assertIn("was ended", out)
+        out = self.run_cmd(b, "end 1")
+        self.assertIn("no longer running", out)
+
+    def test_nobody_and_self_refused(self):
+        b = self.browser()
+        out = self.run_cmd(b, "whouses %s" % self.big2)
+        self.assertIn("No program has", out)
+        f = open(self.big2)
+        self.addCleanup(f.close)
+        out = self.run_cmd(b, "whouses %s" % self.big2)
+        self.assertIn(str(os.getpid()), out)
+        out = self.run_cmd(b, "end 1")
+        self.assertIn("dsize itself", out)
+        self.assertIn("whouses", self.run_cmd(b, "close"))
+
+    def test_busy_note_and_family(self):
+        self.assertIn("whouses", dsize.busy_note("[WinError 32] The process cannot access the file", "x"))
+        self.assertIn("whouses", dsize.busy_note("Windows error 0x20", "x"))
+        self.assertEqual(dsize.busy_note("[WinError 5] Access is denied", "x"), "")
+        self.assertEqual(dsize.CMD_FAMILY["whouses"], "tools")
+        self.assertEqual(dsize.CMD_FAMILY["end"], "change")
+        self.assertIsNotNone(dsize.end_refusal({"pid": 4, "name": "System"}))
+        self.assertIsNotNone(dsize.end_refusal({"pid": 900, "name": "", "exe": "C:\\Windows\\System32\\csrss.exe"}))
+        self.assertIsNone(dsize.end_refusal({"pid": 900, "name": "Word", "exe": "C:\\x\\WINWORD.EXE"}))

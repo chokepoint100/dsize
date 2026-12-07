@@ -1,6 +1,7 @@
-dsize 1.14.6 - portable disk space auditor for Windows
+dsize 1.14.7 - portable disk space auditor for Windows
 ======================================================
 
+  whouses 3 | whouses "D:\x\a.docx"  (1.14.7) which programs have it open;  close 1 | end 1
   sort size | sort date | sort ext | sort name desc   (1.14.6) re-sort the list on screen
   lookup trip | lookup "test\Trip\a"                (1.14.6) only the matching rows, numbers kept
 

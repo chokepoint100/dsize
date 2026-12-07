@@ -37,7 +37,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.14.6"
+VERSION = "1.14.7"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -275,8 +275,8 @@ for _fam, _words in (
         ("look", "drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
                  " info diff mem meta media docs play open show limit bin sort lookup"),
         ("clean", "scour inactive empty dupes similar"),
-        ("change", "delete move restore mkdir md rename ren collect bridge unbridge keep"),
-        ("tools", "match print ticked export hash diskinfo bench threads"),
+        ("change", "delete move restore mkdir md rename ren collect bridge unbridge keep close end"),
+        ("tools", "match print ticked export hash diskinfo bench threads whouses"),
         ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
@@ -924,6 +924,235 @@ def _drain_keys():
                 msvcrt.getwch()
     except Exception:
         pass
+
+
+# ---------- 1.14.7: which programs are using a file or folder (Chokepoint Labs) ----------
+APP_KINDS = {0: "program", 1: "app window", 2: "app window", 3: "service", 4: "Explorer", 5: "console", 1000: "critical"}
+NEVER_END = set("system registry smss.exe csrss.exe wininit.exe winlogon.exe services.exe lsass.exe lsaiso.exe"
+                " svchost.exe fontdrvhost.exe dwm.exe memory compression secure system sihost.exe"
+                " init systemd launchd kernel_task".split()) | {"memory compression", "secure system"}
+USERS_FILE_CAP = 2000            # a folder is checked through its files, at most this many at once
+USERS_PER_FILE = 60              # up to this many files, each one is checked alone so we can say which file
+
+
+def busy_note(err, path):
+    """' - another program has it open:  whouses <path>  shows which' for sharing violations, else ''."""
+    t = str(err or "")
+    if any(w in t for w in ("WinError 32", "WinError 33", "being used by another process", "Text file busy",
+                            "error 0x20", "error 0x21")):
+        return "  (another program has it open:  whouses \"%s\"  shows which)" % path
+    return ""
+
+
+def _users_rm(paths):
+    """Windows Restart Manager: [{'pid','start','name','kind','service','critical'}] using any of paths."""
+    import ctypes
+    from ctypes import wintypes
+
+    class UNIQUE(ctypes.Structure):
+        _fields_ = [("dwProcessId", wintypes.DWORD), ("ProcessStartTime", wintypes.FILETIME)]
+
+    class INFO(ctypes.Structure):
+        _fields_ = [("Process", UNIQUE), ("strAppName", wintypes.WCHAR * 256),
+                    ("strServiceShortName", wintypes.WCHAR * 64), ("ApplicationType", ctypes.c_int),
+                    ("AppStatus", wintypes.ULONG), ("TSSessionId", wintypes.DWORD), ("bRestartable", wintypes.BOOL)]
+    rm = ctypes.WinDLL("rstrtmgr")
+    session = wintypes.DWORD()
+    key = ctypes.create_unicode_buffer(64)
+    rc = rm.RmStartSession(ctypes.byref(session), 0, key)
+    if rc:
+        raise OSError("Windows Restart Manager could not start (error %d)" % rc)
+    try:
+        arr = (wintypes.LPCWSTR * len(paths))(*[disp(p) for p in paths])
+        rc = rm.RmRegisterResources(session, len(paths), arr, 0, None, 0, None)
+        if rc:
+            raise OSError("Windows could not check these files (error %d)" % rc)
+        needed, count, reasons = wintypes.UINT(0), wintypes.UINT(0), wintypes.DWORD(0)
+        info = (INFO * 1)()
+        for _ in range(3):
+            count = wintypes.UINT(len(info))
+            rc = rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), info, ctypes.byref(reasons))
+            if rc == 234:                     # ERROR_MORE_DATA
+                info = (INFO * (needed.value + 4))()
+                continue
+            break
+        if rc:
+            raise OSError("Windows could not list the programs (error %d)" % rc)
+        out = []
+        for i in range(count.value):
+            x = info[i]
+            ft = x.Process.ProcessStartTime
+            out.append({"pid": int(x.Process.dwProcessId), "start": (ft.dwHighDateTime << 32) | ft.dwLowDateTime,
+                        "name": x.strAppName or "", "kind": APP_KINDS.get(x.ApplicationType, "program"),
+                        "service": x.strServiceShortName or "", "critical": x.ApplicationType == 1000})
+        return out
+    finally:
+        rm.RmEndSession(session)
+
+
+def _proc_exe(pid):
+    """(exe path or '', start time or None, denied) of a running process."""
+    if IS_WIN:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return "", None, True
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            n = wintypes.DWORD(1024)
+            exe = buf.value if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else ""
+            c, e, kk, u = (wintypes.FILETIME() for _ in range(4))
+            start = None
+            if k.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(kk), ctypes.byref(u)):
+                start = (c.dwHighDateTime << 32) | c.dwLowDateTime
+            return exe, start, False
+        finally:
+            k.CloseHandle(h)
+    try:
+        exe = os.readlink("/proc/%d/exe" % pid)
+    except OSError:
+        exe = ""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            start = int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return exe, None, False
+    return exe, start, False
+
+
+def _users_proc(paths):
+    """Linux/other: /proc/<pid>/fd links that point at one of paths."""
+    want = set(os.path.realpath(p) for p in paths)
+    out = []
+    for d in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if not d.isdigit():
+            continue
+        pid = int(d)
+        try:
+            held = set(os.path.realpath(os.path.join("/proc", d, "fd", fd)) for fd in os.listdir("/proc/%d/fd" % pid))
+        except OSError:
+            continue
+        hit = held & want
+        if hit:
+            try:
+                with open("/proc/%d/comm" % pid) as f:
+                    name = f.read().strip()
+            except OSError:
+                name = "?"
+            out.append({"pid": pid, "start": _proc_exe(pid)[1], "name": name, "kind": "program", "service": "",
+                        "critical": False, "files": sorted(hit)})
+    return out
+
+
+def find_users(paths):
+    """Programs that have any of paths open: list of dicts (pid, start, name, kind, service, critical, files)."""
+    if not paths:
+        return []
+    if not IS_WIN:
+        return _users_proc(paths)
+    found = {}
+    if len(paths) <= USERS_PER_FILE:          # one check per file, so each program says which files it holds
+        for p in paths:
+            for u in _users_rm([p]):
+                k = (u["pid"], u["start"])
+                found.setdefault(k, dict(u, files=[]))["files"].append(p)
+    else:
+        for u in _users_rm(paths):
+            found[(u["pid"], u["start"])] = dict(u, files=[])
+    return list(found.values())
+
+
+def end_refusal(u):
+    """Why a process must never be closed or ended by dsize, or None."""
+    exe = re.split(r"[\\/]", u.get("exe") or u.get("name") or "")[-1].lower()
+    if u["pid"] in (0, 4) or u.get("critical"):
+        return "Windows marks it critical"
+    if exe in NEVER_END or (u.get("name") or "").lower() in NEVER_END:
+        return "%s is part of Windows itself" % (u.get("exe") and os.path.basename(u["exe"]) or u["name"])
+    if u["pid"] == os.getpid():
+        return "that is dsize itself"
+    return None
+
+
+def proc_alive(pid, start):
+    """Still running (and the same process, not a new one that got its number)?"""
+    exe, now, denied = _proc_exe(pid)
+    if IS_WIN:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x00100000 | 0x1000, False, pid)      # SYNCHRONIZE | QUERY_LIMITED
+        if not h:
+            return False
+        try:
+            if k.WaitForSingleObject(h, 0) == 0:                # signalled = it has ended
+                return False
+        finally:
+            k.CloseHandle(h)
+    elif not os.path.exists("/proc/%d" % pid):
+        return False
+    else:
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return False                                # a zombie has ended; only its parent hasn't noticed
+        except (OSError, IndexError):
+            return False
+    return start is None or now is None or now == start
+
+
+def ask_close(u):
+    """Ask politely: WM_CLOSE to the program's windows, 'sc stop' for a service, SIGTERM elsewhere.
+    Returns None when the request went out, or why it couldn't."""
+    if not IS_WIN:
+        try:
+            os.kill(u["pid"], 15)
+            return None
+        except OSError as ex:
+            return str(ex)
+    if u.get("service"):
+        import subprocess
+        r = subprocess.run(["sc", "stop", u["service"]], capture_output=True, text=True)
+        return None if r.returncode == 0 else ("sc stop said: %s" % (r.stdout.strip().splitlines() or ["?"])[-1])
+    import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.windll.user32
+    sent = [0]
+    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def each(hwnd, _):
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == u["pid"] and u32.IsWindowVisible(hwnd):
+            u32.PostMessageW(hwnd, 0x0010, 0, 0)               # WM_CLOSE, like clicking its X
+            sent[0] += 1
+        return True
+    u32.EnumWindows(proto(each), 0)
+    if not sent[0]:
+        return "it has no window to close (a console or background program) - only  end  can stop it"
+    return None
+
+
+def force_end(u):
+    """TerminateProcess / SIGKILL, after checking it is still the same process. None or why not."""
+    if not proc_alive(u["pid"], u.get("start")):
+        return "it is not running any more (or its number now belongs to another program)"
+    if not IS_WIN:
+        try:
+            os.kill(u["pid"], 9)
+            return None
+        except OSError as ex:
+            return str(ex)
+    import ctypes
+    k = ctypes.windll.kernel32
+    h = k.OpenProcess(0x0001, False, u["pid"])                  # PROCESS_TERMINATE
+    if not h:
+        return "Windows refused (it runs as administrator or another user - try  admin  first)"
+    try:
+        return None if k.TerminateProcess(h, 1) else "Windows refused to end it"
+    finally:
+        k.CloseHandle(h)
 
 
 # ---------- a little something for Dee ----------
@@ -6166,7 +6395,7 @@ rescan drive   the whole drive this folder is on
     LIMIT_REFUSE = ("delete", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
                     "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
-                    "sort", "lookup")
+                    "sort", "lookup", "whouses", "close", "end")
 
     def _cap(self, n):
         """A command's own row count, or all rows while a limit is in force (the limit then picks them)."""
@@ -6283,6 +6512,198 @@ rescan drive   the whole drive this folder is on
             else:
                 print(T.hint("Next: open 1 | show 1 | print | mem add 1 | move/delete"))
         self._view_render = None
+
+    # --- 1.14.7 (Chokepoint Labs): which programs hold a file or folder; close or end them behind confirmations ---
+    def do_whouses(self, arg):
+        r"""whouses <#|path|mem #>   which programs are using a file, or any file inside a folder, right now
+                 whouses 3              item 3 of the list on screen (a file or a folder)
+                 whouses "D:\x\a.docx"  a path;   whouses here  the folder you are in;  whouses mem 2
+                 Shows each program's name, its process number (PID), what kind it is (app window, service,
+                 console, Explorer) and which of your files it has open. Then:
+                 close <#>   ask it to close, like clicking its X (it may ask you to save)
+                 end <#>     force it to stop - unsaved work in it is lost (typed END phrase)
+                 Windows' own core processes are never closed or ended. A folder is checked through its files
+                 (up to 2,000). Not seen: other computers using your files over a network share, and a folder
+                 that is only 'in use' because a window (Explorer, cmd) is open inside it."""
+        a = arg.strip()
+        if not a:
+            print(T.hint("Say what to check:  whouses 3  |  whouses \"D:\\x\\report.docx\"  |  whouses here  |  whouses mem 2"))
+            return
+        if a.lower() in ("here", "."):
+            targets = [(None, "folder", self.cur.path())]
+        else:
+            targets = self._targets(a, "whouses")
+            if not targets:
+                return
+        files, notes = [], []
+        for _, t, p in targets:
+            if not os.path.exists(lp(p)):
+                print("  skipped - %s" % self._why_missing(p))
+                continue
+            if os.path.isdir(lp(p)):
+                got = [f for f, _ in tree_files(p)]
+                if len(got) > USERS_FILE_CAP:
+                    notes.append("%s holds %s files - checked the first %s" % (
+                        p, "{:,}".format(len(got)), "{:,}".format(USERS_FILE_CAP)))
+                    got = got[:USERS_FILE_CAP]
+                if not got:
+                    notes.append("%s has no files inside to check" % p)
+                files += got
+            else:
+                files.append(p)
+        if not files:
+            for n in notes:
+                print("  %s" % T.c("meta", n))
+            return
+        what = targets[0][2] if len(targets) == 1 else "%d items" % len(targets)
+        live = sys.stdout.isatty()
+        if live:
+            sys.stdout.write("  %s checking %s file%s ...\r" % (T.face("thinking") or "", "{:,}".format(len(files)),
+                                                               "" if len(files) == 1 else "s"))
+            sys.stdout.flush()
+        try:
+            users = find_users(files)
+        except OSError as ex:
+            print("  %s %s" % (T.mark("error"), ex))
+            return
+        if live:
+            sys.stdout.write("\033[K")
+        for u in users:
+            u["exe"], start, u["denied"] = _proc_exe(u["pid"])
+            if u.get("start") is None:
+                u["start"] = start
+        users.sort(key=lambda u: (u["kind"] == "service", (u["name"] or "").lower()))
+        self.users = users
+        for n in notes:
+            print("  %s" % T.c("meta", n))
+        if not users:
+            print("  %s No program has %s open%s." % (T.mark("done"), what,
+                                                      " (checked %s files)" % "{:,}".format(len(files)) if len(files) > 1
+                                                      else ""))
+            if any(t == "folder" for _, t, _ in targets):
+                print(T.hint("Still can't change it? An Explorer or cmd window open inside the folder can hold it -"
+                             " close those, then try again.", "meta"))
+            return
+        print("%sPrograms using %s%s%s" % (C["b"], what, " (%s files checked)" % "{:,}".format(len(files))
+                                           if len(files) > 1 else "", C["x"]))
+        base = os.path.commonpath([os.path.dirname(f) for f in files]) if files else ""
+        for i, u in enumerate(users, 1):
+            name = os.path.basename(u["exe"]) if u.get("exe") else u["name"] or "?"
+            title = u["name"] if u["name"] and u["name"].lower() != name.lower() else ""
+            held = [os.path.relpath(f, base) if base else f for f in u.get("files", [])]
+            shown = ", ".join(held[:3]) + (" and %d more" % (len(held) - 3) if len(held) > 3 else "") if held else \
+                "one or more files in it"
+            why = end_refusal(dict(u, exe=u.get("exe")))
+            tag = "  %s" % T.c("meta", "(%s - left alone)" % why) if why else \
+                "  %s" % T.c("meta", "(runs as admin or another user - use  admin  to close it)") if u.get("denied") else ""
+            print("%s  %-24s %s %s  %-11s %s%s" % (
+                T.num(i, 4), T.c("value", name[:24]), T.c("meta", "pid"), T.c("count", "%-7d" % u["pid"]), u["kind"]
+                + (" " + u["service"] if u.get("service") else ""), shown, tag))
+            if title:
+                print("        %s" % T.c("meta", title))
+        print(T.hint("Next: close 1 (ask it to close, it may ask to save) | end 1 (force, unsaved work is lost)"))
+
+    def _user_pick(self, arg, verb):
+        users = getattr(self, "users", None)
+        if not users:
+            print(T.hint("Run  whouses <#|path>  first, then  %s <#>  from its list." % verb))
+            return None
+        a = arg.strip()
+        if not a.isdigit() or not 1 <= int(a) <= len(users):
+            print(T.hint("Say which program from the whouses list (1-%d), e.g.  %s 1" % (len(users), verb)))
+            return None
+        u = users[int(a) - 1]
+        why = end_refusal(u)
+        if why:
+            print("%s Refusing: %s." % (T.mark("warn"), why))
+            return None
+        if not proc_alive(u["pid"], u.get("start")):
+            print("  %s It is no longer running - nothing to do. (whouses again shows what holds the files now.)"
+                  % T.mark("done"))
+            return None
+        return u
+
+    def _say_proc(self, u):
+        name = os.path.basename(u["exe"]) if u.get("exe") else u["name"]
+        print("  %s  %s %s  %s%s" % (T.c("value", name), T.c("meta", "pid"), T.c("count", str(u["pid"])), u["kind"],
+                                     " (service %s)" % u["service"] if u.get("service") else ""))
+        if u["name"] and u["name"] != name:
+            print("  %s" % T.c("meta", u["name"]))
+        for f in u.get("files", [])[:5]:
+            print("  %s %s" % (T.c("meta", "has open:"), f))
+        return name
+
+    def do_close(self, arg):
+        """close <#>    ask a program from the whouses list to close, like clicking its X (1.14.7)
+                 It gets the chance to ask you to save. A service is stopped the proper way (sc stop, needs admin).
+                 dsize waits up to 10 seconds and tells you whether it closed."""
+        u = self._user_pick(arg, "close")
+        if u is None:
+            return
+        print("%sAsk this program to close:%s" % (C["b"], C["x"]))
+        name = self._say_proc(u)
+        if u["kind"] == "Explorer":
+            print("%s  ! Explorer runs your taskbar and desktop as well; they disappear while it restarts.%s"
+                  % (C["danger"], C["x"]))
+        if u.get("service"):
+            print("%s  ! This is a Windows service: stopping it stops what it does for every program until it"
+                  " starts again.%s" % (C["danger"], C["x"]))
+        try:
+            ans = input("Ask %s to close? [y/N] " % name)
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip().lower() not in ("y", "yes"):
+            print("Cancelled - nothing was changed.")
+            return
+        err = ask_close(u)
+        log_action("close-program", 0, "%s pid %d" % (name, u["pid"]), err or "asked")
+        if err:
+            print("  %s Could not ask it: %s" % (T.mark("warn"), err))
+            return
+        for _ in range(int(getattr(self, "close_wait", 10.0) / 0.25)):
+            if not proc_alive(u["pid"], u.get("start")):
+                print("  %s %s closed." % (T.mark("done"), name))
+                return
+            time.sleep(0.25)
+        print("  %s %s is still running - it may be waiting for you to answer a 'save?' question in its window."
+              % (T.mark("warn"), name))
+        print(T.hint("If it really has to stop:  end %s   (unsaved work in it is lost)" % arg.strip()))
+
+    def do_end(self, arg):
+        """end <#>      force a program from the whouses list to stop (1.14.7). Unsaved work in it is LOST.
+                 Try  close <#>  first. You must type the phrase shown, e.g.  END WINWORD 4120.
+                 Windows' core processes and services are never ended (close stops a service properly)."""
+        u = self._user_pick(arg, "end")
+        if u is None:
+            return
+        if u.get("service") or u["kind"] == "service":
+            print(T.hint("That is a Windows service - it is not forced. Use  close %s  to stop it properly." % arg.strip()))
+            return
+        print("%sFORCE this program to stop:%s" % (C["danger"], C["x"]))
+        name = self._say_proc(u)
+        print("%s  ! Anything not saved in %s is lost. Try  close %s  first if you haven't.%s"
+              % (C["danger"], name, arg.strip(), C["x"]))
+        if u["kind"] == "Explorer":
+            print("%s  ! Explorer runs your taskbar and desktop as well; they disappear until it restarts"
+                  " (Ctrl+Shift+Esc, Run new task: explorer).%s" % (C["danger"], C["x"]))
+        phrase = "END %s %d" % (os.path.splitext(name)[0].upper().replace(" ", "_"), u["pid"])
+        try:
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip() != phrase:
+            print("Cancelled - nothing was changed.")
+            return
+        err = force_end(u)
+        log_action("end-program", 0, "%s pid %d" % (name, u["pid"]), err or "ended")
+        if err:
+            print("  %s Not ended: %s" % (T.mark("warn"), err))
+            return
+        for _ in range(20):
+            if not proc_alive(u["pid"], u.get("start")):
+                break
+            time.sleep(0.1)
+        print("  %s %s was ended. whouses again shows whether anything still holds your files." % (T.mark("done"), name))
 
     # --- 1.14.6 (Chokepoint Labs): sort and lookup work on the list on screen ---
     SORT_KEYS = collections.OrderedDict([
@@ -7809,7 +8230,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             action = "delete-permanent" if perm else "recycle"
             log_action(action, sz, p, err or "ok")
             if err:
-                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, err))
+                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, str(err) + busy_note(err, p)))
             else:
                 done += 1
                 gone.append(p)
@@ -7902,7 +8323,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                     err = str(ex)
                 log_action("move", sz, p, err or "-> %s" % target)
                 if err:
-                    print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, err))
+                    print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, str(err) + busy_note(err, p)))
                 else:
                     done += 1
                     w.writerow([p, target, sz, t])
@@ -7961,7 +8382,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 print("  %sdone%s   %s" % (C["g"], C["x"], p))
             except (OSError, shutil.Error) as ex:
                 log_action("restore", sz, p, str(ex))
-                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, ex))
+                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, str(ex) + busy_note(ex, p)))
         print("Restored items are back on disk; rescan to see them in the tree.")
 
     # --- multimedia ---
@@ -9286,7 +9707,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                     try:
                         res, final, digest, note = self._collect_one(t, p, target, move, fast, shas.get(p), job)
                     except (OSError, shutil.Error) as ex:
-                        res, final, digest, note = "FAILED", target, "", str(ex)
+                        res, final, digest, note = "FAILED", target, "", str(ex) + busy_note(ex, p)
                     copied_res = res
                     if keep and res in ("copied", "renamed", "already there"):
                         res, note = self._keep_original(t, p, sz, final, note)
@@ -9629,7 +10050,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             err = remove_path(p)
             log_action("unbridge", 0, p, err or "ok")
             if err:
-                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, err))
+                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, str(err) + busy_note(err, p)))
             else:
                 done += 1
         folders = set(os.path.dirname(p) for _, _, _, p in items)
@@ -10044,7 +10465,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             os.rename(lp(p), lp(target))
         except OSError as ex:
             log_action("rename", 0, p, str(ex))
-            print("%s Could not rename it: %s%s" % (T.mark("error"), ex, "  (is it open in a program?)" if IS_WIN else ""))
+            print("%s Could not rename it: %s%s" % (T.mark("error"), ex, busy_note(ex, p) or
+                                                   ("  (is it open in a program?  whouses shows which)" if IS_WIN else "")))
             return
         log_action("rename", row[1], p, "-> %s" % target)
         node = find_node(self.top_node, p) if t == "folder" else None
@@ -10349,7 +10771,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 print("%s (the last list is %s, %d items)." % (str(ex).capitalize(), desc, len(rows)))
                 return None
             return [(i + 1, rows[i][0], rows[i][3]) for i in idx]
-        p = norm_root(text if os.path.isabs(text) or text[1:2] == ":" else os.path.join(self.cur.path(), text))
+        p = self._abs_path(text)
         return [(None, "folder" if os.path.isdir(lp(p)) else "file", p)]
 
     @staticmethod
@@ -11715,7 +12137,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         fam = {"Drives": "look", "Rescan": "look", "Navigate": "look", "Tree": "look", "Analyse": "look",
                "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
                "Meta": "look", "Docs": "look", "Media": "look", "Open": "look", "Hash": "tools", "Disk": "tools",
-               "Change": "change", "Gather": "change", "Bin": "change", "Limit": "look", "Sort": "look", "Go": "look", "Colours": "settings", "Settings": "settings"}
+               "Change": "change", "Gather": "change", "Bin": "change", "Limit": "look", "Sort": "look", "In": "tools", "Go": "look", "Colours": "settings", "Settings": "settings"}
 
         def print(line):                   # 1.12.2: numbers in the guide have the list-number colour
             if T.families and C["b"] and line.startswith(C["b"]):     # 1.12.8: command-family colours
@@ -11771,6 +12193,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               " [symlink|hardlink|junction|shortcut] | unbridge <batch>" % (C["b"], C["x"]))
         print("          keep <mem [#s|@word]|#s> [to <folder>] [by <rule>|flat]   (copy, check, originals to the Bin)")
         print("          layout [source|type|date|year|day|drive|label|ext|flat|{type}/{yyyy}|reset]   (default sub-folders)")
+        print("%sIn use  %s  whouses <#|path|here|mem #> (programs using a file or folder) | close <#> (ask it to close)"
+              " | end <#> (force; typed END phrase)" % (C["b"], C["x"]))
         print("%sSort    %s  sort <size|date|age|name|path|ext|type|files> [asc|desc] (re-sort the list on screen)"
               " | lookup <words|\"part\\of\\path\"> (show matching rows, numbers kept)" % (C["b"], C["x"]))
         print("%sLimit   %s  add  limit [t|b] [s|a|d|n|f] [n]  to any list: ls limit t s 10 | inactive 2y limit b a 5"
