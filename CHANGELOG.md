@@ -6,7 +6,28 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.14.6] - 2026-12-07
+
+Two requests from Chokepoint Labs for the list on screen. On 2026-12-07 his Windows test of 1.14.5 passed every line; that sheet also covered 1.14.2, 1.14.3 and 1.14.4.
+
+### Added
+- **`sort <size|date|age|name|path|ext|type|files> [asc|desc]`** re-sorts the numbered list on screen. Nothing is read from disk and the command isn't run again.
+  - The defaults are biggest first, newest first (`age` = oldest first), A to Z for name, path and extension, folders first for type, and most files first. `asc` or `desc` turns the order round.
+  - The rows are numbered again in the new order, so `open 1` is the new first row. The sorted list gets its own view code, and `goto` still brings back the list as it was. After sorting a folder list, `cd 3` or a bare `3` goes into the new number 3.
+  - It works on any numbered list: ls, ls files deep, top, find, scour, empty, inactive, media, docs, mem, bin and so on. For `dupes` it sorts whole groups, so copies stay together, and `size` means the space you would get back. `tree` is left as it is, because it shows the folder structure.
+  - `limit` also sorts, but it cuts the list and runs the command again. `sort` keeps every row.
+- **`lookup <words | "part\of\a path">`** shows only the rows of the list on screen that match (Chokepoint Labs chose "the list on screen" over "the whole scan").
+  - Matching ignores case, needs every word, and accepts a piece of a path with `\` or `/`. Quotes keep spaces.
+  - **The rows keep their numbers**, so `open 7` or `mem add 3 12` act on exactly what you see.
+  - The list itself doesn't change, so another `lookup` searches the whole list again. When nothing matches, it points to `find` (files) and `scour` (folders) for the whole scan.
+- Help: a Sort line in plain `help`, a Sort/lookup line in `help adv`, plus `help sort` and `help lookup`.
+
+### Notes
+- Tested on Linux with Python 3.11, 3.12 and 3.13: 204 tests pass (4 skipped). The new tests cover sorting by name, size (both directions) and extension; numbers and mem following the new order; the view code; `cd` after sorting a folder list; refusing `tree` and unknown keys; dupes groups sorted whole; and lookup keeping numbers, path pieces, several words, case, no match and the empty command.
+
 ## [1.14.5] - 2026-12-07
+
+**Windows test 2026-12-07 (Chokepoint Labs): all lines OK, covering 1.14.2 to 1.14.5.**
 
 Follow-up to Chokepoint Labs' screenshot of `mem add D:\dsize-test\Trip\a.jpg` saying "skipped (not there)". In that run the path handling was correct: no file with that exact name was in Trip. 1.14.5 now says why, and fixes one real path bug found while checking. Like 1.14.4, it carries 1.14.2 to 1.14.4 for one combined Windows test.
 

@@ -3103,3 +3103,71 @@ class TestMemAddMissing1145(Base):
         out = self.run_cmd(b, 'mem add %s' % os.path.join(self.folder_b, "x.bin"))
         self.assertIn("1 added", out)
         self.assertEqual(len(b._mem_load()), 2)
+
+
+class TestSortLookup1146(Base):
+    def test_sort_any_list_and_numbers_follow(self):
+        b = self.browser()
+        self.run_cmd(b, "ls files deep")
+        out = self.run_cmd(b, "sort name")
+        names = [os.path.basename(r[3]) for r in b.last_rows[1]]
+        self.assertEqual(names, sorted(names, key=str.lower))
+        self.assertIn("name A-Z", out)
+        out = self.run_cmd(b, "sort size asc")
+        self.assertEqual(os.path.basename(b.last_rows[1][0][3]), "small.txt")
+        self.assertIn("smallest first", out)
+        self.run_cmd(b, "sort size")
+        self.assertEqual(b.last_rows[1][0][3], self.big1)
+        self.run_cmd(b, "mem add 1")
+        self.assertEqual(b._mem_load()[0]["path"], self.big1)
+        self.run_cmd(b, "sort ext")
+        exts = [os.path.splitext(r[3])[1] for r in b.last_rows[1]]
+        self.assertEqual(exts, sorted(exts))
+        self.assertIsNotNone(b.view_code)
+
+    def test_sort_folder_list_keeps_cd_working(self):
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        self.run_cmd(b, "sort name desc")
+        self.assertEqual(os.path.basename(b.last_rows[1][0][3]), "b")
+        self.run_cmd(b, "cd 1")
+        self.assertEqual(os.path.normcase(b.cur.path()), os.path.normcase(self.folder_b))
+
+    def test_sort_refuses_tree_and_bad_words(self):
+        b = self.browser()
+        self.assertIn("Nothing to sort", self.run_cmd(b, "sort size"))
+        self.run_cmd(b, "tree")
+        self.assertIn("isn't sorted", self.run_cmd(b, "sort size"))
+        self.run_cmd(b, "ls")
+        self.assertIn("Use:", self.run_cmd(b, "sort colour"))
+
+    def test_lookup_keeps_numbers(self):
+        b = self.browser()
+        self.run_cmd(b, "ls files deep name")
+        before = b.last_rows
+        out = self.run_cmd(b, "lookup deep")
+        self.assertIn("1 of 5 rows", out)
+        n = [i for i, r in enumerate(before[1], 1) if r[3].endswith("y.bin")][0]
+        self.assertRegex(dsize._ANSI_RE.sub("", out), r"\b%d\s+2\.0 KB" % n)
+        self.assertIs(b.last_rows, before)                        # the list itself is unchanged
+        out = self.run_cmd(b, 'lookup "%s"' % os.path.join("a", "big").replace(os.sep, "\\"))
+        self.assertIn("2 of 5 rows", out)
+        out = self.run_cmd(b, "lookup A BIG1")
+        self.assertIn("1 of 5 rows", out)
+        out = self.run_cmd(b, "lookup nothing-here")
+        self.assertIn("No row", out)
+        self.assertIn("lookup", self.run_cmd(b, "lookup"))
+
+    def test_sort_dupes_whole_groups(self):
+        os.makedirs(os.path.join(self.root, "c"))
+        shutil.copy2(self.big1, os.path.join(self.root, "c", "big1.bin"))
+        shutil.copy2(self.big2, os.path.join(self.root, "c", "big2.bin"))
+        b = self.browser()
+        self.run_cmd(b, "dupes all")
+        if not b.dupes or len(b.dupes["groups"]) < 2:
+            self.skipTest("needs two duplicate groups")
+        self.run_cmd(b, "sort size asc")
+        g = b.dupes["groups"]
+        self.assertLessEqual(g[0]["size"], g[1]["size"])
+        self.run_cmd(b, "sort size")
+        self.assertGreaterEqual(b.dupes["groups"][0]["size"], b.dupes["groups"][1]["size"])
