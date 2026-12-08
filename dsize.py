@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.15"
+VERSION = "1.15.1"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -276,7 +276,8 @@ for _fam, _words in (
         ("look", "drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
                  " info diff mem meta media docs play open show limit bin sort lookup"),
         ("clean", "scour inactive empty dupes similar"),
-        ("change", "delete move restore mkdir md rename ren collect bridge unbridge keep close end hunt seal unseal"),
+        ("change", "delete move restore mkdir md rename ren collect bridge unbridge keep close end hunt seal unseal"
+                   " copy cut paste"),
         ("tools", "match print ticked export hash diskinfo bench threads whouses snap compare"),
         ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout")):
     for _w in _words.split():
@@ -8256,7 +8257,8 @@ rescan drive   the whole drive this folder is on
     LIMIT_REFUSE = ("delete", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
                     "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
-                    "sort", "lookup", "whouses", "close", "end", "seal", "unseal", "hunt", "snap", "export")
+                    "sort", "lookup", "whouses", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
+                    "cut", "paste")
 
     def _cap(self, n):
         """A command's own row count, or all rows while a limit is in force (the limit then picks them)."""
@@ -8692,7 +8694,7 @@ rescan drive   the whole drive this folder is on
                      % (hits[0][0], hits[0][0], " ".join(str(i) for i, _ in hits[:3]))))
 
     # --- 1.12.1: view codes and goto (Chokepoint Labs) ---
-    CHANGE_WORDS = ("delete", "move", "restore", "keep")
+    CHANGE_WORDS = ("delete", "move", "restore", "keep", "copy", "paste")
 
     def _after_cmd(self, line, before, cap):
         """A command that put a new list on screen gets a new code for this run (shown in the prompt)."""
@@ -10813,15 +10815,20 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         self._after()
 
     def do_move(self, arg):
-        """move <#s|all> [to <folder>]   move items from the last list to a holding folder
-                 Default holding folder: <drive>\\_dsize_moved\\<date_time>\\ (keeps the
-                 original folder structure). Undo with 'restore'. Same confirmation and
-                 safety rules as delete. Moving out of a cloud-synced folder removes the
-                 items from the cloud too: the phrase then ends in OUT OF THE CLOUD."""
+        """move <#s|all|mem> [to] <folder>   move items from the last list into that folder (one line)
+                 move 1-3 D:\\New folder        the folder may have spaces, quotes are optional, made if missing
+                 move 1-3 to "D:\\New folder\\"  the same with  to  and quotes
+                 move 2 here | move mem D:\\Sorted   here = the folder you are looking at; mem = the basket
+                 ... tree     keep each item's original folder path under it (default: side by side)
+                 Nothing there is ever overwritten (a different file with the same name arrives as 'name (2)').
+                 Typed MOVE phrase first; 'restore' undoes it. Moving out of a cloud-synced folder removes the
+                 items from the cloud too: the phrase then ends in OUT OF THE CLOUD.
+move <#s|all>    no folder: to a holding folder <drive>\\_dsize_moved\\<date_time>\\ (original paths kept)
+                 Same confirmation and safety rules as delete. Also: cut <#s>, then  paste  in another folder."""
+        sel, dest = self._split_dest(arg)
+        if dest:
+            return self._one_line("move", sel, dest)
         dest = None
-        if " to " in " %s " % arg:
-            arg, dest = (" %s " % arg).split(" to ", 1)
-            dest = norm_root(dest)
         items = self._pick(arg, "move")
         if items is None:
             return
@@ -10903,6 +10910,194 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         print("%d of %d moved to %s\n" % (done, len(items), dest) + T.hint(
             "When you're sure, delete that folder yourself in Explorer; or undo with:  restore %s" % stamp))
         self._after()
+
+    # --- 1.15.1: one-line copy / move / cut + paste (Chokepoint Labs) ---
+    SEL_TOKEN = re.compile(r"^(all|mem|@[\w\-]+|\d+(-\d+)?(,(\d+(-\d+)?)?)*)$", re.I)
+
+    def _split_dest(self, arg):
+        """'1-3 D:\\New folder\\' / '1-3 to "D:\\New folder"' / 'mem 2 here' -> (selection, destination or None).
+        The selection is the leading numbers, ranges, all, mem, @labels; everything after it (or after 'to') is
+        the destination, spaces included."""
+        text = arg.strip()
+        if not text:
+            return "", None
+        low = " %s " % text.lower()
+        i = low.find(" to ")
+        while i >= 0:                            # 'to' counts only right after the selection (not "D:\\Back to school")
+            if all(self.SEL_TOKEN.match(t) for t in text[:max(i - 1, 0)].split()):
+                return text[:max(i - 1, 0)].strip(), text[i + 3:].strip() or None
+            i = low.find(" to ", i + 1)
+        toks = re.findall(r'"[^"]*"|\S+', text)
+        n = 0
+        while n < len(toks) and (self.SEL_TOKEN.match(toks[n]) or (n and toks[n - 1].endswith(",")
+                                                                   and re.match(r"^\d", toks[n]))):
+            n += 1
+        if n == 0 or n == len(toks):
+            return text, None
+        rest = text
+        for t in toks[:n]:                       # cut the selection off the original text (keeps spaces in the path)
+            rest = rest[rest.index(t) + len(t):]
+        return " ".join(toks[:n]), rest.strip() or None
+
+    def _dest_path(self, dest):
+        d = dest.strip().strip('"').strip()
+        if d.lower() in ("here", "."):
+            return self.cur.path()
+        if d.lower() == "..":
+            return (self.cur.parent or self.cur).path()
+        if IS_WIN and re.match(r"^[\\/][^\\/]", d):        # \folder = on the drive you are looking at
+            d = os.path.splitdrive(self.top_node.path())[0] + d
+        return norm_root(d if os.path.isabs(d) or d[1:2] == ":" else os.path.join(self.cur.path(), d))
+
+    def _one_line(self, verb, sel, dest):
+        """copy/move <sel> [to] <dest>: through collect's checked copy / move (flat unless 'tree' or 'by ...')."""
+        got = self._layout_opt(dest)
+        if got is None:
+            return
+        dest, tpl = got
+        words = re.findall(r'"[^"]*"|\S+', dest)
+        opts = set()
+        while len(words) > 1 and words[-1].lower() in ("tree", "flat", "fast"):
+            opts.add(words.pop().lower())
+        dest = self._dest_path(" ".join(words))
+        if not sel.strip():
+            print(T.hint("Say which items:  %s 1-3 D:\\New folder   (numbers from the last list, or mem)" % verb))
+            return
+        self.mem_sha = {}
+        rows = self._pick(sel, verb)
+        if rows is None:
+            return
+        shas = dict(self.mem_sha) if self.pick_mem else {}
+        why = self._dest_problem(dest)
+        if why:
+            print("Refusing: %s." % why)
+            return
+        self.gather_layout = tpl
+        if tpl is None and not opts & {"tree", "flat"}:
+            tpl = ""                                # one-line copy/move: side by side unless asked
+        else:
+            tpl = self._layout_pick(opts)
+        self._collect(rows, shas, dest, verb, "fast" in opts, tpl, new_stamp("collect", "moves"), self.pick_mem)
+
+    def do_copy(self, arg):
+        """copy <#s|all|mem> [to] <folder>   copy items from the last list into that folder (one line)
+                 copy 1-3 D:\\New folder   copy 4 here   copy mem to "E:\\Backup 2026"
+                 Every copy is read back and checked (SHA-256); nothing there is ever overwritten. Asks y/N.
+                 ... tree | fast   keep original paths | check sizes only
+copy <#s>        no folder: remember them for  paste  (go to another folder, type  paste)"""
+        sel, dest = self._split_dest(arg)
+        if dest:
+            return self._one_line("copy", sel, dest)
+        return self._clip("copy", arg)
+
+    def do_cut(self, arg):
+        """cut <#s|all|mem>   mark items to move; go to another folder and type  paste  (typed MOVE phrase there)
+                 Nothing moves until you paste. cut on its own shows what is marked."""
+        sel, dest = self._split_dest(arg)
+        if dest:
+            print(T.hint("cut takes no folder: cut %s, then go there and type  paste   (or in one go:  move %s %s)"
+                         % (sel, sel, dest)))
+            return
+        return self._clip("cut", arg)
+
+    def _clip(self, mode, arg):
+        if not arg.strip():
+            clip = getattr(self, "clip", None)
+            if not clip:
+                print(T.hint("Nothing marked. %s <#s> marks items from the last list, then  paste  in another folder."
+                             % mode))
+                return
+            m, rows = clip
+            print("%d item%s marked to %s (%s):" % (len(rows), "" if len(rows) == 1 else "s",
+                                                   "move" if m == "cut" else "copy", hs(sum(r[1] for r in rows))))
+            for i, r in enumerate(rows, 1):
+                print("  %s  %s %s" % (T.num(i), T.size(hs(r[1])), r[3]))
+            print(T.hint("paste  puts them in the folder you are in | paste <folder> | %s clear" % mode))
+            return
+        if arg.strip().lower() == "clear":
+            self.clip = None
+            print("Nothing is marked now.")
+            return
+        rows = self._pick(arg, mode)
+        if rows is None:
+            return
+        self.clip = (mode, list(rows))
+        self.clip_mem = self.pick_mem
+        print("%s %d item%s (%s) marked to %s:" % (T.mark("done"), len(rows), "" if len(rows) == 1 else "s",
+                                                   hs(sum(r[1] for r in rows)), "move" if mode == "cut" else "copy"))
+        for r in rows[:10]:
+            print("  %s" % r[3])
+        if len(rows) > 10:
+            print("  ... and %d more" % (len(rows) - 10))
+        print(T.hint("Now go to the folder (cd ...) and type  paste   (or  paste D:\\Other folder)"))
+
+    def do_paste(self, arg):
+        """paste [<folder>]   put the items marked with cut or copy into the folder you are in (or that folder)
+                 After cut: a move (typed MOVE phrase, restore undoes it). After copy: a checked copy (y/N).
+                 Nothing marked: copies the mem basket here, as  mem paste  does.
+                 Nothing there is ever overwritten (a different file with the same name arrives as 'name (2)')."""
+        clip = getattr(self, "clip", None)
+        dest = self._dest_path(arg) if arg.strip() else self.cur.path()
+        if not clip:
+            if not arg.strip():
+                return self.do_mem("paste")          # nothing marked: the basket, as before (mem paste)
+            print(T.hint("Nothing marked to paste. cut <#s> or copy <#s> first, or in one go:  copy 1-3 %s" % arg.strip()))
+            return
+        mode, rows = clip
+        why = self._dest_problem(dest)
+        if why:
+            print("Refusing: %s." % why)
+            return
+        from_mem = getattr(self, "clip_mem", False)
+        self.pick_mem = from_mem
+        self.pick_desc = "marked with %s" % mode
+        verb = "move" if mode == "cut" else "copy"
+        before = self.gen
+        self._collect(list(rows), {}, dest, verb, False, "", new_stamp("collect", "moves"), from_mem)
+        if mode == "cut" and self.gen != before:
+            self.clip = None                     # moved: the marks are used up (copy marks can be pasted again)
+
+    def _complete_onel(self, text, line, begidx, endidx):
+        """Tab for copy / move / cut / paste: numbers of the list on screen, mem, all, to; then folders (names with
+        spaces too; a drive letter or \\ starts a path, otherwise folders in the one you are in)."""
+        try:
+            words = line[:endidx].split(" ", 1)
+            verb, arg = words[0].lower(), (words[1].lstrip() if len(words) > 1 else "")
+            prev = arg[:len(arg) - len(text)]
+            ptoks = prev.split()
+            in_sel = verb != "paste" and "to" not in [t.lower() for t in ptoks] and \
+                all(self.SEL_TOKEN.match(t) for t in ptoks)
+            sel_like = not text or re.match(r"^[\d,\-]+$", text) or text.startswith("@") or \
+                "mem".startswith(text.lower()) or "all".startswith(text.lower())
+            if in_sel and (not ptoks or (text and sel_like)):
+                n = len(self.last_rows[1] or [])
+                cands = ["mem", "all"] + [str(i) for i in range(1, min(n, 99) + 1)]
+                return [c + " " for c in cands if c.startswith(text.lower())]
+            if verb == "cut":
+                return []
+            if verb == "paste":
+                dest = arg
+            else:
+                sel, dest = self._split_dest(arg)
+                if dest is None or (in_sel and not text):
+                    dest = text
+            d = dest.lstrip('"')
+            if in_sel and not text:
+                extra = ["to "]
+            else:
+                extra = []
+            if any(ch in d for ch in ("\\", "/", ":")):
+                cands = self._path_cands(d)
+            else:
+                cands = [k + os.sep for k in self.cur.children] + ["here"]
+            off = len(d) - len(text)
+            if off < 0:
+                return []
+            return extra + sorted(set(c[off:] for c in cands if c.lower().startswith(d.lower())), key=str.lower)[:200]
+        except Exception:
+            return []
+
+    complete_copy = complete_move = complete_cut = complete_paste = _complete_onel
 
     def do_restore(self, arg):
         """restore [batch]   put back items from a 'move' (no argument lists the batches).
@@ -14762,7 +14957,9 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               % (C["b"], C["x"]))
         print("%sDisk    %s  diskinfo [folder] | bench [quick|full] | bench history | threads [n|auto]"
               % (C["b"], C["x"]))
-        print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all> [to <folder>] | restore [batch]" % (C["b"], C["x"]))
+        print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all|mem> [to] <folder> | copy <#s|all|mem> [to] <folder>"
+              " | restore [batch]" % (C["b"], C["x"]))
+        print("          cut <#s> | copy <#s>, then  paste [folder]  (in another folder) | move <#s> alone = holding folder")
         print("          mkdir <name> | rename <#> <new name>")
         print("%sBin     %s  bin [C:] [words] [n|all] | bin restore <#s|all> [to <folder>] | bin delete <#s> | bin flush [C:]"
               % (C["b"], C["x"]))
@@ -14799,7 +14996,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sMemory  %s  mem | mem add <#s> | mem label <#s> <word> | mem paste | mem trace" % (b, x))
         print("%sKeep    %s  keep mem @<word> to <folder> [by type|by date|flat]   (copy, check, originals to the Bin)" % (b, x))
         print("%sBin     %s  bin (Recycle Bin) | bin restore <#s> | bin flush" % (b, x))
-        print("%sChange  %s  delete <#s> | move <#s> | restore | rename <#> <new name> | mkdir <name>" % (b, x))
+        print("%sChange  %s  copy <#s> <folder> | move <#s> <folder> | cut <#s> / paste | delete <#s> | restore" % (b, x))
+        print("          rename <#> <new name> | mkdir <name>")
         print("%sReports %s  export html (web page with a treemap) | snap save <name> | compare <name>" % (b, x))
         print("%sSeal    %s  seal <#s|mem> to <file> | unseal <file>   (passphrase lock) | hunt <name>" % (b, x))
         print("%sGo back %s  goto <code>   (the code in the prompt)" % (b, x))

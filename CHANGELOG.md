@@ -6,6 +6,27 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.15.1] - 2026-12-08
+
+Chokepoint Labs, while testing 1.15: copy, move and cut + paste in one line, with Tab completion. His screenshot also showed a real bug.
+
+### Fixed
+- **`move 1-3 D:\New folder` failed with "invalid literal for int() with base 10: 'D:\\New'".** Without the word `to`, the folder was read as more list numbers. Now everything after the numbers is the folder, with or without `to`, quoted or not, spaces and a trailing `\` allowed. A `to` inside a folder name (`D:\Back to school`) is not taken as the separator.
+
+### Added
+- **`copy <#s|all|mem> [to] <folder>`**: copies items from the list on screen (or the mem basket) into that folder in one line, made if missing. Every copy is read back and checked (SHA-256). It asks `[y/N]`.
+- **`move <#s|all|mem> [to] <folder>`** moves them straight into that folder, side by side. It needs the typed `MOVE n` phrase (plus READ-ONLY / OUT OF THE CLOUD where needed), and `restore` undoes it. `tree` keeps the original paths, `by type` etc. sort into sub-folders. `here` means the folder you are looking at.
+- **`cut <#s>` / `copy <#s>`, then `paste`**: mark items, go to another folder (`cd ...`), and `paste` (or `paste <folder>`). After `cut`, paste is a move with the MOVE phrase; after `copy`, a checked copy. `cut` or `copy` on its own shows what is marked; `cut clear` forgets it. With nothing marked, `paste` copies the mem basket here, as `mem paste` does.
+- Nothing at the destination is ever overwritten: the same content is skipped ("already there"), a different file with the same name arrives as `name (2)`.
+- **Tab completion** for copy, move, cut and paste: the numbers of the list on screen, `mem`, `all`, `to`, then folder names, also with spaces (`move 1-3 D:\New fo` + Tab → `D:\New folder\`). On Windows it uses pyreadline3 from the portable zip; dsize.py still works without it.
+- Help: the Change lines of `help` and `help adv` show the one-line forms.
+
+### Changed
+- `move <#s> to <folder>` now puts the items straight into that folder (as above). Before, it made `<folder>\<date_time>\<original path>`. `move <#s>` with no folder still uses the holding folder `<drive>\_dsize_moved\<date_time>\` with the original paths.
+
+### Notes
+- Tested on Linux with Python 3.9, 3.11, 3.12 and 3.13: 243 tests pass (4 skipped). New tests cover Chokepoint Labs' exact lines (with and without `to`, quotes, trailing `\`), a folder name containing " to ", move + restore, copy that never overwrites, cut/copy then paste in another folder, and Tab completion of numbers and folder names with spaces. Checked by hand in a terminal: Tab completes `New fo` to `New folder/`.
+
 ## [1.15] - 2026-12-07
 
 One big release, as Chokepoint Labs asked on 2026-12-07 ("ship more with less"): reports and snapshots, Hunter, and seal/unseal, with one package and one combined Windows sheet (`windows-retest-1.15.md`) that also covers the untested 1.14.6 and 1.14.7. Specs 9, 10, 11 and 17 of the 2.0 plan, with Chokepoint Labs' decisions of 2026-12-07/08.

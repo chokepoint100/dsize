@@ -3708,3 +3708,90 @@ class TestCli115(Base):
             self.assertNotIn(bad.lower(), text.lower().replace("never runs hidden, minimised", ""))
         self.assertIn("--unseal", dsize.dee_open_command())
         self.assertIn("%1", dsize.dee_open_command())
+
+
+# ---------------- 1.15.1: one-line copy / move / cut + paste ----------------
+class TestOneLine1151(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.dest = os.path.join(self.tmp, "New folder")
+
+    def test_split_dest(self):
+        b = self.browser()
+        sd = b._split_dest
+        self.assertEqual(sd("1-3 D:\\New folder\\"), ("1-3", "D:\\New folder\\"))
+        self.assertEqual(sd("1-3 D:\\New folder"), ("1-3", "D:\\New folder"))
+        self.assertEqual(sd('1-3 to "D:\\New folder"'), ("1-3", '"D:\\New folder"'))
+        self.assertEqual(sd("1, 3 5-7 here"), ("1, 3 5-7", "here"))
+        self.assertEqual(sd("mem 2 @keep E:\\Back to school"), ("mem 2 @keep", "E:\\Back to school"))
+        self.assertEqual(sd("1-3"), ("1-3", None))
+        self.assertEqual(sd("all to x"), ("all", "x"))
+
+    def test_move_one_line_folder_with_spaces(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        n1, n2 = self.top_index(b, self.big1), self.top_index(b, self.big2)
+        out = self.run_cmd(b, "move %d,%d %s%s" % (n1, n2, self.dest, os.sep), "MOVE 2")
+        self.assertNotIn("invalid literal", out)
+        self.assertIn("2 of 2 moved", out)
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, "big1.bin")))     # side by side in the folder
+        self.assertFalse(os.path.exists(self.big1))
+        self.run_cmd(b, "restore last", "RESTORE 2")
+        self.assertTrue(os.path.exists(self.big1))
+
+    def test_copy_one_line_and_never_overwrite(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        n = self.top_index(b, self.big2)
+        out = self.run_cmd(b, 'copy %d to "%s"' % (n, self.dest), "y")
+        self.assertIn("1 of 1 collected", out)
+        self.assertTrue(os.path.isfile(self.big2))
+        write(os.path.join(self.tmp, "other", "big2.bin"), 5)      # same name, other content
+        b2 = self.browser(os.path.join(self.tmp, "other"))
+        self.run_cmd(b2, "ls files")
+        self.run_cmd(b2, "copy 1 %s" % self.dest, "y")
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, "big2 (2).bin")))
+        self.assertEqual(os.path.getsize(os.path.join(self.dest, "big2.bin")), 11 * MB)
+
+    def test_cut_then_paste_and_copy_then_paste(self):
+        os.makedirs(self.dest)
+        b = self.browser(self.tmp)
+        self.run_cmd(b, "cd disk")
+        self.run_cmd(b, "cd a")
+        self.run_cmd(b, "ls files")
+        n = [os.path.basename(r[3]) for r in b.last_rows[1]].index("small.txt") + 1
+        out = self.run_cmd(b, "cut %d" % n)
+        self.assertIn("marked to move", out)
+        self.assertIn("small.txt", self.run_cmd(b, "cut"))
+        self.run_cmd(b, "cd %s" % self.dest)
+        out = self.run_cmd(b, "paste", "MOVE 1")
+        self.assertIn("1 of 1 moved", out)
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, "small.txt")))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "a", "small.txt")))
+        self.assertIsNone(b.clip)
+        self.run_cmd(b, "cd %s" % os.path.join(self.root, "b"))
+        self.run_cmd(b, "ls files")
+        self.run_cmd(b, "copy 1")
+        self.run_cmd(b, "cd %s" % self.dest)
+        out = self.run_cmd(b, "paste", "y")
+        self.assertIn("1 of 1 collected", out)
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "b", "x.bin")))
+        self.assertIn("in one go", self.run_cmd(self.browser(), "paste D:\\x"))
+
+    def test_tab_completion(self):
+        os.makedirs(os.path.join(self.root, "My Trip 2024"))
+        b = self.browser()
+        self.run_cmd(b, "top")
+        c = b.complete_move("", "move ", 5, 5)
+        self.assertIn("1 ", c)
+        self.assertIn("mem ", c)
+        c = b.complete_move("My", "move 1-2 My", 9, 11)
+        self.assertIn("My Trip 2024" + os.sep, c)
+        line = "move 1 %s%sMy Tr" % (self.root, os.sep)
+        c = b.complete_move("Tr", line, len(line) - 2, len(line))
+        self.assertIn("Trip 2024" + os.sep, c)
+        line = "copy 1 to %s%sMy" % (self.root, os.sep)
+        c = b.complete_copy("%sMy" % "", line, len(line) - 2, len(line))
+        self.assertTrue(any(x.startswith("My Trip") for x in c))
+        self.assertEqual(dsize.CMD_FAMILY["paste"], "change")
+        self.assertEqual(dsize.CMD_FAMILY["cut"], "change")

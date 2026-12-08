@@ -1,9 +1,12 @@
-# dsize – project handover (v1.15, 2026-12-07)
+# dsize – project handover (v1.15.1, 2026-12-08)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.15.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.15.1.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.15.1 (one-line copy/move/cut/paste, Chokepoint Labs)
+- Browser `SEL_TOKEN`, `_split_dest(arg)` (selection = leading numbers/ranges/all/mem/@labels; rest = folder; " to " only right after the selection), `_dest_path` (here, .., \\folder = current drive), `_one_line(verb, sel, dest)` -> `_collect` (flat unless tree/by). `do_move` with a folder goes there (was holding\<stamp>\path). `do_copy`, `do_cut`, `_clip` (self.clip = (mode, rows), clip_mem), `do_paste` (no marks = mem paste). `_complete_onel` = complete_copy/move/cut/paste.
 
 ## New in 1.15 (reports, snapshots, Hunter, seal - one big release, Chokepoint Labs: fewer, bigger releases)
 - Reports: `REPORT_GROUPS`, `file_group(path)`, `tree_data(node, big, cap=5000, levels=4, share=0.001)` (treemap JSON; folders get main group from the big-file index; small items folded into "(other files)"), `html_page()` (one template: gradient header, CSS variables dark/light, footer), `h_cards/h_kv/h_table/h_bar/h_treemap`, `scan_report_html`, `compare_report_html`, `write_report`, `open_report`. JSON goes in `<script type=application/json>` via `_json_script` (< > & escaped); the treemap JS builds DOM with textContent only. `export` stays CSV; `export html`.
