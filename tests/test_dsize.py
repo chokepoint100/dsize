@@ -3711,6 +3711,48 @@ class TestCli115(Base):
 
 
 # ---------------- 1.15.1: one-line copy / move / cut + paste ----------------
+class TestPrevNext1153(Base):
+    def test_back_forward_and_truncate(self):
+        b = self.browser(self.tmp)
+        self.assertIn("No views yet", self.run_cmd(b, "prev"))
+        self.run_cmd(b, "ls")
+        self.assertIn("first view", self.run_cmd(b, "prev"))
+        first = b.view_code
+        self.run_cmd(b, "cd disk")
+        second = b.view_code
+        self.run_cmd(b, "cd a")
+        third, here = b.view_code, b.cur.path()
+        self.assertEqual(b.hist, [first, second, third])
+        out = self.run_cmd(b, "prev")
+        self.assertIn("2 of 3", out)
+        self.assertEqual(b.view_code, second)
+        self.assertEqual(b.hist, [first, second, third])      # prev makes no new view
+        self.run_cmd(b, "back")
+        self.assertEqual(b.view_code, first)
+        self.assertIn("first view", self.run_cmd(b, "prev"))
+        self.run_cmd(b, "next 2")
+        self.assertEqual((b.view_code, b.cur.path()), (third, here))
+        self.assertIn("newest view", self.run_cmd(b, "fwd"))
+        self.run_cmd(b, "prev 5")                            # stops at the first one
+        self.assertEqual(b.view_code, first)
+        self.run_cmd(b, "next")
+        self.run_cmd(b, "cd b")                              # a new view after going back drops the forward ones
+        self.assertEqual(b.hist[:2], [first, second])
+        self.assertEqual(len(b.hist), 3)
+        self.assertNotIn(third, b.hist)
+        self.assertIn("newest view", self.run_cmd(b, "next"))
+
+    def test_goto_counts_as_a_step_and_bad_arg(self):
+        b = self.browser(self.tmp)
+        self.run_cmd(b, "ls")
+        first = b.view_code
+        self.run_cmd(b, "cd disk")
+        self.run_cmd(b, "goto %s" % first)
+        self.assertEqual(b.hist[-1], first)
+        self.assertEqual(b.hpos, len(b.hist) - 1)
+        self.assertIn("prev [n]", self.run_cmd(b, "prev x"))
+
+
 class TestLast1152(Base):
     def test_holding_move_then_move_last(self):
         b = self.browser()

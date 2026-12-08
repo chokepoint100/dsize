@@ -1,5 +1,9 @@
-dsize 1.15.2 - portable disk space auditor for Windows
+dsize 1.15.3 - portable disk space auditor for Windows
 ======================================================
+
+BACK AND FORWARD (1.15.3)
+  prev  (or back)                  the view you saw before this one, like Back in a browser
+  next  (or fwd)                   forward again;   prev 3 / next 2  several steps
 
 FINISH A MOVE LATER (1.15.2)
   last                             what the last copy / move / paste put where, numbered

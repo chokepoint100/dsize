@@ -1,9 +1,12 @@
-# dsize – project handover (v1.15.2, 2026-12-08)
+# dsize – project handover (v1.15.3, 2026-12-08)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.15.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.15.3.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.15.3 (prev/next, Chokepoint Labs)
+- Browser `self.hist` (view codes in order seen) + `self.hpos`; `_hist_push(code)` from `_after_cmd` and after a successful `goto` (truncates forward entries; under `_in_hist` it replaces the current entry). `_hist_step(step, n)` skips codes evicted from `self.views`, then `_goto(snap)` with `_in_goto`/`_in_hist` set. `do_prev`/`do_next` (+ do_back, do_fwd, do_forward); `_after_cmd` ignores these words like goto.
 
 ## New in 1.15.2 (finish a staged move, Chokepoint Labs)
 - Module `last_batches()` (collect_*.csv + moves_*.csv in the data dir, oldest first; collect record wins for the same stamp) and `prune_holding(paths)` (rmdir empty folders up to the `_dsize_moved\<stamp>` folder; called from `_collect_run` after moves). Browser `_last_rows(batch, quiet)`, `do_last` (`last`, `last list`, `last <batch>`), `_pick` takes `last`, `SEL_TOKEN` + Tab include it. `last` is in the "look" family.
