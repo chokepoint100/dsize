@@ -6,6 +6,18 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.15.4] - 2026-12-08
+
+Chokepoint Labs: `delete 3 --permanent` is awkward to type; he wants a short `perma`.
+
+### Added
+- **`perma <#s|all|mem>`** deletes permanently, skipping the Recycle Bin, e.g. `perma 1-3`. Nothing else changed: the same list, the same checks, and the same red `PERMANENTLY DELETE n` phrase (plus READ-ONLY / EVERYWHERE where needed).
+- `delete <#s> perma` works too, and the old `delete <#s> --permanent` (also in `mem delete` and `dupes delete`) still works.
+- `help`, `help adv` and `help delete` show `perma`.
+
+### Tested
+- New TestPerma1154. All tests pass on Python 3.9, 3.11, 3.12, 3.13.
+
 ## [1.15.3] - 2026-12-08
 
 Chokepoint Labs: besides up and down (cd into a folder, `..`), go back and forward through what you looked at, per session, like a browser.

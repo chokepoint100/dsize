@@ -54,7 +54,7 @@ Run as Administrator for a complete scan (`admin` inside dsize, or `dsize-admin.
 | Hunter | 1.15: `hunt`, `hunt new <name>`, `hunt edit <name>`, `hunt show <name>`, `hunt <name>`; outside dsize `dsize-hunt.cmd` or `dsize --hunt <name> [--auto]`. Runs a saved profile (hunts\\<name>.json) visibly: plan screen, Enter, search, verified COPY into `<destination>\\<name>_<date_time>\\`, `hunt_report.html`. Never hidden, scheduled or started by a USB stick. |
 | Seal | 1.15: `seal <mem\|#s\|path> [to <file>] [remove]`, `unseal <file\|#> [to <folder>] [list]`, `seal info <file>`, `seal register\|unregister` (.dee double-click for your account). Passphrase lock, stdlib only (scrypt + SHAKE-256 + keyed BLAKE2b per 1 MiB piece, tar inside); every seal is read back and checked. No passphrase recovery. |
 | Go back | 1.15.3: `prev [n]` / `next [n]` (also `back`, `fwd`): back and forward through the views of this run, like a browser; `goto <code>` |
-| Change | `delete <#s\|all> [--permanent]`, 1.15.1: `copy <#s\|all\|mem> [to] <folder>`, `move <#s\|all\|mem> [to] <folder>` (one line, folder names with spaces, Tab completes), `cut <#s>` / `copy <#s>` then `paste [folder]`, `move <#s\|all>` alone (holding folder), 1.15.2: `last` (where the last copy/move put things) + `move last <folder>` (finish a staged move), `restore [batch]`, `mkdir <name>`, `rename <#> <new name>` (1.13) |
+| Change | `delete <#s\|all>`, 1.15.4: `perma <#s>` (skip the Recycle Bin; old `--permanent` still works), 1.15.1: `copy <#s\|all\|mem> [to] <folder>`, `move <#s\|all\|mem> [to] <folder>` (one line, folder names with spaces, Tab completes), `cut <#s>` / `copy <#s>` then `paste [folder]`, `move <#s\|all>` alone (holding folder), 1.15.2: `last` (where the last copy/move put things) + `move last <folder>` (finish a staged move), `restore [batch]`, `mkdir <name>`, `rename <#> <new name>` (1.13) |
 | Recycle Bin | 1.14: `bin [C:] [words] [n\|all]` (newest first: size, deleted, original place), `bin restore <#s\|all> [to <folder>]` (never overwrites: `name (2)`), `bin delete <#s>` (typed phrase), `bin flush [C:]` (totals first, typed `EMPTY BIN n`) |
 | Help | `help` (the common commands), `help adv` (everything), `help <command>` |
 | Gather | 1.13: `collect <mem\|#s> [to <folder>] [move] [by <rule>\|flat\|tree] [fast]` (verified copy or move into one folder; flat by default (1.14.7), sub-folders with `by source\|type\|date\|year\|day\|drive\|label\|ext` or a template `by {type}/{yyyy}`, `layout` sets the default), 1.14.1: `keep <mem [@word]\|#s> [to <folder>]` (copy, check, then originals to the Recycle Bin with the typed KEEP phrase; mem follows the copies), `bridge <mem\|#s> [to <folder>] [symlink\|hardlink\|junction\|shortcut]` (links to the originals, no extra space), `unbridge <batch>` |
@@ -82,7 +82,7 @@ Tab completes commands, folder names, paths and drive letters. On Windows it nee
 
 ## Safety
 
-- `delete` sends items to the Recycle Bin unless you add `--permanent`. `move` puts them in `<drive>:\_dsize_moved\<date_time>\`, and `restore` puts them back.
+- `delete` sends items to the Recycle Bin unless you use `perma <#s>` (or the old `--permanent`). `move` puts them in `<drive>:\_dsize_moved\<date_time>\`, and `restore` puts them back.
 - dsize always refuses to touch:
   - drive roots
   - Windows, Program Files and ProgramData\Microsoft

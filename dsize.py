@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.15.3"
+VERSION = "1.15.4"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -276,7 +276,7 @@ for _fam, _words in (
         ("look", "prev next back fwd forward last drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
                  " info diff mem meta media docs play open show limit bin sort lookup"),
         ("clean", "scour inactive empty dupes similar"),
-        ("change", "delete move restore mkdir md rename ren collect bridge unbridge keep close end hunt seal unseal"
+        ("change", "delete perma move restore mkdir md rename ren collect bridge unbridge keep close end hunt seal unseal"
                    " copy cut paste"),
         ("tools", "match print ticked export hash diskinfo bench threads whouses snap compare"),
         ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout")):
@@ -290,8 +290,8 @@ HINT_SWITCHES = set((
     " junction shortcut auto quick full history test now exact near clean apps min unicode ascii dark reader campbell"
     " large font size fonttest md5 sha1 sha256 name video audio image pdf word excel ppt text with details contains"
     " drive by path go folder where adv advanced label source date year day ext reset html csv list info register"
-    " unregister remove new edit run prev auto").split())
-CHANGE_WORDS = set("move delete paste copy clean restore flush purge keep".split())     # these make a mem/dupes phrase 'change'
+    " unregister remove new edit run prev auto perma").split())
+CHANGE_WORDS = set("move delete perma paste copy clean restore flush purge keep".split())     # these make a mem/dupes phrase 'change'
 HINT_STARTERS = set("| or then next: use: now: try: e.g. e.g.: type with also basket: example: examples:".split())
 
 
@@ -3528,6 +3528,16 @@ def prune_holding(paths):
             except OSError:
                 break
             d = os.path.dirname(d.rstrip("\\/"))
+
+
+PERMA_WORDS = ("perma", "--perma", "permanent", "--permanent", "-p")
+
+
+def perma_switch(arg):
+    """1.15.4 (Chokepoint Labs): 'perma' (or the old --permanent) anywhere in a delete line -> (True, the rest)."""
+    words = arg.split()
+    perm = any(w.lower() in PERMA_WORDS for w in words)
+    return perm, " ".join(w for w in words if w.lower() not in PERMA_WORDS)
 
 
 class CopyFailed(OSError):
@@ -8301,7 +8311,7 @@ rescan drive   the whole drive this folder is on
                 pass
 
     # --- 1.12.5: limit for every list (Chokepoint Labs) ---
-    LIMIT_REFUSE = ("delete", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
+    LIMIT_REFUSE = ("delete", "perma", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
                     "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
                     "sort", "lookup", "whouses", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
@@ -8741,7 +8751,7 @@ rescan drive   the whole drive this folder is on
                      % (hits[0][0], hits[0][0], " ".join(str(i) for i, _ in hits[:3]))))
 
     # --- 1.12.1: view codes and goto (Chokepoint Labs) ---
-    CHANGE_WORDS = ("delete", "move", "restore", "keep", "copy", "paste")
+    CHANGE_WORDS = ("delete", "perma", "move", "restore", "keep", "copy", "paste")
 
     def _after_cmd(self, line, before, cap):
         """A command that put a new list on screen gets a new code for this run (shown in the prompt)."""
@@ -10866,9 +10876,19 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         self.set_prompt()
         print("%sList cleared so numbers can't point at the wrong items - run ls/top/find again.%s" % (C["d"], C["x"]))
 
+    def do_perma(self, arg):
+        """perma <#s|all|mem>   delete PERMANENTLY, skipping the Recycle Bin (cannot be undone), e.g.  perma 1-3
+                 The same list, checks and red  PERMANENTLY DELETE n  phrase (plus READ-ONLY / EVERYWHERE
+                 where needed) as before. Same as  delete <#s> perma  (or the old  delete <#s> --permanent)."""
+        if not arg.strip():
+            print(T.hint("Say which items:  perma 1-3   (numbers from the last list; skips the Recycle Bin)"))
+            return
+        return self.do_delete(arg + " perma")
+
     def do_delete(self, arg):
-        """delete <#s|all> [--permanent]   delete items from the last list (e.g. delete 1 3 5-7)
-                 Default: to the Recycle Bin (restore from there). --permanent skips the Bin.
+        """delete <#s|all> [perma]   delete items from the last list (e.g. delete 1 3 5-7)
+                 Default: to the Recycle Bin (restore from there).  perma <#s>  (or  delete <#s> perma)
+                 skips the Bin; the old  --permanent  still works.
                  You see the full list and must type the confirmation shown. System
                  folders, Program Files, user profile folders etc. are always refused.
                  Files and folders that changed since the scan are left out (rescan first).
@@ -10877,10 +10897,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  phrase ends in EVERYWHERE, because the cloud copy is deleted too.
                  Read-only files (or folders holding them) get a red warning and the
                  phrase includes READ-ONLY, e.g.  DELETE 1 READ-ONLY."""
-        permanent = "--permanent" in arg.split()
-        arg = " ".join(a for a in arg.split() if a != "--permanent")
+        permanent, arg = perma_switch(arg)
         if not permanent and not IS_WIN:
-            print(T.hint("The Recycle Bin is only available on Windows. Use  delete ... --permanent  here."))
+            print(T.hint("The Recycle Bin is only available on Windows. Use  perma <#s>  here."))
             return
         items = self._pick(arg, "delete")
         if items is None:
@@ -11676,7 +11695,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                  mem paste [#s] [fast|tree]       copy the files into the folder you are in (checked copy)
                  mem copy [#s] to <folder>        the same, into another folder
                  mem move [#s] [to <folder>]      move them here (typed MOVE phrase; restore undoes it)
-                 mem delete [#s] [--permanent]    delete the originals (typed DELETE phrase), then forget them
+                 mem delete [#s] [perma]      delete the originals (typed DELETE phrase), then forget them
                  mem trace [#s]                   where each file came from, where it is now, and whether it
                                                   changed; a missing file is looked for by content in the scan
                  Any command takes mem as its input:  hash mem | open mem 2 | show mem 1 | collect mem to D:\x
@@ -14453,8 +14472,7 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         groups = d["groups"]
         if verb == "keep":
             return self._dupes_keep(arg)
-        perm = "--permanent" in arg.split()
-        arg = " ".join(w for w in arg.split() if w != "--permanent")
+        perm, arg = perma_switch(arg)
         dest = ""
         if verb == "move" and " to " in " %s " % arg.lower():
             i = (" %s " % arg).lower().index(" to ")
@@ -15147,7 +15165,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               % (C["b"], C["x"]))
         print("%sDisk    %s  diskinfo [folder] | bench [quick|full] | bench history | threads [n|auto]"
               % (C["b"], C["x"]))
-        print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all|mem> [to] <folder> | copy <#s|all|mem> [to] <folder>"
+        print("%sChange  %s  delete <#s|all> | perma <#s> (no Bin) | move <#s|all|mem> [to] <folder> | copy <#s|all|mem> [to] <folder>"
               " | restore [batch]" % (C["b"], C["x"]))
         print("          cut <#s> | copy <#s>, then  paste [folder]  (in another folder) | move <#s> alone = holding folder")
         print("          last | last list | last <batch>  (where the last copy/move/paste/keep put things, numbered)"
@@ -15188,7 +15206,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sMemory  %s  mem | mem add <#s> | mem label <#s> <word> | mem paste | mem trace" % (b, x))
         print("%sKeep    %s  keep mem @<word> to <folder> [by type|by date|flat]   (copy, check, originals to the Bin)" % (b, x))
         print("%sBin     %s  bin (Recycle Bin) | bin restore <#s> | bin flush" % (b, x))
-        print("%sChange  %s  copy <#s> <folder> | move <#s> <folder> | cut <#s> / paste | delete <#s> | restore" % (b, x))
+        print("%sChange  %s  copy <#s> <folder> | move <#s> <folder> | cut <#s> / paste | delete <#s> | perma <#s> | restore" % (b, x))
         print("          last  (what the last copy/move put where) | move last <folder>  (finish a move)")
         print("          rename <#> <new name> | mkdir <name>")
         print("%sReports %s  export html (web page with a treemap) | snap save <name> | compare <name>" % (b, x))
