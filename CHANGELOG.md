@@ -6,6 +6,19 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.15.2] - 2026-12-08
+
+Chokepoint Labs: after a move into a dated (holding) folder there was no quick way to pick those files up again and finish the move.
+
+### Added
+- **`last`**: lists what the last copy, move, paste, keep or holding-folder move put where, as a numbered list (items moved on or deleted since are left out). `last list` shows the recent batches, `last <batch>` one of them.
+- **`last` as a selection** anywhere a list selection goes: `move last D:\Final folder` finishes a staged move in one line; `copy last <folder>`, `cut last` + `paste` work too. Same typed MOVE phrase, nothing overwritten. Tab offers `last`.
+- After items leave a holding folder `<drive>\_dsize_moved\<date_time>\`, the folders left empty there are removed (only empty ones; `_dsize_moved` itself stays).
+- `move <#s>` to the holding folder now ends with the hint `move last D:\Final folder`. `help` and `help adv` list `last`.
+
+### Tested
+- New TestLast1152 (holding move then `move last`, `last` after a copy, empty-folder tidy). All tests pass on Python 3.9, 3.11, 3.12, 3.13.
+
 ## [1.15.1] - 2026-12-08
 
 Chokepoint Labs, while testing 1.15: copy, move and cut + paste in one line, with Tab completion. His screenshot also showed a real bug.

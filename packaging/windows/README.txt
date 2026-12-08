@@ -1,5 +1,10 @@
-dsize 1.15.1 - portable disk space auditor for Windows
+dsize 1.15.2 - portable disk space auditor for Windows
 ======================================================
+
+FINISH A MOVE LATER (1.15.2)
+  last                             what the last copy / move / paste put where, numbered
+  move last D:\Final folder        moves all of it on (MOVE phrase); after  last :  move 1-3 <folder>
+                                   Emptied holding folders (_dsize_moved\<date_time>) are tidied away.
 
 COPY, MOVE, CUT AND PASTE IN ONE LINE (1.15.1)
   move 1-3 D:\New folder           straight into that folder (MOVE phrase; restore undoes it)
