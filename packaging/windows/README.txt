@@ -1,5 +1,8 @@
-dsize 1.15.3 - portable disk space auditor for Windows
+dsize 1.15.4 - portable disk space auditor for Windows
 ======================================================
+
+PERMANENT DELETE IN SHORT (1.15.4)
+  perma 1-3                        delete for good, no Recycle Bin (same red PERMANENTLY DELETE n phrase)
 
 BACK AND FORWARD (1.15.3)
   prev  (or back)                  the view you saw before this one, like Back in a browser
@@ -277,7 +280,7 @@ FIND AND CLEAN (new in 1.12)
   print [name]  save the last list as a .csv + a .txt checklist (Documents\dsize_reports)
   ticked        load the lines you marked [x] in the newest checklist
   delete 1 3 5-7         send items from the last list to the Recycle Bin
-  delete 2 --permanent   delete without the Recycle Bin
+  perma 2                delete without the Recycle Bin (old: delete 2 --permanent)
   move all               move items to <drive>:\_dsize_moved\<date_time>\
   restore                list / undo moves
 

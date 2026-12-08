@@ -3711,6 +3711,27 @@ class TestCli115(Base):
 
 
 # ---------------- 1.15.1: one-line copy / move / cut + paste ----------------
+class TestPerma1154(Base):
+    def test_perma_same_phrase(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        n = self.top_index(b, self.big1)
+        out = self.run_cmd(b, "perma %d" % n, "DELETE 1")
+        self.assertIn("PERMANENTLY DELETE (no Recycle Bin", out)
+        self.assertIn("Cancelled", out)
+        self.assertTrue(os.path.exists(self.big1))
+        self.run_cmd(b, "top")
+        self.run_cmd(b, "perma %d" % n, "PERMANENTLY DELETE 1")
+        self.assertFalse(os.path.exists(self.big1))
+        self.assertIn("perma 1-3", self.run_cmd(b, "perma"))
+
+    def test_switch_words(self):
+        self.assertEqual(dsize.perma_switch("1-3 perma"), (True, "1-3"))
+        self.assertEqual(dsize.perma_switch("mem 2 --permanent"), (True, "mem 2"))
+        self.assertEqual(dsize.perma_switch("1 2"), (False, "1 2"))
+        self.assertEqual(dsize.CMD_FAMILY["perma"], "change")
+
+
 class TestPrevNext1153(Base):
     def test_back_forward_and_truncate(self):
         b = self.browser(self.tmp)
