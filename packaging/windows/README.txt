@@ -1,5 +1,11 @@
-dsize 1.15 - portable disk space auditor for Windows
-====================================================
+dsize 1.15.1 - portable disk space auditor for Windows
+======================================================
+
+COPY, MOVE, CUT AND PASTE IN ONE LINE (1.15.1)
+  move 1-3 D:\New folder           straight into that folder (MOVE phrase; restore undoes it)
+  copy 2 to "E:\Backup 2026"       checked copy (y/N);  copy mem D:\Sorted  copies the basket
+  cut 1-3   then  cd ...  paste     like Explorer: mark, go to the folder, paste (copy 4 + paste copies)
+  Tab completes list numbers and folder names, also with spaces. Nothing is ever overwritten.
 
 REPORTS AND SNAPSHOTS (1.15)
   export html                      this folder as a web page: summary, a treemap you can click into
