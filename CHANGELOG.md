@@ -6,6 +6,18 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.15.3] - 2026-12-08
+
+Chokepoint Labs: besides up and down (cd into a folder, `..`), go back and forward through what you looked at, per session, like a browser.
+
+### Added
+- **`prev`** (also `back`) goes to the view you saw before this one; **`next`** (also `fwd`) goes forward again. `prev 3` / `next 2` take several steps. Every list and folder view of the run counts (ls, cd, tree, top, find, dupes, last ...), and the numbers point at that list again, as with `goto`.
+- Opening a new view after going back drops the views you went back over, as a browser does. `goto <code>` counts as a step forward. At either end dsize says you're already at the first or newest view. Views too old to keep (over 200) are skipped. The history lasts until dsize closes.
+- `help` (Go back line) and `help adv` list prev/next.
+
+### Tested
+- New TestPrevNext1153. All tests pass on Python 3.9, 3.11, 3.12, 3.13.
+
 ## [1.15.2] - 2026-12-08
 
 Chokepoint Labs: after a move into a dated (holding) folder there was no quick way to pick those files up again and finish the move.

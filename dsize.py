@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.15.2"
+VERSION = "1.15.3"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -273,7 +273,7 @@ def term_cols():
 # goes in here; the help screen's section colours use the same five families.
 CMD_FAMILY = {}
 for _fam, _words in (
-        ("look", "last drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
+        ("look", "prev next back fwd forward last drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
                  " info diff mem meta media docs play open show limit bin sort lookup"),
         ("clean", "scour inactive empty dupes similar"),
         ("change", "delete move restore mkdir md rename ren collect bridge unbridge keep close end hunt seal unseal"
@@ -7654,6 +7654,7 @@ class Browser(cmd.Cmd):
         self.gen = 0                             # goes up after delete/move/rescan: saved views may be out of date
         self._view_render = None
         self._in_goto = False
+        self.hist, self.hpos, self._in_hist = [], -1, False   # 1.15.3: view codes in the order you saw them (prev/next)
         self._limit = None                       # 1.12.5: the limit spec while a limited command runs
         self._switch(root, sc, cache_file)
 
@@ -8747,8 +8748,8 @@ rescan drive   the whole drive this folder is on
         if self._in_goto or self.last_rows is before:
             return
         words = line.strip().lower().split()
-        if words[:1] == ["goto"]:
-            return                         # goto sets the code itself
+        if words[:1] and words[0] in ("goto", "prev", "next", "back", "fwd", "forward"):
+            return                         # goto (and prev/next) set the code themselves
         if not words or words[0] in self.CHANGE_WORDS or (words[0] == "dupes" and words[1:2] and
                                                           words[1] in ("clean", "move", "delete")):
             self.view_code = None          # a confirmation changed the selection: no saved view for it
@@ -8770,6 +8771,7 @@ rescan drive   the whole drive this folder is on
         while len(self.views) > VIEWS_KEPT:
             self.views.popitem(last=False)
         self.view_code = code
+        self._hist_push(code)
         self.set_prompt()
 
     def _new_code(self):
@@ -8815,6 +8817,73 @@ goto            the most recent codes, newest first"""
             self._goto(snap)
         finally:
             self._in_goto = False
+        if self.view_code == a:
+            self._hist_push(a)            # goto is a step forward in the history, like following a link
+
+    # --- 1.15.3: prev / next through the views of this session, like Back / Forward in a browser (Chokepoint Labs) ---
+    def _hist_push(self, code):
+        if self._in_hist:                 # prev/next landed on a view whose folder is gone: the new view replaces it
+            if 0 <= self.hpos < len(self.hist):
+                self.hist[self.hpos] = code
+            return
+        if 0 <= self.hpos < len(self.hist) and self.hist[self.hpos] == code:
+            return
+        del self.hist[self.hpos + 1:]     # a new view after going back drops the forward views
+        self.hist.append(code)
+        if len(self.hist) > VIEWS_KEPT:
+            del self.hist[:len(self.hist) - VIEWS_KEPT]
+        self.hpos = len(self.hist) - 1
+
+    def _hist_step(self, step, n=1):
+        other = "next" if step < 0 else "prev"
+        if not self.hist:
+            print(T.hint("No views yet. Every list (ls, tree, top, find ...) is remembered; then  prev  goes back"
+                         " and  next  forward again."))
+            return
+        i, j, left = self.hpos, self.hpos + step, n
+        while left and 0 <= j < len(self.hist):
+            if self.hist[j] in self.views:  # too old to keep: skipped
+                i, left = j, left - 1
+            j += step
+        if i == self.hpos:
+            print("%s Already at the %s view of this session%s." % (
+                T.mark("warn"), "first" if step < 0 else "newest",
+                " (%s)" % T.c("code", self.hist[self.hpos]) if 0 <= self.hpos < len(self.hist) else ""))
+            if len(self.hist) > 1:
+                print(T.hint("%s goes the other way | goto lists the views" % other))
+            return
+        self.hpos = i
+        self._in_goto = self._in_hist = True
+        try:
+            self._goto(self.views[self.hist[i]])
+        finally:
+            self._in_goto = self._in_hist = False
+        print(T.c("meta", "  %s %d of %d in this session's history %s prev | next" % (
+            T.g("dot"), self.hpos + 1, len(self.hist), T.g("dot"))))
+
+    def do_prev(self, arg):
+        """prev         back to the view you saw before this one (like Back in a browser); also  back
+                 Steps through every list and folder you looked at in this run, in order: ls, cd, tree,
+                 top, find, dupes ... The numbers then point at that list again.
+next             forward again after prev (also  fwd). Opening a new view after going back drops
+                 the views you went back over, as a browser does. History lasts until dsize closes.
+prev 3 | next 2  several steps at once.   goto <code>  jumps straight to one view."""
+        self._hist_n(arg, -1)
+
+    def do_next(self, arg):
+        """next         forward again after prev (like Forward in a browser); also  fwd   (help prev for more)"""
+        self._hist_n(arg, 1)
+
+    def _hist_n(self, arg, step):
+        a = arg.strip()
+        word = "prev" if step < 0 else "next"
+        if a and not a.isdigit():
+            print(T.hint("%s [n]   e.g.  %s  or  %s 3" % (word, word, word)))
+            return
+        self._hist_step(step, int(a) if a and int(a) > 0 else 1)
+
+    do_back = do_prev
+    do_fwd = do_forward = do_next
 
     def _goto_list(self, n):
         if not self.views:
@@ -15044,6 +15113,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               % (C["b"], C["x"]))
         print("%sGo back %s  goto <code> (the code in the prompt, e.g. %s: that list again, numbers working) | goto"
               % (C["b"], C["x"], T.c("code", "(f7b)")))
+        print("          prev [n] | next [n]   back / forward through the views of this run, like a browser (also back, fwd)")
         print("%sAnalyse %s  top [n] | old [6m|2y] [n] | find <pattern> | ext | age | hogs | offenders | info | diff [n]"
               % (C["b"], C["x"]))
         print("%sFind    %s  scour <name words> [exact] [in here|#|folder] (folders by name) | inactive <12m|2y> [all]"
@@ -15123,7 +15193,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          rename <#> <new name> | mkdir <name>")
         print("%sReports %s  export html (web page with a treemap) | snap save <name> | compare <name>" % (b, x))
         print("%sSeal    %s  seal <#s|mem> to <file> | unseal <file>   (passphrase lock) | hunt <name>" % (b, x))
-        print("%sGo back %s  goto <code>   (the code in the prompt)" % (b, x))
+        print("%sGo back %s  prev | next  (back / forward through what you looked at) | goto <code>   (the code in the prompt)"
+              % (b, x))
         print("%sSettings%s  anim [on|off] | plain [on|off] | colours | quit" % (b, x))
         print("More: help adv  (every command, with all options) | help <command>  (one command in detail, e.g.  help collect)")
 
