@@ -1,9 +1,12 @@
-# dsize – project handover (v1.15.1, 2026-12-08)
+# dsize – project handover (v1.15.2, 2026-12-08)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.15.1.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.15.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.15.2 (finish a staged move, Chokepoint Labs)
+- Module `last_batches()` (collect_*.csv + moves_*.csv in the data dir, oldest first; collect record wins for the same stamp) and `prune_holding(paths)` (rmdir empty folders up to the `_dsize_moved\<stamp>` folder; called from `_collect_run` after moves). Browser `_last_rows(batch, quiet)`, `do_last` (`last`, `last list`, `last <batch>`), `_pick` takes `last`, `SEL_TOKEN` + Tab include it. `last` is in the "look" family.
 
 ## New in 1.15.1 (one-line copy/move/cut/paste, Chokepoint Labs)
 - Browser `SEL_TOKEN`, `_split_dest(arg)` (selection = leading numbers/ranges/all/mem/@labels; rest = folder; " to " only right after the selection), `_dest_path` (here, .., \\folder = current drive), `_one_line(verb, sel, dest)` -> `_collect` (flat unless tree/by). `do_move` with a folder goes there (was holding\<stamp>\path). `do_copy`, `do_cut`, `_clip` (self.clip = (mode, rows), clip_mem), `do_paste` (no marks = mem paste). `_complete_onel` = complete_copy/move/cut/paste.

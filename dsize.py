@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.15.1"
+VERSION = "1.15.2"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -273,7 +273,7 @@ def term_cols():
 # goes in here; the help screen's section colours use the same five families.
 CMD_FAMILY = {}
 for _fam, _words in (
-        ("look", "drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
+        ("look", "last drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
                  " info diff mem meta media docs play open show limit bin sort lookup"),
         ("clean", "scour inactive empty dupes similar"),
         ("change", "delete move restore mkdir md rename ren collect bridge unbridge keep close end hunt seal unseal"
@@ -3482,6 +3482,52 @@ def new_stamp(*kinds):
     while any(os.path.exists(os.path.join(data_dir(), "%s_%s.csv" % (k, stamp))) for k in kinds):
         stamp, n = "%s_%d" % (base, n), n + 1
     return stamp
+
+
+def last_batches():
+    """1.15.2: [(stamp, kind, [(path where it went, type)])] oldest first, from the collect_/moves_ records in the
+    data folder. A collect record (copy, move, paste, keep) wins over the moves_ record of the same batch."""
+    got = {}
+    for fn in glob.glob(os.path.join(data_dir(), "moves_*.csv")) + glob.glob(os.path.join(data_dir(), "collect_*.csv")):
+        kind, stamp = os.path.basename(fn)[:-4].split("_", 1)
+        if kind == "moves" and stamp in got:
+            continue
+        try:
+            with open(fn, newline="", encoding="utf-8-sig") as f:
+                rows = list(csv.DictReader(f))
+            mt = os.path.getmtime(fn)
+        except (OSError, csv.Error, UnicodeError):
+            continue
+        if kind == "collect":
+            places = [(r.get("destination", ""), "") for r in rows
+                      if r.get("result") in ("copied", "moved", "renamed", "already there", "kept")]
+            what = "move" if any(r.get("result") == "moved" for r in rows) else \
+                "keep" if any(r.get("result") == "kept" for r in rows) else "copy"
+        else:
+            places = [(r.get("moved_to", ""), r.get("type", "")) for r in rows]
+            what = "move"
+        places = [x for x in places if x[0]]
+        if places:
+            got[stamp] = (mt, stamp, what, places)
+    return [(stamp, what, places) for mt, stamp, what, places in sorted(got.values())]
+
+
+def prune_holding(paths):
+    """1.15.2: after items left a holding folder (<drive>\\_dsize_moved\\<batch>\\...), remove the folders that
+    are now empty, up to and including the batch folder. Only empty folders; never _dsize_moved itself."""
+    for p in paths:
+        parts = re.split(r"[\\/]+", p)
+        low = [x.lower() for x in parts]
+        if "_dsize_moved" not in low:
+            continue
+        stop = low.index("_dsize_moved")
+        d = os.path.dirname(p.rstrip("\\/"))
+        while len(re.split(r"[\\/]+", d.rstrip("\\/"))) > stop + 1:
+            try:
+                os.rmdir(lp(d))
+            except OSError:
+                break
+            d = os.path.dirname(d.rstrip("\\/"))
 
 
 class CopyFailed(OSError):
@@ -10536,6 +10582,12 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
     # --- changes (the only commands that touch files) ---
     def _pick(self, arg, verb):
         self.pick_mem = False
+        if arg.strip().lower() == "last":    # 1.15.2: what the last copy / move / paste / keep left where it went
+            rows = self._last_rows(quiet=False)
+            if not rows:
+                return None
+            self.pick_desc = "last: %s" % self.last_desc
+            return rows
         m = self._mem_word(arg)
         if m is not None:            # 1.13: "delete mem 2", "move mem", "collect mem 1-3" act on remembered files
             rows = self._mem_rows(m)
@@ -10824,6 +10876,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  Typed MOVE phrase first; 'restore' undoes it. Moving out of a cloud-synced folder removes the
                  items from the cloud too: the phrase then ends in OUT OF THE CLOUD.
 move <#s|all>    no folder: to a holding folder <drive>\\_dsize_moved\\<date_time>\\ (original paths kept)
+                 Finish it later in one line:  move last D:\\Final folder   (last  lists them first)
                  Same confirmation and safety rules as delete. Also: cut <#s>, then  paste  in another folder."""
         sel, dest = self._split_dest(arg)
         if dest:
@@ -10908,11 +10961,11 @@ move <#s|all>    no folder: to a holding folder <drive>\\_dsize_moved\\<date_tim
                     self._forget(p, "move", sz)
                     self._mem_follow(p, target, quiet=False)
         print("%d of %d moved to %s\n" % (done, len(items), dest) + T.hint(
-            "When you're sure, delete that folder yourself in Explorer; or undo with:  restore %s" % stamp))
+            "Finish the move later:  move last D:\\Final folder   (last  lists them first) | undo:  restore %s" % stamp))
         self._after()
 
     # --- 1.15.1: one-line copy / move / cut + paste (Chokepoint Labs) ---
-    SEL_TOKEN = re.compile(r"^(all|mem|@[\w\-]+|\d+(-\d+)?(,(\d+(-\d+)?)?)*)$", re.I)
+    SEL_TOKEN = re.compile(r"^(all|mem|last|@[\w\-]+|\d+(-\d+)?(,(\d+(-\d+)?)?)*)$", re.I)
 
     def _split_dest(self, arg):
         """'1-3 D:\\New folder\\' / '1-3 to "D:\\New folder"' / 'mem 2 here' -> (selection, destination or None).
@@ -11071,7 +11124,7 @@ copy <#s>        no folder: remember them for  paste  (go to another folder, typ
                 "mem".startswith(text.lower()) or "all".startswith(text.lower())
             if in_sel and (not ptoks or (text and sel_like)):
                 n = len(self.last_rows[1] or [])
-                cands = ["mem", "all"] + [str(i) for i in range(1, min(n, 99) + 1)]
+                cands = ["mem", "all", "last"] + [str(i) for i in range(1, min(n, 99) + 1)]
                 return [c + " " for c in cands if c.startswith(text.lower())]
             if verb == "cut":
                 return []
@@ -11098,6 +11151,72 @@ copy <#s>        no folder: remember them for  paste  (go to another folder, typ
             return []
 
     complete_copy = complete_move = complete_cut = complete_paste = _complete_onel
+
+    # --- 1.15.2: last = where the last copy / move / paste / keep put things (Chokepoint Labs: finish a staged move) ---
+    def _last_rows(self, batch=None, quiet=True):
+        """Rows (type, size, mtime, path) for the items of a batch that are still where it put them.
+        Sets self.last_desc / self.last_gone. None (with a message unless quiet) when there is nothing."""
+        b = last_batches()
+        if batch:
+            b = [x for x in b if x[0] == batch]
+        if not b:
+            if batch:
+                print("No batch '%s'.  last list  shows the batches." % batch)
+            elif not quiet:
+                print("Nothing copied or moved yet. After  copy / move / paste / keep,  last  lists where it all went.")
+            return None
+        stamp, kind, places = b[-1]
+        rows, gone = [], 0
+        for p, t in places:
+            try:
+                st = os.lstat(lp(p))
+            except OSError:
+                gone += 1
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                now = folder_now(p)[1]
+                rows.append(("folder", now.size, now.newest, p))
+            else:
+                rows.append(("file", st.st_size, st.st_mtime, p))
+        self.last_desc = "%s %s" % (kind, stamp)
+        self.last_gone = gone
+        if not rows and not quiet:
+            print("None of the %d items of the last %s (%s) is where it was put any more." % (len(places), kind, stamp))
+            return None
+        return rows
+
+    def do_last(self, arg):
+        """last          list what the last copy / move / paste / keep put where (numbered: act on it right away)
+                 move last D:\\Final folder   finish a move: everything from the last batch goes there
+                 move 1-3 D:\\Final            after  last : only those
+last list        the recent batches  |  last <batch>  one of them (e.g. last 20261208_010500)
+                 Items moved on or deleted since are left out. A move from the holding folder
+                 (move <#s> with no folder) tidies the emptied holding folders away."""
+        a = arg.strip()
+        if a.lower() == "list":
+            b = last_batches()
+            if not b:
+                print("Nothing copied or moved yet.")
+                return
+            for stamp, kind, places in b[-15:]:
+                here = sum(1 for p, t in places if os.path.lexists(lp(p)))
+                print("  %s  %-6s %s of %s items still there" % (T.c("meta", stamp), kind, T.count(here),
+                                                                 T.count(len(places))))
+            print(T.hint("Use:  last <batch>   e.g.  last %s" % b[-1][0]))
+            return
+        rows = self._last_rows(a or None, quiet=False)
+        if not rows:
+            return
+        rows.sort(key=lambda r: r[3].lower())
+        self.remember("last: %s" % self.last_desc, rows)
+        print("%s%s from the last %s:%s" % (C["b"], T.count(len(rows)), self.last_desc, C["x"]))
+        for i, (t, sz, mt, p) in enumerate(rows[:self._cap(200)], 1):
+            print("  %s  %s %s  %s%s" % (T.num(i), T.size(hs(sz)), T.date(fd(mt)), p, os.sep if t == "folder" else ""))
+        if len(rows) > 200:
+            print("  " + T.c("meta", "... and %d more" % (len(rows) - 200)))
+        if self.last_gone:
+            print("  " + T.c("meta", "%d more moved on or deleted since - left out." % self.last_gone))
+        print(T.hint("Next: move all D:\\Final folder | move 1-3 <folder> | copy all <folder> | show 1 | restore"))
 
     def do_restore(self, arg):
         """restore [batch]   put back items from a 'move' (no argument lists the batches).
@@ -12500,6 +12619,7 @@ copy <#s>        no folder: remember them for  paste  (go to another folder, typ
                 mw.writerow(["original", "moved_to", "size_bytes", "type"])
                 for p, final, sz, t in moved_rows:
                     mw.writerow([p, final, sz, t])
+            prune_holding([p for p, final, sz, t in moved_rows])
         ok = counts["copied"] + counts["moved"] + counts["renamed"] + counts["already there"] + counts["kept"]
         parts = []
         if counts["kept"]:
@@ -14960,6 +15080,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sChange  %s  delete <#s|all> [--permanent] | move <#s|all|mem> [to] <folder> | copy <#s|all|mem> [to] <folder>"
               " | restore [batch]" % (C["b"], C["x"]))
         print("          cut <#s> | copy <#s>, then  paste [folder]  (in another folder) | move <#s> alone = holding folder")
+        print("          last | last list | last <batch>  (where the last copy/move/paste/keep put things, numbered)"
+              " | move last <folder>")
         print("          mkdir <name> | rename <#> <new name>")
         print("%sBin     %s  bin [C:] [words] [n|all] | bin restore <#s|all> [to <folder>] | bin delete <#s> | bin flush [C:]"
               % (C["b"], C["x"]))
@@ -14997,6 +15119,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sKeep    %s  keep mem @<word> to <folder> [by type|by date|flat]   (copy, check, originals to the Bin)" % (b, x))
         print("%sBin     %s  bin (Recycle Bin) | bin restore <#s> | bin flush" % (b, x))
         print("%sChange  %s  copy <#s> <folder> | move <#s> <folder> | cut <#s> / paste | delete <#s> | restore" % (b, x))
+        print("          last  (what the last copy/move put where) | move last <folder>  (finish a move)")
         print("          rename <#> <new name> | mkdir <name>")
         print("%sReports %s  export html (web page with a treemap) | snap save <name> | compare <name>" % (b, x))
         print("%sSeal    %s  seal <#s|mem> to <file> | unseal <file>   (passphrase lock) | hunt <name>" % (b, x))

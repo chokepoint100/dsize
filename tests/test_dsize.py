@@ -3711,6 +3711,52 @@ class TestCli115(Base):
 
 
 # ---------------- 1.15.1: one-line copy / move / cut + paste ----------------
+class TestLast1152(Base):
+    def test_holding_move_then_move_last(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        n1, n2 = self.top_index(b, self.big1), self.top_index(b, self.big2)
+        out = self.run_cmd(b, "move %d,%d" % (n1, n2), "MOVE 2")
+        self.assertIn("move last", out)
+        out = self.run_cmd(b, "last")
+        self.assertIn("2 from the last move", out)
+        self.assertEqual(len(b.last_rows[1]), 2)
+        self.assertIn("_dsize_moved", b.last_rows[1][0][3])
+        held = os.path.dirname(os.path.dirname(b.last_rows[1][0][3]))
+        dest = os.path.join(self.tmp, "Final folder")
+        out = self.run_cmd(b, "move last %s" % dest, "MOVE 2")
+        self.assertIn("2 of 2 moved", out)
+        self.assertTrue(os.path.isfile(os.path.join(dest, "big1.bin")))
+        self.assertTrue(os.path.isfile(os.path.join(dest, "big2.bin")))
+        holding = [d for d in glob.glob(os.path.join(os.path.splitdrive(self.root)[0] + os.sep if os.name == "nt"
+                                                     else self.root, "_dsize_moved", "*"))]
+        self.assertEqual(holding, [], "emptied holding batch folder is tidied away")
+        self.assertIn("Final folder", self.run_cmd(b, "last"))
+        self.assertIn("move", self.run_cmd(b, "last list"))
+
+    def test_last_after_copy_and_nothing(self):
+        b = self.browser()
+        out = self.run_cmd(b, "last")
+        self.assertTrue("Nothing copied or moved yet" in out or "from the last" in out)
+        self.run_cmd(b, "top")
+        n = self.top_index(b, self.big2)
+        dest = os.path.join(self.tmp, "Copies")
+        self.run_cmd(b, "copy %d %s" % (n, dest), "y")
+        out = self.run_cmd(b, "last")
+        self.assertIn("from the last copy", out)
+        self.assertEqual(b.last_rows[1][0][3], os.path.join(dest, "big2.bin"))
+        self.assertEqual(b._split_dest("last D:\\Final folder"), ("last", "D:\\Final folder"))
+
+    def test_prune_holding_only_empty(self):
+        base = os.path.join(self.tmp, "_dsize_moved", "20260101_000000", "x")
+        write(os.path.join(base, "keep.txt"), 1)
+        os.makedirs(os.path.join(base, "empty"))
+        dsize.prune_holding([os.path.join(base, "empty", "gone.txt")])
+        self.assertTrue(os.path.isfile(os.path.join(base, "keep.txt")))
+        self.assertFalse(os.path.exists(os.path.join(base, "empty")))
+        self.assertTrue(os.path.isdir(os.path.join(self.tmp, "_dsize_moved")))
+
+
 class TestOneLine1151(Base):
     def setUp(self):
         Base.setUp(self)
