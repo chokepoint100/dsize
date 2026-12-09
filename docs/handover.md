@@ -1,9 +1,12 @@
-# dsize – project handover (v1.15.4, 2026-12-08)
+# dsize – project handover (v1.15.5, 2026-12-09)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.15.4.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.15.5.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.15.5 (fix)
+- `seal_write` makes the parent folder of the .dee before opening `<out>.part`; `_seal` adds "<folder> is a new folder" to the Into line. Found by Claude running the 1.15.4 sheet on Linux (windows-retest-1.15.4-results.md).
 
 ## New in 1.15.4 (perma, Chokepoint Labs)
 - `PERMA_WORDS` + `perma_switch(arg)` (perma / --permanent / permanent / -p anywhere in a delete line). `do_perma` = `do_delete(arg + " perma")`; do_delete and `_dupes_action` use perma_switch. Family "change", in LIMIT_REFUSE and CHANGE_WORDS.

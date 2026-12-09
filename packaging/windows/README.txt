@@ -1,5 +1,8 @@
-dsize 1.15.4 - portable disk space auditor for Windows
+dsize 1.15.5 - portable disk space auditor for Windows
 ======================================================
+
+SEAL INTO A NEW FOLDER (1.15.5)
+  seal 3 to D:\Sealed\trip         D:\Sealed is made if it is not there yet
 
 PERMANENT DELETE IN SHORT (1.15.4)
   perma 1-3                        delete for good, no Recycle Bin (same red PERMANENTLY DELETE n phrase)
