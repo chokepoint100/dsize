@@ -1,5 +1,14 @@
-dsize 1.15.5 - portable disk space auditor for Windows
-======================================================
+dsize 1.16 - portable disk space auditor for Windows
+====================================================
+
+FASTER (1.16)
+  Scans spend less time per file (same results as before, about 1.1-1.3x in tests).
+  Loading a saved scan now brings it up to date by itself: Windows keeps a change journal on NTFS
+  drives, and dsize lists again only the folders it names (seconds instead of a full scan).
+  rescan changes                   do that now;  rescan changes check  also compares with a full scan
+  rescan changes off / on          turn the automatic catch-up off or on
+  A network drive that doesn't answer in 2.5 s is shown as "not answering" instead of holding up the list.
+  python\python.exe tools\bench_scan.py C:\Users\you --versus <old dsize.py>   time 1.16 against an older version
 
 SEAL INTO A NEW FOLDER (1.15.5)
   seal 3 to D:\Sealed\trip         D:\Sealed is made if it is not there yet
@@ -200,8 +209,9 @@ Inside dsize type  help . Main commands:
   f:\  or  D:\Photos   a drive or folder typed on its own goes there (like drive)
   rescan        scan the folder you are in again, with everything under it
                 (1.12; same as refresh). rescan all = the whole scan again,
-                rescan drive = the whole drive. diff compares with the last
-                full scan.
+                rescan drive = the whole drive. rescan changes = only what
+                Windows' change journal says changed (1.16). diff compares
+                with the last full scan.
   admin         open dsize again as Administrator on this drive (complete scan)
   media                  list video, audio and photo files here, biggest first
     media video            only videos (also: music, photos)
