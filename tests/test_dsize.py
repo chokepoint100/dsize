@@ -3426,6 +3426,18 @@ class TestSeal115(Base):
         self.assertEqual(dsize.CMD_FAMILY["seal"], "change")
         self.assertEqual(dsize.CMD_FAMILY["unseal"], "change")
 
+    def test_seal_into_missing_folder(self):
+        # 1.15.5: Chokepoint Labs' sheet seals "to D:\dsize-test\Sealed\trip" before Sealed exists; 1.15.4 failed there
+        b = self.browser(self.src)
+        target = os.path.join(self.out_dir, "Sealed", "deeper", "trip")
+        with self.secrets(self.PW, self.PW):
+            out = self.run_cmd(b, 'seal "%s" to "%s"' % (self.src, target), "y")
+        self.assertIn("is a new folder", out)
+        self.assertIn("sealed and checked", out)
+        self.assertNotIn("No such file", out)
+        self.assertTrue(os.path.isfile(target + ".dee"))
+        self.assertFalse(os.path.exists(target + ".dee.part"))
+
     def test_seal_passphrase_rules_and_cancel(self):
         b = self.browser(self.src)
         with self.secrets("short", "long enough pass", "different pass!"):

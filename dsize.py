@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.15.4"
+VERSION = "1.15.5"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -4578,6 +4578,9 @@ def seal_write(out_path, entries, passphrase, compress=None, on_bytes=None, on_f
     shas = {}
     total = sum(e[3] for e in entries)
     try:
+        folder = os.path.dirname(out_path)
+        if folder:
+            os.makedirs(lp(folder), exist_ok=True)      # 1.15.5: "to D:\x\Sealed\trip" with Sealed not made yet
         with open(lp(tmp), "xb") as raw:
             w = DeeWriter(raw, passphrase, compress=compress, logn=logn)
             tar = tarfile.open(fileobj=w, mode="w|", format=tarfile.PAX_FORMAT)
@@ -10409,6 +10412,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         notes = ["Into: %s  (%s files%s%s)" % (out, "{:,}".format(nfiles), ", not compressed: mostly photos, video or"
                                                 " archives already" if packed else ", compressed",
                                                 ", %d link%s left out" % (links, "" if links == 1 else "s") if links else "")]
+        if folder and not os.path.isdir(lp(folder)):
+            notes[0] += "  - %s is a new folder" % folder        # 1.15.5: made just before writing
         if total > 4 * 1024 ** 3:
             notes.append("About %s to seal and check (around 80 MB/s on a fast drive)." % hms(total * 2 / 80e6))
         notes.append("After sealing, every byte is read back and each file checked (SHA-256) before it says done.")

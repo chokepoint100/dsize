@@ -6,6 +6,19 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.15.5] - 2026-12-09
+
+Fix-only release after a Linux run of the 1.15.4 retest sheet (results: windows-retest-1.15.4-results.md).
+
+### Fixed
+- **`seal ... to <folder>\<name>` when the folder doesn't exist yet** (sheet part 9, `to D:\dsize-test\Sealed\trip`). 1.15.4 asked for the passphrase twice, then failed with "No such file or directory: ...trip.dee.part". `seal_write` now creates the missing folders first. The confirm screen says "<folder> is a new folder", the same as collect and move.
+
+### Changed
+- Retest sheet part 10 now says to switch folders by typing the path on its own (`D:\New folder`, `D:\dsize-test`). `cd <path>` only works inside the current scan, and outside it dsize says to type the path on its own. That has always been the behaviour.
+
+### Tested
+- New test `test_seal_into_missing_folder` (fails on 1.15.4, passes now). Full suite: 247 passed, 4 skipped (Python 3.13, Linux). Re-ran the part 9 steps end to end in a terminal: the seal into a new `Sealed` folder, wrong and right passphrase, unseal twice.
+
 ## [1.15.4] - 2026-12-08
 
 Chokepoint Labs: `delete 3 --permanent` is awkward to type; he wants a short `perma`.
