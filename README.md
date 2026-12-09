@@ -31,7 +31,7 @@ Run as Administrator for a complete scan (`admin` inside dsize, or `dsize-admin.
 | Area | Commands |
 |---|---|
 | Drives | `drives`, `drive <#\|letter\|path> [--rescan]`, or a drive or folder typed on its own (`f:\`, `D:\Photos`), `admin` (reopen as Administrator) |
-| Rescan | `rescan` (1.12: the folder you are in and everything under it; alias `refresh`), `rescan all` (the whole scan), `rescan drive` |
+| Rescan | `rescan` (1.12: the folder you are in and everything under it; alias `refresh`), `rescan all` (the whole scan), `rescan drive`, `rescan changes` (1.16: only the folders the Windows change journal says changed; also done by itself when a saved scan is loaded; `rescan changes check` compares with a full scan) |
 | Navigate | `ls [n]`, `ls files [n] [name\|new\|old]`, `cd <#\|#,#,#\|name\|path\|..\|home>`, a number or `..` on its own, `up [n]`, `home`, `open` |
 | Tree | `tree` (1.12.1: 3 levels below the folder you are in, every folder numbered; a number goes in, `..` goes up), `tree levels <1-6>`, `xtree` (1.12.2: back to the ls view), `tree all`, `tree deep [depth] [minGB]` |
 | System files | 1.12.6: `dupes`, `similar`, `empty`, `inactive`, `old` leave out Windows/program/app-data folders, program folders (.exe next to .dll) and .dll/.exe/.sys/.msi/.ini/.config/.dat-type files; add `system` to include them (delete/move then warn in red) |

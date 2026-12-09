@@ -6,6 +6,28 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.16] - 2026-12-09
+
+Speed release. Chokepoint Labs found rustyfiles (an open-source Rust file manager that promises speed) and asked whether dsize could get the same kind of improvement. Analysis of its code (listing, folder sizes, disk usage, MFT and change-journal modules) in `speed-1.16/rustyfiles-speed-analysis.md` in the project files. Most of its speed is compiled Rust with 8 threads, which a stdlib Python file can't copy; the ideas that carry over are below. Its MFT reader (admin only, wins only on spinning disks) was not taken.
+
+### Added
+- **Change-journal catch-up** (rustyfiles' `usn.rs` idea). A full scan notes where the drive's NTFS change journal stands. When that scan is loaded again (start-up "use saved scan", `drive`), dsize reads only the journal records since then (`FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, no administrator rights, Windows 10 1709+), turns the changed folders' ids into paths (`OpenFileById` + `GetFinalPathNameByHandleW`) and lists just those folders again: their own files are re-read, new sub-folders are scanned whole, vanished ones are dropped, totals above them are updated (the same way `refresh` does). Read-only.
+  - `rescan changes` does it at any time; `rescan changes check` then also runs a quiet full scan and compares every folder (for the Windows test); `rescan changes off` / `on` turns the automatic catch-up on load off or on (settings.json `catchup`).
+  - Falls back with a clear line ("can't catch up: the change journal no longer goes back to that scan. Type rescan all for a full scan") when: not NTFS (USB sticks, network drives), the journal was reset or has wrapped past the saved point, more than 50,000 folders changed, or the scan is from before 1.16.
+  - File-type and age tables stay as of the last full scan, like `refresh`. `diff` keeps comparing with the last full scan.
+- **`tools/bench_scan.py --versus OLD\dsize.py`**: times this dsize against another dsize.py on the same folder, runs taken in turn, and checks the totals agree (before/after numbers for any speed change).
+- **`tools/bench_scan.py --engines`** (Windows): times Python's `os.scandir` against one big buffered read per folder (`GetFileInformationByHandleEx`, FileFullDirectoryInfo, 256 KB). Measurement only; its numbers decide whether a later release switches dsize's scan to the bulk read.
+
+### Changed
+- **Leaner scan loop.** Per-file counters stay in local variables and are written once per folder, the extension is found without `os.path.splitext` (same rule: the last dot, unless only dots come before it), the read-only and age checks are inlined, and the per-entry generator is gone. Results are identical to 1.15.5.
+- **Drive list doesn't wait on dead network drives** (rustyfiles' `netprobe` idea, done generically). All drives are asked for their label and size at once; one that doesn't answer in 2.5 s (sleeping server, dead mapped drive) is listed as "not answering - server asleep or drive gone; skipped" instead of holding up the list for 20 s or more.
+
+### Tested
+- Scan equivalence, 1.15.5 vs 1.16, 1 and 4 threads, on /usr (84,103 files), /etc and a tricky-names tree (`.bashrc`, `..x`, `a.`, `x..y`, `.a.b`, read-only, symlinks, sparse 20 MB file): every folder's size, count, own bytes and newest date, every counter, the type and age tables and the big/media/docs lists identical.
+- Speed (Linux, Python 3.13, warm cache, 1 thread, `bench_scan.py --versus`): /usr 0.41 s -> 0.34 s (1.20x) and 0.43 s -> 0.38 s (1.14x) in two sessions; 180,000 small files 0.61 s -> 0.47 s (1.30x). Runs vary by about 10%. On Windows `DirEntry.stat()` costs no disk call, so dsize's own Python work is a bigger share there and the gain should be similar or higher. Cold-cache spinning disks are disk-bound and gain little.
+- Catch-up logic (tree grafting) tested without the journal, against a full scan after: new big file deep down, deleted file, grown file, deleted folder tree with a big video, new folder tree, folder moved across, deleted big file at the root, paths given in random order: tree, counters and big/media/docs lists identical to a fresh full scan. The Windows journal calls themselves can only be tested on Windows (retest sheet part 2).
+- New tests `TestSpeed116` (6): extension table vs splitext, catch-up vs full scan, deleted folder, `rescan changes` / `check` / `off` / journal reset message, catch-up on load in `open_scan`, `bench_scan --versus`. Full suite: 253 passed, 4 skipped (Python 3.13) and 257 run OK, 4 skipped (Python 3.11 unittest), Linux.
+
 ## [1.15.5] - 2026-12-09
 
 Fix-only release after a Linux run of the 1.15.4 retest sheet (results: windows-retest-1.15.4-results.md).

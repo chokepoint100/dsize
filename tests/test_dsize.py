@@ -3916,3 +3916,109 @@ class TestOneLine1151(Base):
         self.assertTrue(any(x.startswith("My Trip") for x in c))
         self.assertEqual(dsize.CMD_FAMILY["paste"], "change")
         self.assertEqual(dsize.CMD_FAMILY["cut"], "change")
+
+
+class TestSpeed116(Base):
+    """1.16: leaner scan loop (same results), change-journal catch-up of saved scans, bench_scan --versus."""
+
+    def test_extension_table_matches_splitext(self):
+        names = [".bashrc", "..x", "a.", "a.b.c", "...", "x..y", ".a.b", "README", "..z", "Photo.JPG", "v.Mp4"]
+        for n in names:
+            write(os.path.join(self.root, "names", n), 10)
+        sc = dsize.Scanner(os.path.join(self.root, "names"), quiet=True)
+        sc.scan()
+        want = collections.Counter(os.path.splitext(n)[1].lower() or "(none)" for n in names)
+        self.assertEqual({k: v[1] for k, v in sc.ext.items()}, dict(want))
+        self.assertEqual(sorted(x[2] for x in sc.media), [])          # 10-byte files are below MEDIA_MIN
+
+    def _changes(self):
+        """Change the sample tree the ways the journal reports; returns the folders the journal would name."""
+        changed = []
+        write(os.path.join(self.folder_b, "deep", "new.bin"), 13 * MB)
+        changed.append(os.path.join(self.folder_b, "deep"))
+        os.remove(os.path.join(self.root, "a", "big2.bin"))
+        changed.append(os.path.join(self.root, "a"))
+        write(os.path.join(self.root, "fresh", "inner", "n.mp4"), 11 * MB)
+        changed += [self.root, os.path.join(self.root, "fresh"), os.path.join(self.root, "fresh", "inner")]
+        shutil.rmtree(os.path.join(self.folder_b, "deep2"), ignore_errors=True)
+        return changed
+
+    def test_catch_up_tree_matches_full_scan(self):
+        b = self.browser()
+        changed = self._changes()
+        random.Random(3).shuffle(changed)
+        listed, scanned, delta, errs = dsize.catch_up_tree(b.top_node, b.sc, changed)
+        self.assertEqual((listed, scanned, errs), (3, 1, 0))
+        self.assertEqual(delta, 13 * MB - 11 * MB + 11 * MB)
+        sc = dsize.Scanner(self.root, quiet=True)
+        full = sc.scan()
+        self.assertEqual(tree_sizes(b.top_node), tree_sizes(full))
+        for k in ("scanned_files", "scanned_bytes", "scanned_dirs"):
+            self.assertEqual(getattr(b.sc, k), getattr(sc, k), k)
+        for k in ("big", "media", "docs"):
+            self.assertEqual(sorted(getattr(b.sc, k)), sorted(getattr(sc, k)), k)
+
+    def test_catch_up_drops_deleted_folder_and_keeps_unreadable(self):
+        b = self.browser()
+        shutil.rmtree(self.folder_b)
+        dsize.catch_up_tree(b.top_node, b.sc, [self.root, self.folder_b, os.path.join(self.folder_b, "deep")])
+        self.assertNotIn("b", b.top_node.children)
+        self.assertEqual(tree_sizes(b.top_node), tree_sizes(dsize.Scanner(self.root, quiet=True).scan()))
+
+    def test_rescan_changes_command(self):
+        p = mock.patch.dict(sys.modules, {"dsize": dsize})
+        p.start()
+        self.addCleanup(p.stop)
+        b = self.browser()
+        b.cache_file = os.path.join(self.data, "scan_test.pkl")
+        dsize.save_cache(b.cache_file, b.top_node, b.sc)
+        # not on Windows / no journal position: says so and changes nothing
+        self.assertIn("can't catch up", self.run_cmd(b, "rescan changes"))
+        b.sc.usn = (7, 0, 100)
+        changed = self._changes()
+        with mock.patch.object(dsize, "usn_supported", lambda: True), \
+                mock.patch.object(dsize, "usn_changed_paths", lambda root, saved: (changed, (7, 0, 250))):
+            out = self.run_cmd(b, "rescan changes check")
+        self.assertIn("caught up", out)
+        self.assertIn("check passed", out)
+        self.assertEqual(b.sc.usn, (7, 0, 250))
+        self.assertTrue(os.path.exists(dsize.prev_path(b.cache_file)))     # diff keeps the full scan
+        with mock.patch.object(dsize, "usn_supported", lambda: True), \
+                mock.patch.object(dsize, "usn_changed_paths", lambda root, saved: ([], saved)):
+            self.assertIn("up to date", self.run_cmd(b, "rescan changes"))
+        def gap(root, saved):
+            raise dsize.UsnGap("the change journal was reset since that scan")
+        with mock.patch.object(dsize, "usn_supported", lambda: True), mock.patch.object(dsize, "usn_changed_paths", gap):
+            self.assertIn("was reset", self.run_cmd(b, "rescan changes"))
+        self.run_cmd(b, "rescan changes off")
+        self.assertEqual(dsize.load_settings().get("catchup"), "off")
+
+    def test_saved_scan_catches_up_on_load(self):
+        p = mock.patch.dict(sys.modules, {"dsize": dsize})
+        p.start()
+        self.addCleanup(p.stop)
+        sc = dsize.Scanner(self.root, quiet=True)
+        top = sc.scan()
+        sc.usn = (7, 0, 100)
+        cp = dsize.cache_path(self.root)
+        dsize.save_cache(cp, top, sc, rotate=False)
+        changed = self._changes()
+        out = io.StringIO()
+        with mock.patch.object(dsize, "usn_supported", lambda: True), \
+                mock.patch.object(dsize, "usn_changed_paths", lambda root, saved: (changed, (7, 0, 300))), \
+                contextlib.redirect_stdout(out):
+            top2, sc2, _ = dsize.open_scan(self.root, True, None)
+        self.assertIn("caught up", out.getvalue())
+        self.assertEqual(tree_sizes(top2), tree_sizes(dsize.Scanner(self.root, quiet=True).scan()))
+        self.assertEqual(sc2.usn, (7, 0, 300))
+
+    def test_bench_versus(self):
+        spec = importlib.util.spec_from_file_location("bench_scan", os.path.join(os.path.dirname(HERE), "tools",
+                                                                                  "bench_scan.py"))
+        bs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bs)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            bs.versus(self.root, os.path.join(os.path.dirname(HERE), "dsize.py"), 2)
+            bs.walk_scandir(self.root)
+        self.assertIn("totals agree", out.getvalue())
