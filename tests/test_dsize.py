@@ -3603,7 +3603,7 @@ class TestHunt115(Base):
 
     def test_new_list_show(self):
         b = self.browser()
-        out = self.run_cmd(b, "hunt new Tax papers")
+        out = self.run_cmd(b, "hunt new Tax papers notepad")
         self.assertIn("made", out)
         p = os.path.join(self.app, "hunts", "tax-papers.json")
         self.assertTrue(os.path.isfile(p))
@@ -3690,6 +3690,101 @@ class TestHunt115(Base):
 
     def test_family(self):
         self.assertEqual(dsize.CMD_FAMILY["hunt"], "change")
+
+
+class TestHunt1161(TestHunt115):
+    """1.16.1: Chokepoint Labs hit a JSON error editing the profile in Notepad. Forgiving reader + guided questions."""
+
+    def write_text(self, text):
+        d = os.path.join(self.app, "hunts")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "test-hunt.json")
+        with open(p, "w", encoding="utf-8-sig") as f:
+            f.write(text)
+        return p
+
+    def test_notepad_style_profile_loads(self):
+        home = self.home.replace("/", "\\") if os.name == "nt" else self.home
+        text = ("// my hunt\n{\n  'name': 'Test hunt',\n  \"search\": [\"%s\"],   # one folder\n"
+                "  \"types\": [\"pdf\", \"text\",],\n  \"size\": {\"min\": \"\", \"max\": \"50MB\"},\n"
+                "  \"name_contains\": [\"tax\", \"invoice\"],\n  \"include_system\": False,\n}\n" % home)
+        prof, notes = dsize.hunt_load(self.write_text(text))
+        self.assertEqual(prof["search"], [home])
+        self.assertIsNone(prof["min"])
+
+    def test_single_backslashes_kept(self):
+        raw = dsize.lenient_json(r'{"search": ["D:\dsize-test\Hunt", "C:\temp\new\", "D:\\x"], "q": "a \"b\""}')
+        self.assertEqual(raw["search"], ["D:\\dsize-test\\Hunt", "C:\\temp\\new\\", "D:\\x"])
+        self.assertEqual(raw["q"], 'a "b"')
+
+    def test_plain_errors_with_line(self):
+        for text, line, words in (('{\n "name": "x"\n "search": []\n}', 3, "comma is missing"),
+                                  ('{\n "search": ["D:\\x]\n}', 2, "quote"),
+                                  ('{\n name: "x"\n}', 2, "double quotes"),
+                                  ('', 1, "empty")):
+            with self.assertRaises(ValueError) as cm:
+                dsize.hunt_load(self.write_text(text))
+            msg = str(cm.exception)
+            self.assertIn("line %d" % line, msg)
+            self.assertIn(words, msg)
+        b = self.browser()
+        out = self.run_cmd(b, "hunt show test-hunt")
+        self.assertIn("hunt edit test-hunt", out)
+        self.assertIn("can't run", self.run_cmd(b, "hunt"))
+
+    def test_guided_new_then_run(self):
+        b = self.browser()
+        dest = os.path.join(self.tmp, "found")
+        out = self.run_cmd(b, "hunt new Test hunt", os.path.join(self.home, "Docs"), "", "pdf text", "", "",
+                           "", "", "", dest)
+        self.assertIn("saved", out)
+        self.assertIn("Searching", out)                         # the plan box is shown right away
+        p = os.path.join(self.app, "hunts", "test-hunt.json")
+        prof, _ = dsize.hunt_load(p)
+        self.assertEqual(prof["action"], "copy")
+        out = self.run_cmd(b, "hunt test-hunt", "")
+        self.assertIn("3 files copied", out)                    # tax 2023.pdf, invoice-77.txt, holiday.txt
+
+    def test_guided_needs_a_filter_and_q_stops(self):
+        b = self.browser()
+        out = self.run_cmd(b, "hunt new Nothing", self.home, "", "", "", "", "", "", "")
+        self.assertIn("nothing was saved", out)
+        self.assertFalse(os.path.exists(os.path.join(self.app, "hunts", "nothing.json")))
+        out = self.run_cmd(b, "hunt new Stop", "q")
+        self.assertIn("nothing was saved", out)
+        self.assertFalse(os.path.exists(os.path.join(self.app, "hunts", "stop.json")))
+
+    def test_guided_bad_answer_asks_again_and_size_forms(self):
+        b = self.browser()
+        self.run_cmd(b, "hunt new Sz", self.home, "tax", "", "", "big", "over 1KB", "", "", "", "")
+        prof, _ = dsize.hunt_load(os.path.join(self.app, "hunts", "sz.json"))
+        self.assertEqual(prof["min"], 1024)
+        self.assertIsNone(prof["max"])
+
+    def test_edit_keeps_answers_and_drops_silent(self):
+        self.profile(silent=True)
+        b = self.browser()
+        out = self.run_cmd(b, "hunt edit tax-papers", "", "", "pdf")
+        self.assertIn("Removed", out)
+        prof, _ = dsize.hunt_load(os.path.join(self.app, "hunts", "tax-papers.json"))
+        self.assertEqual(prof["name_contains"], ["tax", "invoice"])
+        self.assertEqual(prof["kinds"], {"pdf"})
+        self.assertEqual(prof["search"], [self.home])
+
+    def test_silent_still_refused_when_hand_written(self):
+        p = self.write_text('{"search": ["%s"], "name_contains": ["tax"], "silent": true,}' % self.home.replace("\\", "/"))
+        with self.assertRaises(ValueError) as cm:
+            dsize.hunt_load(p)
+        self.assertIn("visibly", str(cm.exception))
+
+
+class TestSmall1161(Base):
+    def test_whouses_aliases(self):
+        b = self.browser()
+        for w in ("whouse", "whousing"):
+            self.assertTrue(hasattr(b, "do_" + w))
+            self.assertEqual(dsize.CMD_FAMILY[w], "tools")
+            self.assertIn("Say what to check", self.run_cmd(b, w))
 
 
 class TestCli115(Base):

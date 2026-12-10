@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.16"
+VERSION = "1.16.1"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -279,7 +279,7 @@ for _fam, _words in (
         ("clean", "scour inactive empty dupes similar"),
         ("change", "delete perma move restore mkdir md rename ren collect bridge unbridge keep close end hunt seal unseal"
                    " copy cut paste"),
-        ("tools", "match print ticked export hash diskinfo bench threads whouses snap compare"),
+        ("tools", "match print ticked export hash diskinfo bench threads whouses whouse whousing snap compare"),
         ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
@@ -5319,6 +5319,15 @@ def hunt_find(word):
     return None
 
 
+
+def hunt_save(path, prof):
+    """Write a profile as plain JSON (json.dump doubles the backslashes, so it always reads back)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(prof, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
 def _expand(p):
     p = os.path.expandvars(os.path.expanduser(p.strip()))
     if IS_WIN and re.match(r"^[A-Za-z]:$", p):
@@ -5342,13 +5351,121 @@ def _hunt_date(text, field):
     return time.time() - sec
 
 
+_JSON_SIMPLE_ESC = {'"': '"', "\\": "\\", "/": "/"}
+_JSON_HINTS = (
+    ("Expecting ',' delimiter", "a comma is missing between two entries (look at the end of this line or the one"
+                                " before)"),
+    ("Expecting property name", "a field name must be in \"double quotes\""),
+    ("Expecting ':' delimiter", "a colon : is missing after the field name"),
+    ("Expecting value", "a value is missing or is not in quotes (text and folders go in \"double quotes\")"),
+    ("Extra data", "there is more text after the closing }"),
+    ("Unterminated string", "a quote \" is missing at the end of this text"),
+)
+
+
+def lenient_json(text, name="the file"):
+    r"""1.16.1: read a hand-edited JSON file the way a person writes it in Notepad. Accepts single backslashes in
+    Windows paths (D:\dsize-test\Hunt), 'single quotes', // and # comments, trailing commas, a BOM, and
+    True/False/None. Inside quotes only \\ and \" are escapes (plus \uXXXX); any other backslash is kept as it is.
+    Raises ValueError with the line, the column, the line itself and a plain-language reason."""
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    out, where = [], []           # cleaned text and, per character, its position in the original text
+    i, n = 0, len(text)
+
+    def fail(pos, why):
+        line = text.count("\n", 0, pos) + 1
+        col = pos - (text.rfind("\n", 0, pos) + 1) + 1
+        src = text.split("\n")[line - 1] if text else ""
+        raise ValueError("%s line %d, column %d: %s\n      %s\n      %s^" % (name, line, col, why, src.rstrip(),
+                                                                          " " * (col - 1)))
+    while i < n:
+        ch = text[i]
+        if ch in "\"'":
+            q, start, j, buf = ch, i, i + 1, []
+            while True:
+                if j >= n or text[j] == "\n":
+                    fail(start, "a quote %s is missing at the end of this text" % q)
+                c = text[j]
+                if c == q:
+                    break
+                if c == "\\" and j + 1 < n:
+                    nx = text[j + 1]
+                    if nx == q and re.match(r"[ \t]*([,\]}:]|$)", text[j + 2:].split("\n", 1)[0]):
+                        buf.append(c)               # D:\Folder\" - a path's last backslash, then the closing quote
+                        j += 1
+                        continue
+                    if nx == q or nx in _JSON_SIMPLE_ESC:
+                        buf.append(nx)
+                        j += 2
+                        continue
+                    if nx == "u" and re.match(r"[0-9a-fA-F]{4}$", text[j + 2:j + 6]):
+                        buf.append(chr(int(text[j + 2:j + 6], 16)))
+                        j += 6
+                        continue
+                buf.append(c)
+                j += 1
+            enc = json.dumps("".join(buf), ensure_ascii=False)
+            out.extend(enc)
+            where.extend([start] * len(enc))
+            i = j + 1
+            continue
+        if ch == "#" or (ch == "/" and text[i + 1:i + 2] == "/"):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and text[i + 1:i + 2] == "*":
+            e = text.find("*/", i + 2)
+            if e < 0:
+                fail(i, "a /* comment is never closed with */")
+            out.extend(" \n"[c == "\n"] for c in text[i:e + 2])
+            where.extend(range(i, e + 2))
+            i = e + 2
+            continue
+        if ch == ",":
+            k = i + 1
+            while k < n:                        # skip blanks and comments to see what follows the comma
+                if text[k].isspace():
+                    k += 1
+                elif text[k] == "#" or text[k:k + 2] == "//":
+                    while k < n and text[k] != "\n":
+                        k += 1
+                else:
+                    break
+            if k < n and text[k] in "}]":
+                i += 1                          # trailing comma: drop it
+                continue
+        m = re.match(r"(True|False|None)\b", text[i:i + 5]) if ch in "TFN" else None
+        if m:
+            w = {"True": "true", "False": "false", "None": "null"}[m.group(1)]
+            out.extend(w)
+            where.extend([i] * len(w))
+            i += len(m.group(1))
+            continue
+        out.append(ch)
+        where.append(i)
+        i += 1
+    clean = "".join(out)
+    if not clean.strip():
+        fail(0, "the file is empty")
+    try:
+        return json.loads(clean, object_pairs_hook=collections.OrderedDict)
+    except ValueError as ex:
+        pos = getattr(ex, "pos", None)
+        msg = getattr(ex, "msg", str(ex))
+        why = next((h for k, h in _JSON_HINTS if msg.startswith(k)), msg)
+        if pos is None:
+            raise ValueError("%s: %s" % (name, why))
+        fail(where[pos] if pos < len(where) else n - 1 if n else 0, why)
+
+
 def hunt_load(path):
     """Read and check a profile. Returns (profile dict with parsed values, [notes]); ValueError when it can't run."""
     try:
-        with open(path, encoding="utf-8-sig") as f:
-            raw = json.load(f, object_pairs_hook=collections.OrderedDict)
-    except ValueError as ex:
-        raise ValueError("%s is not valid JSON: %s" % (os.path.basename(path), ex))
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            text = f.read()
+    except OSError as ex:
+        raise ValueError("can't read %s: %s" % (path, ex.strerror or ex))
+    raw = lenient_json(text, os.path.basename(path))
     if not isinstance(raw, dict):
         raise ValueError("a hunt profile is a JSON object { ... }")
     bad = [k for k in raw if any(w in k.lower().replace("-", "_") for w in HUNT_FORBIDDEN)]
@@ -5885,7 +6002,7 @@ def hunt_cli(word, auto=False):
         if word:
             print("No hunt profile called %s." % word)
         if not profs:
-            print("No hunt profiles yet. Inside dsize:  hunt new <name>  makes one to edit (in %s)." % hunt_dirs()[0])
+            print("No hunt profiles yet. Inside dsize:  hunt new <name>  makes one by asking a few questions (saved in %s)." % hunt_dirs()[0])
             return
         print("Hunt profiles:")
         keys = list(profs)
@@ -8734,7 +8851,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
     LIMIT_REFUSE = ("delete", "perma", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
                     "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
-                    "sort", "lookup", "whouses", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
+                    "sort", "lookup", "whouses", "whouse", "whousing", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
                     "cut", "paste")
 
     def _cap(self, n):
@@ -8857,6 +8974,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
     def do_whouses(self, arg):
         r"""whouses <#|path|mem #>   which programs are using a file, or any file inside a folder, right now
                  whouses 3              item 3 of the list on screen (a file or a folder)
+                 (whouse and whousing do the same)
                  whouses "D:\x\a.docx"  a path;   whouses here  the folder you are in;  whouses mem 2
                  Shows each program's name, its process number (PID), what kind it is (app window, service,
                  console, Explorer) and which of your files it has open. Then:
@@ -9107,11 +9225,11 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         flip = flip[0] if flip else None
         say = self.SORT_SAY[key][1 if reverse else 0]
         desc, rows = self.last_rows
-        if not rows:
-            print("Nothing to sort yet - list something first (ls, ls files deep, top, find, mem ...).")
-            return
         if (desc or "").startswith("tree") and self.nav_desc == desc:
             print(T.hint("tree keeps the folder structure, so it isn't sorted. Use  ls  and then  sort %s" % words[0]))
+            return
+        if not rows:
+            print("Nothing to sort yet - list something first (ls, ls files deep, top, find, mem ...).")
             return
         d = self.dupes if self.dupes and desc == self.dupes.get("desc") else None
         if d:
@@ -9313,6 +9431,7 @@ prev 3 | next 2  several steps at once.   goto <code>  jumps straight to one vie
         self._hist_step(step, int(a) if a and int(a) > 0 else 1)
 
     do_back = do_prev
+    do_whouse = do_whousing = do_whouses       # 1.16.1: Chokepoint Labs asked about these names; whouses stays the main one
     do_fwd = do_forward = do_next
 
     def _goto_list(self, n):
@@ -10526,7 +10645,11 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         r"""hunt | hunt <name> | hunt new <name> | hunt edit <name> | hunt show <name> | hunt folder   run saved hunts
                  A hunt profile (a small .json file in dsize's hunts folder) says where to look, what to look for
                  (name words, types, size, dates, words inside documents) and where to COPY what it finds.
-                 hunt new Tax papers   make a profile to edit (opens in Notepad)
+                 hunt new Tax papers   make a profile by answering a few questions (folders, name words,
+                                       types, size, dates, copy or move, where to put them)
+                 hunt edit <name>      the same questions, Enter keeps each answer
+                 hunt notepad <name>   change the file itself in Notepad (hunt new <name> notepad = template)
+                                       single backslashes, comments and trailing commas are fine there
                  hunt Tax papers       show the plan; Enter starts it, n cancels. Matches are copied (the
                                        originals are not touched) into <destination>\<name>_<date_time>\ with
                                        hunt_report.html, which opens in your browser.
@@ -10546,10 +10669,35 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return
         if sub in ("new", "make", "create"):
             return self._hunt_new(rest)
-        if sub in ("edit", "open"):
+        if sub in ("notepad", "open", "text"):
             path = self._hunt_path(rest)
             if path:
                 self._edit(path)
+            return
+        if sub in ("edit", "change"):
+            path = self._hunt_path(rest)
+            if not path:
+                return
+            if not interactive():
+                self._edit(path)
+                return
+            try:
+                cur = lenient_json(open(path, encoding="utf-8-sig", errors="replace").read(), os.path.basename(path))
+            except ValueError as ex:
+                print("%s %s" % (T.mark("warn"), ex))
+                print(T.hint("Fix that line:  hunt notepad %s   or start again:  hunt new <other name>"
+                             % os.path.splitext(os.path.basename(path))[0]))
+                return
+            if not isinstance(cur, dict):
+                cur = {}
+            bad = [k for k in cur if any(w in k.lower().replace("-", "_") for w in HUNT_FORBIDDEN)]
+            for k in bad:
+                cur.pop(k)
+                print("  %s" % T.c("warn", "Removed \"%s\": Hunter only runs visibly." % k))
+            prof = self._hunt_ask(str(cur.get("name") or os.path.splitext(os.path.basename(path))[0]), cur)
+            if prof is not None:
+                hunt_save(path, prof)
+                self._hunt_saved(path)
             return
         if sub in ("show", "plan", "check"):
             path = self._hunt_path(rest)
@@ -10559,6 +10707,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 prof, notes = hunt_load(path)
             except ValueError as ex:
                 print("%s %s" % (T.mark("warn"), ex))
+                slug = os.path.splitext(os.path.basename(path))[0]
+                print(T.hint("Fix it:  hunt edit %s  (answers questions)  or  hunt notepad %s" % (slug, slug)))
                 return
             show_hunt_plan(prof, notes)
             print(T.hint("Run it:  hunt %s" % prof["name"]))
@@ -10572,7 +10722,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             prof, notes = hunt_load(path)
         except ValueError as ex:
             print("%s %s" % (T.mark("warn"), ex))
-            print(T.hint("Fix it:  hunt edit %s" % os.path.splitext(os.path.basename(path))[0]))
+            slug = os.path.splitext(os.path.basename(path))[0]
+            print(T.hint("Fix it:  hunt edit %s  (answers questions)  or  hunt notepad %s" % (slug, slug)))
             return
         rows = hunt_run(prof, notes)
         if rows:
@@ -10625,32 +10776,213 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                                                     "; ".join(hunt_filters_text(prof))[:60])
                 name = prof["name"]
             except ValueError as ex:
-                name, desc = os.path.splitext(os.path.basename(p))[0], T.c("warn", "can't run: %s" % str(ex)[:60])
+                name, desc = os.path.splitext(os.path.basename(p))[0], T.c("warn", "can't run: %s" % str(ex).split("\n")[0][:70])
             print("  %s  %-24s %s" % (T.num(i), name, T.c("meta", desc)))
         print(T.hint("hunt <#|name> runs one (plan first) | hunt show <#> | hunt edit <#> | hunt new <name>", "meta"))
 
     def _hunt_new(self, name):
+        words = name.split()
+        notepad = bool(words) and words[-1].lower() in ("notepad", "blank", "template")
+        if notepad:
+            name = " ".join(words[:-1])
         if not name:
             print(T.hint("Give it a name:  hunt new Tax papers"))
             return
         d = self._hunt_home()
         path = os.path.join(d, hunt_slug(name) + ".json")
         if os.path.exists(path):
-            print(T.hint("%s already exists. Edit it:  hunt edit %s" % (path, hunt_slug(name))))
+            print(T.hint("%s already exists. Change it:  hunt edit %s" % (path, hunt_slug(name))))
             return
-        prof = collections.OrderedDict(HUNT_TEMPLATE)
+        if notepad or not interactive():
+            prof = collections.OrderedDict(HUNT_TEMPLATE)
+            prof["name"] = name
+            if not IS_WIN:
+                prof["search"] = ["~/Documents", "~/Desktop", "~/Downloads"]
+                prof["destination"] = "hunts/results"
+            hunt_save(path, prof)
+            print("%s made %s" % (T.mark("done"), path))
+            print("  It looks in Documents, Desktop and Downloads for PDF, Excel and Word files with tax or invoice"
+                  " in the name, and COPIES them to %s." % os.path.join(app_dir(), "hunts", "results"))
+            print(T.hint("Change it and save (single backslashes in folders are fine), then:  hunt show %s"
+                         % hunt_slug(name)))
+            self._edit(path)
+            return
+        prof = self._hunt_ask(name, None)
+        if prof is None:
+            return
+        hunt_save(path, prof)
+        self._hunt_saved(path)
+
+    def _hunt_saved(self, path):
+        print("%s saved %s" % (T.mark("done"), path))
+        try:
+            p, notes = hunt_load(path)
+        except ValueError as ex:
+            print("%s %s" % (T.mark("warn"), ex))
+            return
+        show_hunt_plan(p, notes)
+        slug = os.path.splitext(os.path.basename(path))[0]
+        print(T.hint("Run it:  hunt %s   |  change it:  hunt edit %s   (or  hunt notepad %s)" % (slug, slug, slug)))
+
+    def _hunt_ask(self, name, old):
+        """1.16.1: make or change a profile by answering questions, so nobody has to edit JSON by hand.
+        old: the current profile dict (hunt edit) - Enter keeps each value, a single - clears it."""
+        old = old or {}
+        here = self.cur.path() if getattr(self, "cur", None) is not None else os.getcwd()
+        print("%sHunt: %s%s   %s" % (C["b"], name, C["x"], T.c("meta", "Enter = %s, q = stop without saving" % (
+            "keep what is there, - = clear it" if old else "the suggestion in [ ]"))))
+
+        def show(v):
+            if isinstance(v, list):
+                return "; ".join(v) if v else "any"
+            return v or "any"
+
+        def ask(question, cur, check, example=""):
+            for _ in range(3):
+                try:
+                    ans = input("  %s %s[%s]%s: " % (question, C["meta"] if T.color != "none" else "", show(cur),
+                                                     C["x"])).strip()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    return None, False
+                if ans.lower() in ("q", "quit", "stop", "cancel"):
+                    return None, False
+                if not ans:
+                    return cur, True
+                if ans == "-":
+                    return ([] if isinstance(cur, list) else ""), True
+                try:
+                    return check(ans), True
+                except ValueError as ex:
+                    print("    %s %s%s" % (T.mark("warn"), ex, ("  e.g. " + example) if example else ""))
+            print("    Kept %s." % show(cur))
+            return cur, True
+
+        def split_words(a):
+            return [w for w in re.split(r"[,;]\s*|\s+", a.strip().strip('"')) if w]
+
+        def folders(a):
+            out = []
+            for p in re.split(r"[;\n]", a):
+                p = p.strip().strip('"').strip()
+                if not p:
+                    continue
+                if p.lower() in ("here", "."):
+                    p = here
+                if not os.path.isabs(_expand(p)):
+                    raise ValueError("%s is not a full folder path (start with a drive, like D:\\)" % p)
+                if not os.path.isdir(lp(_expand(p))):
+                    print("    %s" % T.c("warn", "%s is not there now; it will be skipped until it is" % p))
+                out.append(p)
+            if not out:
+                raise ValueError("give at least one folder")
+            return out
+
+        def types(a):
+            ws = split_words(a.lower())
+            for t in ws:
+                if t not in HUNT_TYPE_WORDS and not re.match(r"^\.?[\w\-]{1,12}$", t):
+                    raise ValueError("%s is not a type or an extension" % t)
+            return ws
+
+        def size(a):
+            t = a.lower().replace(" ", "")
+            lo = hi = ""
+            m = re.match(r"^(.+?)(?:-|to|\.\.)(.+)$", t)
+            if m and parse_size(m.group(1)) is not None:
+                lo, hi = m.group(1), m.group(2)
+            elif t.startswith(("over", ">", "min", "atleast", "from")) or t.endswith("+"):
+                lo = re.sub(r"^(over|>=?|min|atleast|from)", "", t).rstrip("+")
+            elif t.startswith(("under", "<", "max", "upto", "below")):
+                hi = re.sub(r"^(under|<=?|max|upto|below)", "", t)
+            else:
+                lo = t
+            for v in (lo, hi):
+                if v and parse_size(v) is None:
+                    raise ValueError("%s is not a size (1KB, 5MB, 2GB)" % v)
+            return {"min": lo.upper(), "max": hi.upper()}
+
+        def date(field):
+            def check(a):
+                _hunt_date(a, field)
+                return a
+            return check
+
+        def action(a):
+            a = a.lower()
+            if a not in ("copy", "move"):
+                raise ValueError("type copy or move")
+            return a
+
+        def dest(a):
+            return a.strip().strip('"')
+        default_search = old.get("search") or (["%USERPROFILE%\\Documents", "%USERPROFILE%\\Desktop",
+                                                 "%USERPROFILE%\\Downloads"] if IS_WIN else
+                                                ["~/Documents", "~/Desktop", "~/Downloads"])
+        if isinstance(default_search, str):
+            default_search = [default_search]
+        sz = old.get("size") if isinstance(old.get("size"), dict) else {}
+        size_now = "-".join(x for x in (str(sz.get("min") or ""), str(sz.get("max") or "")) if x)
+        if sz.get("max") and not sz.get("min"):
+            size_now = "under %s" % sz["max"]
+        elif sz.get("min") and not sz.get("max"):
+            size_now = "over %s" % sz["min"]
+        mod = old.get("modified") if isinstance(old.get("modified"), dict) else {}
+        aslist = lambda v: [v] if isinstance(v, str) and v else (v if isinstance(v, list) else [])
+        prof = collections.OrderedDict(old)
         prof["name"] = name
-        if not IS_WIN:
-            prof["search"] = ["~/Documents", "~/Desktop", "~/Downloads"]
-            prof["destination"] = "hunts/results"
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(prof, f, indent=2, ensure_ascii=False)
-        print("%s made %s" % (T.mark("done"), path))
-        print("  It looks in Documents, Desktop and Downloads for PDF, Excel and Word files with tax or invoice in"
-              " the name, and COPIES them to %s." % os.path.join(app_dir(), "hunts", "results"))
-        print(T.hint("Change it to what you are looking for and save, then:  hunt show %s   and   hunt %s"
-                     % (hunt_slug(name), hunt_slug(name))))
-        self._edit(path)
+        steps = (
+            ("search", "Folders to look in (; between folders, here = this folder)", default_search, folders,
+             "D:\\dsize-test\\Hunt; E:\\Papers"),
+            ("name_contains", "Name has any of these words (* ? allowed)", aslist(old.get("name_contains")),
+             split_words, "tax invoice"),
+            ("types", "Types (pdf word excel ppt text image video audio archive, or jpg ...)",
+             aslist(old.get("types")), types, "pdf text"),
+            ("text_contains", "Words inside documents, all must be there (slower)", aslist(old.get("text_contains")),
+             split_words, "2023"),
+            ("size", "Size (1KB-50MB, over 10MB, under 2GB)", size_now, size, "1KB-50MB"),
+            ("after", "Changed after (2023-01-31, or an age like 6m or 2y)", str(mod.get("after") or ""),
+             date("changed after"), "2023-01-01"),
+            ("before", "Changed before", str(mod.get("before") or ""), date("changed before"), "2024-01-01"),
+            ("action", "copy or move", str(old.get("action") or "copy"), action, "copy"),
+            ("destination", "Put them in", str(old.get("destination") or ("hunts\\results" if IS_WIN else
+                                                                         "hunts/results")), dest, "D:\\Found"),
+        )
+        for key, q, cur, check, ex in steps:
+            if key == "size":
+                v, go = ask(q, cur, lambda a: size(a), ex)
+                if go:
+                    prof["size"] = v if isinstance(v, dict) else (size(v) if v else {"min": "", "max": ""})
+            elif key in ("after", "before"):
+                v, go = ask(q, cur, check, ex)
+                if go:
+                    m2 = prof.get("modified") if isinstance(prof.get("modified"), dict) else {}
+                    m2 = collections.OrderedDict(m2)
+                    m2[key] = v
+                    prof["modified"] = m2
+            else:
+                v, go = ask(q, cur, check, ex)
+                if go:
+                    prof[key] = v
+            if not go:
+                print("Stopped - nothing was saved.")
+                return None
+            if key == "before":
+                p2 = dict(prof)
+                if not (p2.get("name_contains") or p2.get("types") or p2.get("text_contains")
+                        or any((p2.get("size") or {}).values()) or any((p2.get("modified") or {}).values())):
+                    print("    %s" % T.c("warn", "No filter yet, so this would copy every file. Give at least a"
+                                                 " name word, a type, a size or a date."))
+                    v, go = ask("Name has any of these words", [], split_words, "tax invoice")
+                    if not go or not v:
+                        print("Stopped - nothing was saved (a hunt needs at least one filter).")
+                        return None
+                    prof["name_contains"] = v
+        for k in ("exclude", "include_system", "layout", "notes"):
+            prof.setdefault(k, HUNT_TEMPLATE[k] if k != "notes" else
+                            "Made with hunt new. Change it with: hunt edit %s" % hunt_slug(name))
+        order = [k for k in HUNT_KEYS if k in prof] + [k for k in prof if k not in HUNT_KEYS]
+        return collections.OrderedDict((k, prof[k]) for k in order)
 
     def _edit(self, path):
         if IS_WIN:
@@ -11212,7 +11544,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
     def _confirm(self, title, items, bad, phrase, notes=(), source=None, warnings=(), question=None, tags=None):
         if source:
             print("%sFrom the list: %s%s" % (C["d"], source, C["x"]))
-        print("%s%s%s" % (C["b"], title, C["x"]))
+        print("%s%s%s" % (C["danger"] if title.startswith("PERMANENTLY") else C["b"], title, C["x"]))
         ro = dict(getattr(self, "readonly", None) or [])
         for i, (t, sz, mt, p) in enumerate(items, 1):
             tag = ""
