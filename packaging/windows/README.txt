@@ -1,5 +1,13 @@
-dsize 1.16 - portable disk space auditor for Windows
+dsize 1.16.1 - portable disk space auditor for Windows
 ====================================================
+
+HUNTER WITHOUT HAND-EDITING (1.16.1)
+  hunt new Test hunt               asks a few questions (folders, name words, types, size, dates, copy or move)
+                                   and saves the profile; Enter takes the suggestion, q stops
+  hunt edit test-hunt              the same questions with your answers; Enter keeps each one
+  hunt notepad test-hunt           the file itself; single backslashes, comments and trailing commas are fine,
+                                   and a mistake is reported with its line and column
+  whouse / whousing                other names for whouses
 
 FASTER (1.16)
   Scans spend less time per file (same results as before, about 1.1-1.3x in tests).
@@ -39,7 +47,7 @@ REPORTS AND SNAPSHOTS (1.15)
                                    One automatic snapshot per drive per day is kept for 10 days (snap auto off).
 
 HUNTER (1.15)
-  hunt new Tax papers              make a hunt profile (opens in Notepad): where to look, what to look for
+  hunt new Tax papers              make a hunt profile by answering questions: where to look, what to look for
   hunt show tax-papers             the plan only;   hunt tax-papers   runs it: Enter starts, n cancels
                                    Matches are COPIED (originals untouched) to the destination with
                                    hunt_report.html. dsize-hunt.cmd runs a profile from a double-click.

@@ -6,6 +6,30 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-10
+
+Fixes after Chokepoint Labs' 1.15.5 Windows test (everything OK except Hunter, which he couldn't get past a "JSON error" and skipped). Built on 1.16, which is not Windows-tested yet; the new sheet `windows-retest-1.16.1.md` has only the untested lines.
+
+### Fixed
+- **Hunter profiles hand-edited in Notepad failed with a JSON error.** The likely cause: the sheet asked for doubled backslashes (`D:\\dsize-test\\Hunt`); a single backslash (`D:\dsize-test\Hunt`) is not valid JSON (`\d` is an invalid escape, and `\t` or `\n` silently turn into a tab or a new line). Profiles are now read by a forgiving reader, `lenient_json`: single backslashes in paths are kept as typed (only `\\`, `\"` and `\uXXXX` are escapes), a path's last backslash before the closing quote works (`"D:\x\"`), `// ...`, `# ...` and `/* ... */` comments, trailing commas, 'single quotes', a BOM, and Python-style True/False/None are all accepted.
+- **Plain error messages** for what still can't be read: `test-hunt.json line 3, column 2: a comma is missing between two entries`, then the line itself with a ^ under the spot, and the hint `Fix it: hunt edit <name> (answers questions) or hunt notepad <name>`. `hunt` (the list) shows the first line of the reason.
+
+### Changed
+- **`hunt new <name>` asks questions instead of opening Notepad**: folders (`;` between them, `here` = the folder you are in, single backslashes fine), name words, types, words inside documents, size (`1KB-50MB`, `over 10MB`, `under 2GB`), changed after/before, copy or move, where to put them. Enter takes the suggestion, `-` clears, `q` stops without saving, a wrong answer is asked again (3 tries). A hunt with no filter at all is not saved. It then saves the profile and shows the plan box. `hunt new <name> notepad` makes the old template and opens Notepad.
+- **`hunt edit <name>`** asks the same questions with the current answers (Enter keeps each one) and removes any silent/hidden-type field, saying so. `hunt notepad <name>` opens the file in Notepad (what `hunt edit` used to do). Outside a visible console, both fall back to the text editor.
+- Profiles are written with `json.dump` (so backslashes are always doubled correctly on disk) through a temp file.
+- Hunter's boundary is unchanged: visible window only, plan first, report always, silent/hidden/autorun/schedule/usb fields refused.
+
+### Added
+- `whouse` and `whousing` as other names for `whouses` (Chokepoint Labs asked whether to rename it; the main name stays `whouses`, which matches the help and earlier sheets).
+
+### Fixed (small, from a Linux run of the 1.15.4 sheet)
+- The "PERMANENTLY DELETE (no Recycle Bin, cannot be undone):" title above the list is now bold red like the phrase line (it was the grey heading colour).
+- `tree` in a folder with no sub-folders, then `sort size`, now says tree isn't sorted instead of "Nothing to sort yet".
+
+### Tested
+- New tests `TestHunt1161` (8 plus the inherited Hunter tests): a Notepad-style profile with comments, single quotes, single backslashes, trailing commas and False loads; `D:\dsize-test\Hunt`, `C:\temp\new\` and `D:\\x` read as typed; error messages carry the right line and reason (missing comma, missing quote, unquoted name, empty file); guided `hunt new` then a run copies the right files; no-filter hunt and `q` save nothing; a bad size is asked again and `over 1KB` gives min 1 KB; `hunt edit` keeps answers, changes types and drops `silent`; a hand-written `silent` still refuses. `TestSmall1161`: whouse/whousing. Full suite: 270 passed, 4 skipped (Python 3.13, Linux). Hand-run of the question flow and the tree/sort message.
+
 ## [1.16] - 2026-12-09
 
 Speed release. Chokepoint Labs found rustyfiles (an open-source Rust file manager that promises speed) and asked whether dsize could get the same kind of improvement. Analysis of its code (listing, folder sizes, disk usage, MFT and change-journal modules) in `speed-1.16/rustyfiles-speed-analysis.md` in the project files. Most of its speed is compiled Rust with 8 threads, which a stdlib Python file can't copy; the ideas that carry over are below. Its MFT reader (admin only, wins only on spinning disks) was not taken.
