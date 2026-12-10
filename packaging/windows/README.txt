@@ -1,5 +1,15 @@
-dsize 1.16.1 - portable disk space auditor for Windows
+dsize 1.16.2 - portable disk space auditor for Windows
 ====================================================
+
+REVIEW RATINGS (1.16.2)
+  rate 3 5 | rate 1-4 d | rate 2 k | rate 3 -   rate items of any list *0 (worst) to *5 (must keep), *K keep, *D delete;
+                                   - takes a rating off. Folders too; mem, here and paths work as well
+  review                           status: how many of each rating, how many here, missing, size of review.gz
+  review *D | review *0 *1 here | review all    rated items as a numbered list (delete all, move 1-3 ..., copy ...)
+  delete review *D here | move review *0 to D:\Old | copy review *5 to E:\Best   the same in one line
+  review fix | review missing | review forget missing   find ratings of files moved outside dsize again
+  The rating shows after the row number in every list (12 *5  1.4 GB ...). Kept in review.gz in the dsize data
+  folder, never in your files. dsize move/rename/restore take the rating along; dsize delete removes it.
 
 HUNTER WITHOUT HAND-EDITING (1.16.1)
   hunt new Test hunt               asks a few questions (folders, name words, types, size, dates, copy or move)

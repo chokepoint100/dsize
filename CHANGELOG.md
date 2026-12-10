@@ -6,6 +6,24 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.16.2] - 2026-12-10
+
+Chokepoint Labs asked for one more feature before testing 1.16.1: a universal review function. Built on 1.16.1 (not Windows-tested yet), so this package replaces 1.16.1 and the sheet `windows-retest-1.16.2.md` holds the 1.16.1 lines plus a review part.
+
+### Added
+- **Review ratings.** `rate <#s|all|mem [#s|@word]|here|path> <rating>` gives items a rating: `0` (worst, no reason to keep) to `5` (must keep), `K` (keep) or `D` (delete); the star is optional (`rate 3 *5`). One rating per item; a new one replaces the old one; `rate 3 -` (or `clear`) takes it off. Folders can be rated too (the folder itself, not the files inside).
+- **Badges in every list.** The rating shows right after the row number (`12 *5  1.4 GB ...`) in ls, ls files, tree, top, old, find, hogs, media, docs, match, mem, scour, empty, inactive, offenders, dupes, similar, ticked, last, sort/lookup/limit and the delete/move/copy confirmation lists. Own colour (`rating`, lime; `colours set rating <colour>`). A screen reader reads it as "star 5". While nothing is rated the lists look exactly as before.
+- **`review`**: status (how many items per rating with their size, how many in this folder and below, how many are missing, where review.gz is and its size). `review *D` (everywhere), `review *0 *1 here` (this folder and below), `review all`, `review here`, `review files` / `review folders`: one numbered list, so `delete all`, `move 1-3 <folder>`, `copy all <folder>`, `collect all to <folder>`, `open`, `show`, `rate`, `sort`, `print` work on it.
+- **`review ...` as an input** like `mem`: `delete review *D here`, `perma review *D`, `move review *0 to D:\Old`, `copy review *5 to E:\Best`, `collect review *K to <folder>`, `open review *5`. Same checks and typed confirmations as always.
+- **Self-healing.** Moving or renaming through dsize (move, one-line move, cut/paste, collect move, keep, rename, mem move) takes the rating along, and so does `restore`; deleting through dsize removes it after the delete went through. Files moved outside dsize are looked for whenever a scan opens (same name and size in the scan's file index, confirmed by the fingerprint; folders by name and file count) and relinked when there is exactly one match. `review fix` also searches by size and fingerprint, so renamed files are found too. `review missing` lists what can't be found; `review forget missing` drops them after a y/N question.
+- **`sort rating`** (best rated first; `desc` turns it round).
+
+### Storage
+- `review.gz` in the dsize data folder (next to memory.json and settings.json). gzip text, paths stored per drive (`@C:\` then the rest of each path), plus size, date and a 16-digit fingerprint (from the quick hash: first, middle and last 64 KB). Nothing is written into the rated files. 10,000 ratings with random fingerprints, sizes and dates measured about 260 KB (about 26 bytes each). Online-only cloud files are rated without a fingerprint (reading them would download them).
+
+### Tested
+- New tests `TestReview` (7): rating, badge, gzip format, file untouched, reload, change/clear, bad rating; folder rating, `review here/folders`, rename follows; `perma review *D here` drops the rating and keeps the others; `move review *0 to <folder>` follows, plain move + restore follow both ways; moved outside dsize found on scan open, renamed found by `review fix`, `review forget missing` asks first; badges in find/mem, `sort rating`, `rate mem`, help has no stray words, Tab completion; 5,000-entry store size. Full suite: 281 passed, 4 skipped (Python 3.13, Linux). Hand-run session with copy/collect review, rate here, ls/tree badges.
+
 ## [1.16.1] - 2026-12-10
 
 Fixes after Chokepoint Labs' 1.15.5 Windows test (everything OK except Hunter, which he couldn't get past a "JSON error" and skipped). Built on 1.16, which is not Windows-tested yet; the new sheet `windows-retest-1.16.1.md` has only the untested lines.
