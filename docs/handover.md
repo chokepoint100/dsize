@@ -1,9 +1,15 @@
-# dsize – project handover (v1.15.5, 2026-12-09)
+# dsize – project handover (v1.16.2, 2026-12-10)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.16.1.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.16.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.16.2 (review ratings, Chokepoint Labs)
+- Module: `RATINGS` (5 4 3 2 1 0 K D = list order), `RATING_SAY`, `norm_rating`, `RATING_TOKEN` (*5/*D in T.hint take the new `rating` colour token, lime A3E635, in COLOUR_ELEMENTS/legend), `_rv_key` (normcase/normpath), `_rv_split` (drive anchor + rest), `ReviewStore` (review.gz in data_dir: gzip text, `dsize-review 1`, `@<anchor>` lines, then `rating TAB rel TAB size TAB mtime TAB fp` where fp = quick_hash[:16] for files or `/files` for folders; load again only when mtime/size of the file changed, checked at most once a second; save atomic, gzip mtime 0; `follow(old,new)`, `drop(paths)`), `review_store()` (one store per data dir), `file_fingerprint` (skips online-only cloud files).
+- Browser: `_rn(i, path, width)` = row number + badge (blank while nothing is rated, so lists are unchanged), `_rvh()` header pad; used by ls, ls files, tree, top, old, find, hogs, ticked, _confirm, cut/copy clip, last, media, docs, match, mem, mem check/trace, scour, empty, inactive, offenders, dupes, similar, sort/lookup/limit tables. `do_rate` (`_rv_targets`: numbers/all/mem/review/last via `_pick`, `here`, or a path; rating last; `-` clears), `do_review` (status `_rv_status`, list `_rv_rows` with `_rv_filter` = ratings + here + files/folders; `fix` = `_rv_fix`, `missing`, `forget`). `_pick` and `_targets` take `review ...` as a source like `mem`; `_split_dest` parses `review [ratings] [here] [files|folders] [to] <folder>` (here is always the scope there).
+- Self-heal: `_rv_fix(quiet)` quick pass (files by name+size in sc.big/media/docs checked by fingerprint, folders by name+file count in the node tree; runs from `_switch` on every scan open), deep pass (`review fix`: size + fingerprint via `_same_size_files`). One match relinks, several = reported. `_mem_follow` calls `_rv_follow` (every dsize move/rename/keep/collect move); `do_delete` calls `_rv_drop`; `restore` calls `_rv_follow(src, p)`. `sort rating`.
+- Family `tools` for rate/review; help adv section Review, basic line Review. Tests `TestReview` (7).
 
 ## New in 1.15.5 (fix)
 - `seal_write` makes the parent folder of the .dee before opening `<out>.part`; `_seal` adds "<folder> is a new folder" to the Into line. Found by Claude running the 1.15.4 sheet on Linux (windows-retest-1.15.4-results.md).

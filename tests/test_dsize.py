@@ -4117,3 +4117,169 @@ class TestSpeed116(Base):
             bs.versus(self.root, os.path.join(os.path.dirname(HERE), "dsize.py"), 2)
             bs.walk_scandir(self.root)
         self.assertIn("totals agree", out.getvalue())
+
+
+class TestReview(Base):
+    """1.16.2 (Chokepoint Labs): review ratings kept outside the files, shown in every list, followed on move/rename."""
+
+    def rate(self, b, path, r):
+        self.run_cmd(b, "top")
+        return self.run_cmd(b, "rate %d %s" % (self.top_index(b, path), r))
+
+    def test_rate_badge_store_and_review_list(self):
+        b = self.browser()
+        before = self.run_cmd(b, "top")
+        self.assertNotIn("*", before)                          # nothing rated: lists look as before
+        out = self.rate(b, self.big1, "5")
+        self.assertIn("rated *5", out)
+        self.assertIn("must keep", out)
+        self.rate(b, self.big2, "*d")
+        out = self.run_cmd(b, "top")
+        self.assertIn("*5", out)
+        self.assertIn("*D", out)
+        fn = os.path.join(self.data, "dsize", "review.gz")
+        import gzip
+        text = gzip.open(fn, "rt", encoding="utf-8").read()
+        self.assertTrue(text.startswith("dsize-review 1\n@"))
+        self.assertIn("\tbig1.bin\t", text.replace(os.sep, "\t"))
+        self.assertEqual(slurp(self.big1, "rb"), b"\0" * 12 * MB)           # the file itself is never touched
+        # a fresh store reads the same ratings back
+        dsize._REVIEW_STORES.clear()
+        self.assertEqual(dsize.review_store().rating(self.big1), "5")
+        self.assertEqual(dsize.review_store().get(self.big2)["type"], "file")
+        self.assertEqual(len(dsize.review_store().get(self.big2)["fp"]), 16)
+        out = self.run_cmd(b, "review *D")
+        self.assertIn(self.big2, out)
+        self.assertNotIn(self.big1, out)
+        self.assertEqual([r[3] for r in b.last_rows[1]], [self.big2])
+        out = self.run_cmd(b, "review")
+        self.assertIn("2 items", out)
+        self.assertIn("review.gz", out)
+        # change and clear
+        self.rate(b, self.big2, "k")
+        self.assertEqual(dsize.review_store().rating(self.big2), "K")
+        self.assertIn("1 rating taken off", self.rate(b, self.big2, "-"))
+        self.assertIsNone(dsize.review_store().rating(self.big2))
+        self.assertIn("rating comes last", self.run_cmd(b, "rate 1 9"))
+
+    def test_rate_folder_here_scope_and_rename_follows(self):
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        out = self.run_cmd(b, "rate %d d" % self.ls_index(b, "b"))
+        self.assertIn("rated *D", out)
+        e = dsize.review_store().get(self.folder_b)
+        self.assertEqual((e["type"], e["files"]), ("folder", 2))
+        self.assertIn("*D", self.run_cmd(b, "ls"))
+        self.rate(b, self.big1, "3")
+        out = self.run_cmd(b, "review folders")
+        self.assertIn(self.folder_b, out)
+        self.assertNotIn(self.big1, out)
+        self.run_cmd(b, "cd a")
+        out = self.run_cmd(b, "review here")
+        self.assertIn(self.big1, out)
+        self.assertNotIn(self.folder_b, out)
+        self.run_cmd(b, "cd ..")
+        self.run_cmd(b, "ls")
+        self.run_cmd(b, "rename %d bee" % self.ls_index(b, "b"), "y")
+        new = os.path.join(self.root, "bee")
+        self.assertTrue(os.path.isdir(new))
+        self.assertEqual(dsize.review_store().rating(new), "D")
+        self.assertIsNone(dsize.review_store().rating(self.folder_b))
+
+    def test_delete_review_here_drops_rating(self):
+        b = self.browser()
+        self.rate(b, self.big2, "d")
+        self.rate(b, self.big1, "4")
+        out = self.run_cmd(b, "perma review *D here", "PERMANENTLY DELETE 1")
+        self.assertIn("From the list: review *D here", out)
+        self.assertIn("*D", out)                               # badge in the confirmation list
+        self.assertFalse(os.path.exists(self.big2))
+        self.assertTrue(os.path.exists(self.big1))
+        self.assertIn("1 review rating removed", out)
+        self.assertIsNone(dsize.review_store().get(self.big2))
+        self.assertEqual(dsize.review_store().rating(self.big1), "4")
+
+    def test_move_review_follows_and_restore(self):
+        b = self.browser()
+        self.rate(b, self.big1, "0")
+        dest = os.path.join(self.tmp, "Old stuff")
+        self.assertEqual(b._split_dest("review *0 here to %s" % dest), ("review *0 here", dest))
+        self.assertEqual(b._split_dest("review *0 %s" % dest), ("review *0", dest))
+        out = self.run_cmd(b, "move review *0 to %s" % dest, "MOVE 1")
+        moved = os.path.join(dest, "big1.bin")
+        self.assertTrue(os.path.exists(moved), out)
+        self.assertEqual(dsize.review_store().rating(moved), "0")
+        self.assertIsNone(dsize.review_store().get(self.big1))
+        # a plain move (holding folder) and restore take the rating along both ways
+        b = self.browser()
+        self.rate(b, self.big2, "2")
+        self.run_cmd(b, "top")
+        self.run_cmd(b, "move %d" % self.top_index(b, self.big2), "MOVE 1")
+        self.assertFalse(os.path.exists(self.big2))
+        self.assertIsNone(dsize.review_store().get(self.big2))
+        self.run_cmd(b, "restore last", "RESTORE 1")
+        self.assertTrue(os.path.exists(self.big2))
+        self.assertEqual(dsize.review_store().rating(self.big2), "2")
+
+    def test_self_heal_after_move_outside_dsize(self):
+        b = self.browser()
+        self.rate(b, self.big1, "5")
+        self.rate(b, self.big2, "k")
+        # moved (same name) behind dsize's back: found when the scan opens
+        moved = os.path.join(self.folder_b, "big1.bin")
+        os.rename(self.big1, moved)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            b = self.browser()
+        self.assertIn("found again", out.getvalue())
+        self.assertEqual(dsize.review_store().rating(moved), "5")
+        # renamed too: the quick pass can't tell, review fix finds it by size + fingerprint
+        renamed = os.path.join(self.folder_b, "deep", "other name.bin")
+        os.rename(self.big2, renamed)
+        with contextlib.redirect_stdout(io.StringIO()):
+            b = self.browser()
+        self.assertIn(self.big2, self.run_cmd(b, "review missing"))
+        out = self.run_cmd(b, "review fix")
+        self.assertIn("1 of 1 missing rated item found again", out)
+        self.assertEqual(dsize.review_store().rating(renamed), "K")
+        self.assertIn("Every rated item is where it was", self.run_cmd(b, "review missing"))
+        # gone for good: forget asks first
+        os.remove(renamed)
+        self.assertIn("Cancelled", self.run_cmd(b, "review forget missing", "n"))
+        self.assertIn("1 rating forgotten", self.run_cmd(b, "review forget missing", "y"))
+        self.assertEqual(len(dsize.review_store().items), 1)
+
+    def test_badges_in_mem_find_sort_and_help(self):
+        b = self.browser()
+        self.rate(b, self.big1, "5")
+        self.rate(b, self.big2, "1")
+        self.assertIn("*5", self.run_cmd(b, "find *.bin"))
+        self.run_cmd(b, "mem add %s" % self.big1)
+        self.assertIn("*5", self.run_cmd(b, "mem"))
+        self.run_cmd(b, "find *.bin")
+        out = self.run_cmd(b, "sort rating")
+        self.assertEqual(b.last_rows[1][0][3], self.big1)
+        out = self.run_cmd(b, "sort rating desc")
+        self.assertEqual(b.last_rows[1][-1][3], self.big1)
+        out = self.run_cmd(b, "rate mem 3")
+        self.assertEqual(dsize.review_store().rating(self.big1), "3")
+        for line in (self.run_cmd(b, "help"), self.run_cmd(b, "help adv"), self.run_cmd(b, "help rate"),
+                     self.run_cmd(b, "help review")):
+            self.assertIn("review", line)
+            self.assertIsNone(re.search(r"\bdee\b", line.lower()))
+        self.assertEqual(dsize.CMD_FAMILY["rate"], "tools")
+        self.assertEqual(dsize.CMD_FAMILY["review"], "tools")
+        self.assertIn("rating", dsize.COLOUR_ELEMENTS)
+        self.assertEqual(b.complete_review("*", "review *", 7, 8)[:2], ["*0 ", "*1 "])
+
+    def test_store_compact(self):
+        s = dsize.ReviewStore(os.path.join(self.tmp, "r.gz"))
+        base = os.path.join(self.tmp, "Users", "me", "Pictures", "Holiday 2024")
+        for i in range(5000):
+            s.put({"path": os.path.join(base, "IMG_%05d.jpg" % i), "r": "D" if i % 3 else "5", "type": "file",
+                   "size": 3000000 + i, "mtime": 1700000000 + i, "fp": "%016x" % (i * 7919)})
+        s.save()
+        self.assertLess(os.path.getsize(s.fn), 160 * 1024)          # 5,000 ratings well under 160 KB
+        t = dsize.ReviewStore(s.fn).load()
+        self.assertEqual(len(t.items), 5000)
+        self.assertEqual(t.rating(os.path.join(base, "IMG_00003.jpg")), "5")

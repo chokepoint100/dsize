@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.16.1"
+VERSION = "1.16.2"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -279,7 +279,8 @@ for _fam, _words in (
         ("clean", "scour inactive empty dupes similar"),
         ("change", "delete perma move restore mkdir md rename ren collect bridge unbridge keep close end hunt seal unseal"
                    " copy cut paste"),
-        ("tools", "match print ticked export hash diskinfo bench threads whouses whouse whousing snap compare"),
+        ("tools", "match print ticked export hash diskinfo bench threads whouses whouse whousing snap compare"
+                  " rate review"),
         ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
@@ -291,7 +292,7 @@ HINT_SWITCHES = set((
     " junction shortcut auto quick full history test now exact near clean apps min unicode ascii dark reader campbell"
     " large font size fonttest md5 sha1 sha256 name video audio image pdf word excel ppt text with details contains"
     " drive by path go folder where adv advanced label source date year day ext reset html csv list info register"
-    " unregister remove new edit run prev auto perma").split())
+    " unregister remove new edit run prev auto perma fix missing forget everywhere folders").split())
 CHANGE_WORDS = set("move delete perma paste copy clean restore flush purge keep".split())     # these make a mem/dupes phrase 'change'
 HINT_STARTERS = set("| or then next: use: now: try: e.g. e.g.: type with also basket: example: examples:".split())
 
@@ -318,6 +319,7 @@ class Theme(object):
         "row": ((0xC0, 0x84, 0xFC), 141, "37", True),        # violet: row 5 (every numbered list)
         "count": ((0xFD, 0xE0, 0x47), 221, "93", False),     # lemon: how many files / folders
         "date": ((0xFD, 0xA4, 0xAF), 217, "37", False),      # rose: dates
+        "rating": ((0xA3, 0xE6, 0x35), 149, "92", True),     # lime: review ratings *0-*5 *K *D (1.16.2)
         "head": ((0x9C, 0xA3, 0xAF), 248, "37", True),       # grey bold: column headers, help section names
         "bar": ((0xA5, 0xB4, 0xFC), 147, "37", False),       # periwinkle: the share bars in ls / top
         # command families (help section names), 1.12.8, Chokepoint Labs
@@ -694,6 +696,8 @@ class Theme(object):
             st["fam"] = None
             return [[base, word]]
         low = core.lower()
+        if RATING_TOKEN.match(core):           # 1.16.2: *5 / *D in hints take the rating colour, phrase goes on
+            return [x for x in [[base, lead], ["rating", core], [base, trail]] if x[1]]
         res = []
         if st["fam"] is not None and "(" in lead:      # a bracketed remark ends the command phrase
             st["fam"] = None
@@ -1880,6 +1884,7 @@ COLOUR_ELEMENTS = collections.OrderedDict([     # element: (what it colours, sam
     ("row", ("list row numbers", "  7")), ("group", ("group numbers (dupes, similar)", "Group 2")),
     ("code", ("view code badge (prompt, goto)", "f7b")), ("value", ("sizes", "1.4 GB")),
     ("count", ("file / folder counts", "7,753")), ("date", ("dates", "2026-12-06")),
+    ("rating", ("review ratings", "*5 *K *D")),
     ("head", ("headings, column titles", "Size  Files  Name")), ("bar", ("share bars in ls / top", "██████░░░░")),
     ("dee", ("Dee, prompt folder", "(◕‿◕)")), ("eyes", ("Dee's eyes", "◕‿◕")), ("meta", ("notes, file lists, times", "List: actions.log")),
     ("explain", ("words in hints, usage lines and help", "goes to its folder")),
@@ -8086,6 +8091,179 @@ def limit_words(spec):
     return "%s in the list's own order" % head
 
 
+# ---------- 1.16.2: review ratings (Chokepoint Labs) ----------
+# A rating sits next to a file or folder in dsize's own data folder, never in the file itself: review.gz, gzip
+# text, one line per item, grouped by drive so each path is stored once and short:
+#     dsize-review 1
+#     @C:\
+#     3<TAB>Users\me\Videos\a.mp4<TAB>123456<TAB>1702000000<TAB>9f2c4e1a0b3d5c7e
+#     D<TAB>Users\me\Old stuff<TAB>9912<TAB>1702000000<TAB>/14
+# fields: rating (0-5, K, D), path below the drive, size, modified time, and the fingerprint: the first 16 hex
+# digits of quick_hash (files; empty when it could not be read, e.g. an online-only cloud file) or '/' and the
+# file count (folders). The fingerprint is how a rating finds its file again after it moved outside dsize.
+RATINGS = ("5", "4", "3", "2", "1", "0", "K", "D")          # also the order lists and the status use
+RATING_SAY = {"5": "must keep", "0": "worst, no reason to keep", "K": "keep", "D": "delete"}
+RATING_WORDS = {"KEEP": "K", "DEL": "D", "DELETE": "D"}
+RATING_TOKEN = re.compile(r"^\*[0-5kd]$", re.I)
+REVIEW_FILE = "review.gz"
+
+
+def norm_rating(word):
+    """'*3', '3', 'k', '*D', 'keep' -> '3' / 'K' / 'D'; anything else -> None."""
+    w = (word or "").strip().lstrip("*").upper()
+    return w if w in RATINGS else RATING_WORDS.get(w)
+
+
+def _rv_key(p):
+    return os.path.normcase(os.path.normpath(disp(p))).rstrip("\\/")
+
+
+def _rv_split(p):
+    """'C:\\Users\\a.mp4' -> ('C:\\', 'Users\\a.mp4'); '/home/a' -> ('/', 'home/a'); UNC keeps \\\\server\\share\\."""
+    p = os.path.normpath(disp(p))
+    drive, rest = os.path.splitdrive(p)
+    return (drive.rstrip("\\/") + os.sep if drive else os.sep), rest.strip("\\/")
+
+
+class ReviewStore(object):
+    """The ratings, loaded from review.gz (again only when the file changed on disk, e.g. by another dsize window)."""
+
+    def __init__(self, fn):
+        self.fn = fn
+        self.items = collections.OrderedDict()     # _rv_key(path) -> entry dict
+        self.stamp = None
+        self.checked = 0.0
+
+    def load(self, force=False):
+        now = time.time()
+        if not force and now - self.checked < 1.0:
+            return self
+        self.checked = now
+        try:
+            st = os.stat(self.fn)
+        except OSError:
+            if self.stamp is not None:
+                self.items, self.stamp = collections.OrderedDict(), None
+            return self
+        if not force and self.stamp == (st.st_mtime, st.st_size):
+            return self
+        import gzip
+        items = collections.OrderedDict()
+        try:
+            with gzip.open(self.fn, "rt", encoding="utf-8", newline="\n") as f:
+                anchor = ""
+                for line in f:
+                    line = line.rstrip("\n")
+                    if not line or line.startswith("dsize-review"):
+                        continue
+                    if line.startswith("@"):
+                        anchor = line[1:]
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) < 5 or parts[0] not in RATINGS:
+                        continue
+                    p = anchor + parts[1]
+                    fp = parts[4]
+                    e = {"path": p, "r": parts[0], "size": int(parts[2] or 0), "mtime": int(parts[3] or 0),
+                         "type": "folder" if fp.startswith("/") else "file"}
+                    if e["type"] == "folder":
+                        e["files"] = int(fp[1:] or 0)
+                    else:
+                        e["fp"] = fp
+                    items[_rv_key(p)] = e
+        except (OSError, ValueError, EOFError):
+            pass                     # a damaged file: keep what could be read (the next save writes it clean)
+        self.items, self.stamp = items, (st.st_mtime, st.st_size)
+        return self
+
+    def save(self):
+        import gzip
+        groups = collections.OrderedDict()
+        for e in sorted(self.items.values(), key=lambda e: e["path"].lower()):
+            a, rel = _rv_split(e["path"])
+            groups.setdefault(a, []).append((rel, e))
+        lines = ["dsize-review 1"]
+        for a, rows in groups.items():
+            lines.append("@" + a)
+            for rel, e in rows:
+                fp = "/%d" % e.get("files", 0) if e["type"] == "folder" else e.get("fp", "")
+                lines.append("%s\t%s\t%d\t%d\t%s" % (e["r"], rel, e.get("size") or 0, int(e.get("mtime") or 0), fp))
+        data = ("\n".join(lines) + "\n").encode("utf-8")
+        os.makedirs(os.path.dirname(self.fn), exist_ok=True)
+        tmp = self.fn + ".tmp"
+        with open(tmp, "wb") as raw:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=9, mtime=0) as f:
+                f.write(data)
+        os.replace(tmp, self.fn)
+        st = os.stat(self.fn)
+        self.stamp, self.checked = (st.st_mtime, st.st_size), time.time()
+
+    def size_on_disk(self):
+        try:
+            return os.path.getsize(self.fn)
+        except OSError:
+            return 0
+
+    def rating(self, p):
+        e = self.items.get(_rv_key(p))
+        return e["r"] if e else None
+
+    def get(self, p):
+        return self.items.get(_rv_key(p))
+
+    def put(self, e):
+        self.items[_rv_key(e["path"])] = e
+
+    def forget(self, p):
+        return self.items.pop(_rv_key(p), None)
+
+    def follow(self, old, new):
+        """Something moved/renamed from old to new: ratings at or under old move along. Returns how many."""
+        o = _rv_key(old)
+        moved = []
+        for k, e in list(self.items.items()):
+            if k == o or k.startswith(o + os.sep):
+                rest = os.path.normpath(disp(e["path"]))[len(o):].lstrip("\\/")
+                del self.items[k]
+                e["path"] = os.path.join(new, rest) if rest else new
+                moved.append(e)
+        for e in moved:
+            self.put(e)
+        return len(moved)
+
+    def drop(self, paths):
+        """Items deleted through dsize: their ratings (and any under a deleted folder) go. Returns how many."""
+        keys = [_rv_key(p) for p in paths]
+        gone = [k for k in self.items if any(k == d or k.startswith(d + os.sep) for d in keys)]
+        for k in gone:
+            del self.items[k]
+        return len(gone)
+
+
+_REVIEW_STORES = {}
+
+
+def review_store():
+    """The ratings of this data folder (one store per data folder, loaded again when the file changed)."""
+    fn = os.path.join(data_dir(), REVIEW_FILE)
+    s = _REVIEW_STORES.get(fn)
+    if s is None:
+        s = _REVIEW_STORES[fn] = ReviewStore(fn)
+    return s.load()
+
+
+def file_fingerprint(p, st=None):
+    """First 16 hex digits of quick_hash, or '' for files that can't or shouldn't be read (online-only cloud
+    files would be downloaded by reading them)."""
+    try:
+        st = st or os.stat(lp(p))
+        if getattr(st, "st_file_attributes", 0) & CLOUD_ATTRS:
+            return ""
+        return quick_hash(p, st.st_size)[:16]
+    except OSError:
+        return ""
+
+
 class _Quiet(object):
     """sys.stdout while a limited command runs: its list is kept back (dsize prints the limited one instead),
     but progress lines (\\r, cursor moves, side threads) still reach the screen."""
@@ -8170,6 +8348,11 @@ class Browser(cmd.Cmd):
         if not hasattr(self, "view"):
             self.view = "ls"          # 1.12: what cd/up/numbers show afterwards: "ls" or "tree"
         self.set_prompt()
+        try:                          # 1.16.2: rated items that moved inside this scan get their rating back
+            if review_store().items:
+                self._rv_fix(quiet=True)
+        except Exception:
+            pass
 
     def _show_new(self):
         print()
@@ -8944,11 +9127,11 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         for ln in head[:1] if len(head) > 2 else head:
             print(ln)
         any_folder = any(r[0] == "folder" for r in picked)
-        print("%s  #   %-10s %-10s  %s%s%s" % (C["b"], "Size", "Date", "%10s  " % "Files" if any_folder else "",
+        print("%s  #   %s%-10s %-10s  %s%s%s" % (C["b"], self._rvh(), "Size", "Date", "%10s  " % "Files" if any_folder else "",
                                                "Path", C["x"]))
         for i, r in enumerate(picked, 1):
             cnt = T.count(files_of(r), 10) + "  " if any_folder else ""
-            print("%s  %s %s  %s%s%s" % (T.num(i, 4), T.size(hs(r[1] or 0)), T.date(fd(r[2], "-"), -10), cnt, r[3],
+            print("%s  %s %s  %s%s%s" % (self._rn(i, r[3], 4), T.size(hs(r[1] or 0)), T.date(fd(r[2], "-"), -10), cnt, r[3],
                                          (os.sep if r[0] == "folder" and not r[3].endswith(os.sep) else "")))
         cut = len(rows) - len(picked)
         print(T.c("meta", "  showing %s of %s %s %s%s" % (
@@ -9171,11 +9354,13 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         ("name", ("name", False)), ("n", ("name", False)), ("path", ("path", False)), ("p", ("path", False)),
         ("ext", ("ext", False)), ("type", ("type", False)), ("e", ("ext", False)),
         ("files", ("files", True)), ("count", ("files", True)), ("f", ("files", True)),
+        ("rating", ("rating", False)), ("stars", ("rating", False)), ("r", ("rating", False)),
     ])
     SORT_SAY = {"size": ("smallest first", "biggest first"), "date": ("oldest first", "newest first"),
                 "name": ("name A-Z", "name Z-A"), "path": ("path A-Z", "path Z-A"),
                 "ext": ("extension A-Z", "extension Z-A"), "type": ("folders first", "files first"),
-                "files": ("fewest files first", "most files first")}      # (ascending, descending)
+                "files": ("fewest files first", "most files first"),
+                "rating": ("best rated first (*5 ... *0, *K, *D, not rated)", "not rated first, then *D, *K, *0 ... *5")}
 
     def _row_files(self, r):
         if r[0] != "folder":
@@ -9188,16 +9373,18 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         return {"size": lambda r: r[1] or 0, "date": lambda r: r[2] or 0, "name": name,
                 "path": lambda r: r[3].lower(), "files": self._row_files,
                 "ext": lambda r: ("" if r[0] == "folder" else os.path.splitext(r[3])[1].lower(), name(r)),
-                "type": lambda r: (0 if r[0] == "folder" else 1, name(r))}[key]
+                "type": lambda r: (0 if r[0] == "folder" else 1, name(r)),
+                "rating": lambda r: (RATINGS.index(review_store().rating(r[3]) or "x") if review_store().rating(r[3])
+                                     else len(RATINGS), name(r))}[key]
 
     def _rows_table(self, rows, nums):
         """One numbered table (size, date, files for folders, path) - shared by sort and lookup."""
         any_folder = any(r[0] == "folder" for r in rows)
-        print("%s  #   %-10s %-10s  %s%s%s" % (C["b"], "Size", "Date", "%10s  " % "Files" if any_folder else "",
+        print("%s  #   %s%-10s %-10s  %s%s%s" % (C["b"], self._rvh(), "Size", "Date", "%10s  " % "Files" if any_folder else "",
                                                "Path", C["x"]))
         for i, r in zip(nums, rows):
             cnt = T.count(self._row_files(r), 10) + "  " if any_folder else ""
-            print("%s  %s %s  %s%s%s" % (T.num(i, 4), T.size(hs(r[1] or 0)), T.date(fd(r[2], "-"), -10), cnt, r[3],
+            print("%s  %s %s  %s%s%s" % (self._rn(i, r[3], 4), T.size(hs(r[1] or 0)), T.date(fd(r[2], "-"), -10), cnt, r[3],
                                          (os.sep if r[0] == "folder" and not r[3].endswith(os.sep) else "")))
 
     def do_sort(self, arg):
@@ -9205,6 +9392,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
                  sort size   biggest first      sort date   newest first     sort age    oldest first
                  sort name   A-Z                sort ext    by extension     sort path   A-Z by full path
                  sort type   folders first      sort files  most files first (folder lists)
+                 sort rating best rated first (*5 down to *0, then *K, *D, then not rated; 1.16.2)
                  asc / desc (or rev) turns the order round:  sort size asc   sort name desc
                  Works on any numbered list (ls, ls files deep, top, find, scour, mem, media, bin ...). The rows
                  are numbered again in the new order, so  open 1  is the new first row; nothing is read from disk.
@@ -9217,7 +9405,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         words = [w for w in all_words if w not in flips]
         if len(words) != 1 or words[0] not in self.SORT_KEYS or len(flip) > 1:
             print(T.hint("Use:  sort size | sort date | sort age | sort name | sort path | sort ext | sort type"
-                         " | sort files   (add asc or desc)"))
+                         " | sort files | sort rating   (add asc or desc)"))
             return
         key, reverse = self.SORT_KEYS[words[0]]
         if flip:
@@ -9237,7 +9425,8 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
             gk = {"size": lambda g: g["size"] * (len(g["files"]) - 1), "date": lambda g: max(f[2] for f in g["files"]),
                   "files": lambda g: len(g["files"]), "name": lambda g: os.path.basename(g["files"][0][0]).lower(),
                   "path": lambda g: g["files"][0][0].lower(),
-                  "ext": lambda g: os.path.splitext(g["files"][0][0])[1].lower(), "type": lambda g: 0}[key]
+                  "ext": lambda g: os.path.splitext(g["files"][0][0])[1].lower(), "type": lambda g: 0,
+                  "rating": lambda g: 0}[key]
             d["groups"].sort(key=gk, reverse=reverse)
             print(T.c("meta", "Groups sorted: %s" % say))
             self._dupes_print()
@@ -9544,11 +9733,11 @@ ls files deep [n] [name|new|old] [system]   1.14.3: every file in this folder AN
         kids = sorted(self.cur.children.values(), key=lambda k: k.size, reverse=True)
         self._set_nav(kids[:n], 'ls %s' % self.cur.path(), [('folder', k.size, k.newest, k.path()) for k in kids[:n]])
         total = self.cur.size or 1
-        print("%s  #   %-10s %6s  %-20s %10s  %-10s  %s%s" % (C["b"], "Size", "%", "", "Files", "Newest", "Name", C["x"]))
+        print("%s  #   %s%-10s %6s  %-20s %10s  %-10s  %s%s" % (C["b"], self._rvh(), "Size", "%", "", "Files", "Newest", "Name", C["x"]))
         for i, k in enumerate(self.last_list, 1):
             frac = k.size / float(total)
             col = C["r"] if frac > 0.25 else C["y"] if frac > 0.05 else ""
-            print("%s  %s %s%5.1f%%  %s %s  %s  %s%s%s" % (T.num(i), T.size(hs(k.size)), col, frac * 100, bar(frac, col=col),
+            print("%s  %s %s%5.1f%%  %s %s  %s  %s%s%s" % (self._rn(i, k.path()), T.size(hs(k.size)), col, frac * 100, bar(frac, col=col),
                                                          T.count(k.files, 10), T.date(fd(k.newest, "-"), -10), col,
                                                          k.name, C["x"]))
         if self.cur.own:
@@ -9641,7 +9830,7 @@ ls files deep [n] [name|new|old] [system]   1.14.3: every file in this folder AN
                 print("  No files directly here.")
         for i, (sz, mt, p, online) in enumerate(rows[:n], 1):
             name = p[base:] if deep else os.path.basename(p)
-            print("%s  %s %s  %s%s" % (T.num(i, 4), T.size(hs(sz)), T.date(fd(mt)), name,
+            print("%s  %s %s  %s%s" % (self._rn(i, p, 4), T.size(hs(sz)), T.date(fd(mt)), name,
                                           "  %s(online-only, not on this PC)%s" % (C["d"], C["x"]) if online else ""))
         if len(rows) > n:
             print(T.hint("  ... %d more (ls files %sall, limit, or print saves the whole list)"
@@ -9865,6 +10054,7 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
         ("value", "1.4 GB", "sizes", "every size column"),
         ("count", "7,753", "file and folder counts", "how many files a folder holds"),
         ("date", "2026-12-06", "dates", "newest file / last changed"),
+        ("rating", "*5", "review ratings", "your own ratings, after the row number: rate 3 5, review *D"),
     )
 
     def do_colours(self, arg):
@@ -10156,7 +10346,7 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
                 print("      %s%s" % (T.c("dee", pre), T.c("meta", "%s %s" % (ell, what) if hidden > 0 else what)))
                 continue
             num += 1
-            print("%s  %s%s  %s" % (T.num(num, 4), T.c("dee", pre), fit(text[len(pre):], max(10, width - len(pre))).ljust(
+            print("%s  %s%s  %s" % (self._rn(num, k.path(), 4), T.c("dee", pre), fit(text[len(pre):], max(10, width - len(pre))).ljust(
                 width - len(pre)), T.c("value", "%10s" % hs(k.size))))
         if own_line:
             pre = T.g("elbow") + " "
@@ -10205,7 +10395,7 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
         if not rows:
             print("No files >= %s here (change with --min on startup)." % hs(self.sc.min_bytes))
         for i, (sz, mt, p) in enumerate(rows, 1):
-            print("%s  %s %s  %s" % (T.num(i), T.size(hs(sz)), T.date(fd(mt)), p))
+            print("%s  %s %s  %s" % (self._rn(i, p), T.size(hs(sz)), T.date(fd(mt)), p))
 
     def do_old(self, arg):
         """old [age] [n] [system]   largest files not modified for that long under current folder (default 2 years)
@@ -10234,7 +10424,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                                                                      hs(sum(b[0] for b in old)), C["x"]))
         self._say_skipped(skipped)
         for i, (sz, mt, p) in enumerate(rows, 1):
-            print("%s  %s %s  %s" % (T.num(i), T.size(hs(sz)), T.date(fd(mt)), p))
+            print("%s  %s %s  %s" % (self._rn(i, p), T.size(hs(sz)), T.date(fd(mt)), p))
 
     def do_find(self, arg):
         """find <pattern>   search big files by wildcard, e.g. find *.iso   find *setup*"""
@@ -10248,7 +10438,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if len(rows) > 50:
             print('  (showing 50 - use print to save all %d, or move/delete work on all of them)' % len(rows))
         for i, (sz, mt, p) in enumerate(rows[:50], 1):
-            print("%s  %s %s  %s" % (T.num(i), T.size(hs(sz)), T.date(fd(mt)), p))
+            print("%s  %s %s  %s" % (self._rn(i, p), T.size(hs(sz)), T.date(fd(mt)), p))
 
     def do_ext(self, arg):
         """ext [n]      space by file type across the whole scan (default 25)"""
@@ -10310,7 +10500,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         rows = []
         for i, (sz, rel, why, n) in enumerate(found, 1):
             rows.append(("folder", sz, n.newest, n.path()))
-            print("%s  %s %-60s %s%s%s" % (T.num(i), T.size(hs(sz)), rel, C["d"], why, C["x"]))
+            print("%s  %s %-60s %s%s%s" % (self._rn(i, n.path()), T.size(hs(sz)), rel, C["d"], why, C["x"]))
         self.remember("hogs in %s" % self.top_node.path(), rows)
         if found:
             print(T.hint("  show <#> opens Explorer there. Follow the advice next to each one before deleting anything."))
@@ -11408,7 +11598,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("  Nothing ticked. Change [ ] to [x] on the lines you want, save the file, then run ticked again.")
             return
         for i, (t, sz, mt, p) in enumerate(rows, 1):
-            print("%s  %s %-6s %s" % (T.num(i), T.size(hs(sz)), t, p))
+            print("%s  %s %-6s %s" % (self._rn(i, p), T.size(hs(sz)), t, p))
         self.remember("ticked %s" % os.path.basename(fn), rows)
         print(T.hint("Now: delete all  (Recycle Bin)   or   move all  (holding folder)"))
 
@@ -11427,6 +11617,20 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             if rows is None:
                 return None
             self.pick_desc, self.pick_mem = self.MEM_DESC, True
+            return rows
+        rv = self._rv_word(arg)
+        if rv is not None:           # 1.16.2: "delete review *D here", "move review *0 to D:\Old"
+            got = self._rv_rows(rv)
+            if got is None:
+                return None
+            rows, missing = got
+            if missing:
+                print("  %s %d rated item%s left out: not where %s were (review missing)" % (
+                    T.mark("warn"), len(missing), "" if len(missing) == 1 else "s", "it" if len(missing) == 1 else "they"))
+            if not rows:
+                print("No rated items match  review %s." % rv.strip())
+                return None
+            self.pick_desc = "review %s" % rv.strip()
             return rows
         desc, rows = self.last_rows
         if (desc or "").startswith(self.BIN_DESC):
@@ -11558,7 +11762,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             size = hs(sz)
             if t == "folder" and sz == 0:
                 size = "empty"            # 1.12.1: an empty folder says so (it was "0 B")
-            print("  %s  %s %-6s %s%s" % (T.num(i), T.size(size), t, p, tag))
+            print("  %s  %s %-6s %s%s" % (self._rn(i, p), T.size(size), t, p, tag))
         if bad:
             print("%sLeft out for safety (%d):%s" % (C["y"], len(bad), C["x"]))
             for p, why in bad:
@@ -11701,6 +11905,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 gone.append(p)
                 print("  %sdone%s   %s" % (C["g"], C["x"], p))
                 self._forget(p, action, sz)
+        rv = self._rv_drop(gone)
+        if rv:
+            print("  %d review rating%s removed with %s." % (rv, "" if rv == 1 else "s", "it" if len(gone) == 1 else "them"))
         if gone and getattr(self, "pick_mem", False):
             n = self._mem_drop(gone)
             if n:
@@ -11816,6 +12023,20 @@ move <#s|all>    no folder: to a holding folder <drive>\\_dsize_moved\\<date_tim
         text = arg.strip()
         if not text:
             return "", None
+        if self._rv_word(text) is not None:      # 1.16.2: review [*D ...] [here] [files|folders] [to] <folder>
+            toks = re.findall(r'"[^"]*"|\S+', text)
+            n = 1
+            while n < len(toks) and (norm_rating(toks[n]) and (toks[n].startswith("*") or len(toks[n]) == 1)
+                                     or toks[n].lower() in ("all", "everywhere", "files", "folders", "file", "folder",
+                                                            "here")):
+                n += 1
+            rest = text
+            for t in toks[:n]:
+                rest = rest[rest.index(t) + len(t):]
+            rest = rest.strip()
+            if rest.lower().startswith("to "):
+                rest = rest[3:].strip()
+            return " ".join(toks[:n]), rest or None
         low = " %s " % text.lower()
         i = low.find(" to ")
         while i >= 0:                            # 'to' counts only right after the selection (not "D:\\Back to school")
@@ -11906,7 +12127,7 @@ copy <#s>        no folder: remember them for  paste  (go to another folder, typ
             print("%d item%s marked to %s (%s):" % (len(rows), "" if len(rows) == 1 else "s",
                                                    "move" if m == "cut" else "copy", hs(sum(r[1] for r in rows))))
             for i, r in enumerate(rows, 1):
-                print("  %s  %s %s" % (T.num(i), T.size(hs(r[1])), r[3]))
+                print("  %s  %s %s" % (self._rn(i, r[3]), T.size(hs(r[1])), r[3]))
             print(T.hint("paste  puts them in the folder you are in | paste <folder> | %s clear" % mode))
             return
         if arg.strip().lower() == "clear":
@@ -12053,7 +12274,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         self.remember("last: %s" % self.last_desc, rows)
         print("%s%s from the last %s:%s" % (C["b"], T.count(len(rows)), self.last_desc, C["x"]))
         for i, (t, sz, mt, p) in enumerate(rows[:self._cap(200)], 1):
-            print("  %s  %s %s  %s%s" % (T.num(i), T.size(hs(sz)), T.date(fd(mt)), p, os.sep if t == "folder" else ""))
+            print("  %s  %s %s  %s%s" % (self._rn(i, p), T.size(hs(sz)), T.date(fd(mt)), p, os.sep if t == "folder" else ""))
         if len(rows) > 200:
             print("  " + T.c("meta", "... and %d more" % (len(rows) - 200)))
         if self.last_gone:
@@ -12103,6 +12324,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             try:
                 os.makedirs(lp(os.path.dirname(p)), exist_ok=True)
                 shutil.move(lp(src), lp(p))
+                self._rv_follow(src, p)
                 log_action("restore", sz, p, "ok")
                 print("  %sdone%s   %s" % (C["g"], C["x"], p))
             except (OSError, shutil.Error) as ex:
@@ -12188,7 +12410,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         for i, (sz, mt, p) in enumerate(shown, 1):
             k = media_kind(p)
             col = C["c"] if k == "video" else C["g"] if k == "audio" else C["y"]
-            print("%s  %s%-5s%s %s %s  %s" % (T.num(i, 4), col, k, C["x"], T.size(hs(sz)), T.date(fd(mt)), p))
+            print("%s  %s%-5s%s %s %s  %s" % (self._rn(i, p, 4), col, k, C["x"], T.size(hs(sz)), T.date(fd(mt)), p))
             if details or mfilters:
                 print("        %s%s%s" % (C["d"], meta_summary(self._meta_for(p)), C["x"]))
         if len(rows) > n:
@@ -12404,7 +12626,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         print("%s%d identical cop%s (%s could be freed):%s" % (C["b"], len(rows), "y" if len(rows) == 1 else "ies",
                                                             hs(size * len(rows)), C["x"]))
         for i, (tt, sz, mt, p) in enumerate(rows, 1):
-            print("%s  %s %s  %s" % (T.num(i, 4), T.size(hs(sz)), T.date(fd(mt)), p))
+            print("%s  %s %s  %s" % (self._rn(i, p, 4), T.size(hs(sz)), T.date(fd(mt)), p))
         print(T.hint("The source is not in this list. Next: show 1 | open 1 | print | move 1 | delete 1"))
         self.remember("match %s" % os.path.basename(src), rows)
 
@@ -12420,6 +12642,492 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         return arg.strip(), default
 
     # memory basket
+    # --- 1.16.2: review ratings (Chokepoint Labs): kept in review.gz, never in the files ---
+    def _rn(self, i, p, width=3):
+        """A list row number with the item's rating badge after it (*3, *K, *D; blank when not rated). While
+        nothing is rated at all the lists look exactly as before."""
+        s = review_store()
+        if not s.items:
+            return T.num(i, width)
+        r = s.rating(p) if p else None
+        return T.num(i, width) + " " + (T.c("rating", "*" + r) if r else "  ")
+
+    @staticmethod
+    def _rvh():
+        """Header padding for the rating column (empty while nothing is rated)."""
+        return "   " if review_store().items else ""
+
+    @staticmethod
+    def _rv_word(text):
+        """'review *D here' -> '*D here', 'review' -> '' (every rated item), anything else -> None."""
+        w = (text or "").strip().split(None, 1)
+        if w and w[0].lower() in ("review", "rated"):
+            return w[1] if len(w) > 1 else ""
+        return None
+
+    def _rv_filter(self, text):
+        """'*D *0 here files' -> (ratings wanted or None = all, folder scope or None, 'file'/'folder'/None, unknown)."""
+        want, scope, kind, left = set(), None, None, []
+        for w in text.split():
+            lw = w.lower()
+            r = norm_rating(w) if (w.startswith("*") or len(w) == 1 or lw in ("keep", "delete")) else None
+            if r:
+                want.add(r)
+            elif lw in ("here", "."):
+                scope = self.cur.path()
+            elif lw in ("all", "everywhere"):
+                pass
+            elif lw in ("files", "file"):
+                kind = "file"
+            elif lw in ("folders", "folder"):
+                kind = "folder"
+            else:
+                left.append(w)
+        return (want or None), scope, kind, left
+
+    def _rv_live(self, e):
+        """A rated entry as a list row (type, size, mtime, path) with today's size and date, or None if it is not
+        there any more (or a file is now a folder, or the other way round)."""
+        try:
+            st = os.stat(lp(e["path"]))
+        except OSError:
+            return None
+        isdir = stat.S_ISDIR(st.st_mode)
+        if isdir != (e["type"] == "folder"):
+            return None
+        if not isdir:
+            return ("file", st.st_size, st.st_mtime, e["path"])
+        node = find_node(self.top_node, e["path"])
+        if node is not None:
+            return ("folder", node.size, node.newest, e["path"])
+        return ("folder", e.get("size", 0), None, e["path"])
+
+    def _rv_rows(self, text, quiet=False):
+        """(rows of the matching rated items that are there now, matching entries that are missing), or None after
+        a message."""
+        want, scope, kind, left = self._rv_filter(text)
+        if left:
+            print(T.hint("Not understood: %s. Use e.g.  review *D | review *0 *1 here | review all | review folders"
+                         % " ".join(left)))
+            return None
+        s = review_store()
+        if not s.items:
+            print(T.hint("Nothing is rated yet. Rate items from any list:  rate 3 5 | rate 1-4 d | rate 2 k   (help rate)"))
+            return None
+        order = dict((r, i) for i, r in enumerate(RATINGS))
+        rows, missing = [], []
+        for e in sorted(s.items.values(), key=lambda e: (order[e["r"]], e["path"].lower())):
+            if (want and e["r"] not in want) or (kind and e["type"] != kind) or (scope and not inside(e["path"], scope)):
+                continue
+            row = self._rv_live(e)
+            if row is None:
+                missing.append(e)
+            else:
+                rows.append(row)
+        return rows, missing
+
+    def _rv_targets(self, sel):
+        """What to rate: numbers from the list on screen, all, mem [..], review [..], last, here, or a path."""
+        low = sel.strip().lower()
+        if low in ("here", "."):
+            sel = self.cur.path()
+        elif self._mem_word(sel) is not None or self._rv_word(sel) is not None or low == "last" or \
+                all(self.SEL_TOKEN.match(t) for t in sel.split()):
+            try:
+                return self._pick(sel, "rate")
+            except ValueError as ex:
+                print("%s (the list on screen has %d items)." % (str(ex).capitalize(), len(self.last_rows[1])))
+                return None
+        p = self._abs_path(sel)
+        try:
+            st = os.stat(lp(p))
+        except OSError:
+            print("%s is not there." % p)
+            return None
+        isdir = stat.S_ISDIR(st.st_mode)
+        return [("folder" if isdir else "file", 0 if isdir else st.st_size, st.st_mtime, p)]
+
+    def do_rate(self, arg):
+        r"""rate <#s|all|mem [#s|@word]|here|path> <0-5|k|d|->   give items a review rating (1.16.2)
+                 rate 3 5        item 3 of the list on screen gets *5 (must keep)
+                 rate 1-4,9 d    *D (delete)     rate 2 k   *K (keep)     rate 7 0   *0 (worst, no reason to keep)
+                 rate mem @trip 4 | rate here k (the folder you are in) | rate "D:\Photos\a.jpg" 3
+                 rate 3 -        take the rating off again (also  rate 3 clear)
+                 The rating comes last; the star is optional (rate 3 *5 works too). One rating per item: a new one
+                 replaces the old one. Folders can be rated too (the folder itself, not the files inside it).
+                 Ratings are kept in review.gz in dsize's data folder, never in the files themselves, and show
+                 after the row number in every list, e.g.   12 *5   1.4 GB ...
+                 See also:  review (status and lists) | delete review *D here (act on them)"""
+        text = arg.strip()
+        words = re.findall(r'"[^"]*"|\S+', text)
+        if len(words) < 2:
+            print(T.hint("Use:  rate <#s> <0-5|k|d>   e.g.  rate 3 5 | rate 1-4 d | rate mem k | rate 3 -   (help rate)"))
+            return
+        last = words[-1]
+        clear = last.lower() in ("-", "clear", "none", "off", "x", "unrate")
+        r = None if clear else norm_rating(last)
+        if not clear and r is None:
+            print(T.hint("The rating comes last: 0-5, k (keep), d (delete) or - (take it off), e.g.  rate 3 5 | rate 1-4 d"))
+            return
+        sel = text[:text.rfind(last)].strip()
+        rows = self._rv_targets(sel)
+        if not rows:
+            return
+        s = review_store()
+        done, notes = [], []
+        job = Job("fingerprinting", total=len(rows)).start() if len(rows) > 50 and not clear else None
+        try:
+            for n, (t, sz, mt, p) in enumerate(rows, 1):
+                if job:
+                    job.set(n, os.path.basename(p))
+                old = s.rating(p)
+                if clear:
+                    if old:
+                        s.forget(p)
+                        done.append((p, old))
+                    continue
+                if "\t" in p or "\n" in p:
+                    notes.append("%s: dsize can't keep a rating for a name with a tab or line break in it" % p)
+                    continue
+                try:
+                    st = os.stat(lp(p))
+                except OSError:
+                    notes.append("%s is not there any more" % p)
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    node = find_node(self.top_node, p)
+                    e = {"path": p, "r": r, "type": "folder", "mtime": int(st.st_mtime),
+                         "size": node.size if node is not None else (sz or 0),
+                         "files": node.files if node is not None else 0}
+                else:
+                    prev = s.get(p)
+                    same = prev and prev.get("fp") and prev.get("size") == st.st_size and \
+                        int(prev.get("mtime") or 0) == int(st.st_mtime)
+                    e = {"path": p, "r": r, "type": "file", "size": st.st_size, "mtime": int(st.st_mtime),
+                         "fp": prev["fp"] if same else file_fingerprint(p, st)}
+                s.put(e)
+                done.append((p, old))
+        except KeyboardInterrupt:
+            notes.append("stopped with Ctrl+C - the items before that are rated")
+        finally:
+            if job:
+                job.close()
+        if done:
+            s.save()
+        if clear:
+            print("%s rating%s taken off." % (T.count(len(done)), "" if len(done) == 1 else "s") if done else
+                  "None of those items had a rating.")
+        else:
+            say = RATING_SAY.get(r)
+            print("%s %s item%s rated %s%s." % (T.mark("done"), T.count(len(done)), "" if len(done) == 1 else "s",
+                                               T.c("rating", "*" + r), " (%s)" % say if say else ""))
+        if len(done) <= 10:
+            for p, old in done:
+                was = "" if clear or not old or old == r else T.c("meta", "  (was *%s)" % old)
+                print("  %s  %s%s" % (T.c("rating", "*" + (old if clear else r)), p, was))
+        for line in notes:
+            print("  %s %s" % (T.mark("warn"), line))
+        if done and not clear:
+            print(T.hint("Next: review *%s | review (status) | rate <#s> - takes a rating off" % r))
+
+    def do_review(self, arg):
+        r"""review [*0-*5|*K|*D ...] [here] [files|folders]   your rated items as one numbered list (1.16.2)
+                 review          status: how many items have each rating, how many here, missing, file size
+                 review *D       every item rated *D, on every drive        review *0 *1   both ratings
+                 review *D here  only this folder and the folders inside it  review all   everything rated
+                 review here     everything rated in this folder and below   review files | review folders
+                 The list works like any numbered list: delete all | move 1-5 D:\Old | copy all E:\Best
+                 | collect all to <folder> | open 2 | show 2 | rate 3 k | sort name | print
+                 In one line:  delete review *D here | move review *0 to D:\Old | copy review *5 to E:\Best
+                 (the same list, checks and typed confirmation as always)
+                 review fix      look for rated items moved or renamed outside dsize (name, size and fingerprint
+                                 in the open scan; files also by content) and point their ratings there
+                 review missing  rated items that are not where they were (numbered)
+                 review forget missing | review forget <#s>   drop the ratings of missing items (asks first)
+                 Moving or renaming with dsize takes the rating along; deleting with dsize removes it. When a scan
+                 opens, rated files that moved inside it are looked for by name, size and fingerprint."""
+        words = arg.split()
+        sub = words[0].lower() if words else ""
+        if not words or sub in ("status", "info"):
+            return self._rv_status()
+        if sub in ("fix", "heal", "relink"):
+            return self._rv_fix()
+        if sub in ("missing", "lost"):
+            return self._rv_missing()
+        if sub in ("forget", "drop"):
+            return self._rv_forget(" ".join(words[1:]))
+        got = self._rv_rows(arg)
+        if got is None:
+            return
+        rows, missing = got
+        desc = "review %s" % " ".join(words)
+        if not rows:
+            print("No rated items match  %s%s." % (desc, "" if not missing else
+                                                    " that are still there (%d not found where they were)" % len(missing)))
+            if missing:
+                print(T.hint("review missing lists them | review fix looks for them"))
+            return
+        shown = rows[:self._cap(200)]
+        print("%s  #   %s%-10s %-10s  %s%s" % (C["b"], self._rvh(), "Size", "Date", "Path", C["x"]))
+        for i, (t, sz, mt, p) in enumerate(shown, 1):
+            print("%s  %s %s  %s%s" % (self._rn(i, p, 4), T.size(hs(sz or 0)), T.date(fd(mt, "-"), -10), p,
+                                       os.sep if t == "folder" and not p.endswith(os.sep) else ""))
+        if len(rows) > len(shown):
+            print(T.c("meta", "  ... %s more (print saves all; delete all / move all act on every one)"
+                      % "{:,}".format(len(rows) - len(shown))))
+        print("%s%s item%s, %s%s" % (C["b"], "{:,}".format(len(rows)), "" if len(rows) == 1 else "s",
+                                     hs(sum(r[1] or 0 for r in rows)), C["x"]))
+        if missing:
+            print("  %s %d more rated item%s not found where %s were: review missing | review fix"
+                  % (T.mark("warn"), len(missing), "" if len(missing) == 1 else "s", "it" if len(missing) == 1 else "they"))
+        self.remember(desc, rows)
+        print(T.hint("Next: delete all | move 1-3 D:\\Old | copy all E:\\Best | open 1 | show 1 | rate 2 k | print"))
+
+    def _rv_status(self):
+        s = review_store()
+        where = os.path.join(data_dir(), REVIEW_FILE)
+        if not s.items:
+            print("Nothing is rated yet. Ratings are kept in %s, never in the files." % where)
+            print(T.hint("Rate items from any list:  rate 3 5 | rate 1-4 d | rate 2 k | rate mem @trip 4   (help rate)"))
+            return
+        nfold = sum(1 for e in s.items.values() if e["type"] == "folder")
+        nfile = len(s.items) - nfold
+        parts = [("%s file%s" % ("{:,}".format(nfile), "" if nfile == 1 else "s")) if nfile else "",
+                 ("%s folder%s" % ("{:,}".format(nfold), "" if nfold == 1 else "s")) if nfold else ""]
+        print("%sReview ratings: %s item%s (%s)%s" % (C["b"], "{:,}".format(len(s.items)), "" if len(s.items) == 1 else "s",
+                                                     ", ".join(x for x in parts if x), C["x"]))
+        here, missing = 0, 0
+        counts = collections.Counter()
+        sizes = collections.Counter()
+        for e in s.items.values():
+            counts[e["r"]] += 1
+            sizes[e["r"]] += e.get("size") or 0
+            if inside(e["path"], self.cur.path()):
+                here += 1
+            if not os.path.exists(lp(e["path"])):
+                missing += 1
+        for r in RATINGS:
+            if counts[r]:
+                print("  %s  %-26s %s item%s, %s" % (T.c("rating", "*" + r), RATING_SAY.get(r, ""),
+                                                     T.count(counts[r]), "" if counts[r] == 1 else "s",
+                                                     T.size(hs(sizes[r]), 0)))
+        print("  In this folder and below (%s): %s" % (self.cur.path(), T.count(here)))
+        if missing:
+            print("  %s Not where they were: %s   review missing lists them | review fix looks for them"
+                  % (T.mark("warn"), T.count(missing)))
+        print("  %s" % T.c("meta", "Kept in %s, %s (the files themselves are never changed)"
+                           % (where, hs(s.size_on_disk()))))
+        print(T.hint("Next: review *D | review *D here | review all | rate <#s> <0-5|k|d>"))
+
+    def _rv_missing_entries(self):
+        return [e for e in review_store().items.values() if self._rv_live(e) is None]
+
+    def _rv_missing(self):
+        miss = self._rv_missing_entries()
+        self.rv_missing = [e["path"] for e in miss]
+        if not miss:
+            print("%s Every rated item is where it was." % T.mark("done"))
+            return
+        print("%s%d rated item%s not found where %s were:%s" % (C["b"], len(miss), "" if len(miss) == 1 else "s",
+                                                               "it" if len(miss) == 1 else "they", C["x"]))
+        top = self.top_node.path()
+        for i, e in enumerate(miss, 1):
+            other = "" if inside(e["path"], top) else T.c("meta", "  (not in the open scan: open that drive, then review fix)")
+            print("%s  %s  %s %s%s%s" % (T.num(i, 4), T.c("rating", "*" + e["r"]), T.size(hs(e.get("size") or 0)),
+                                         e["path"], os.sep if e["type"] == "folder" else "", other))
+        print(T.hint("Next: review fix (look for them) | review forget missing | review forget 1-3"))
+
+    def _rv_forget(self, text):
+        t = text.strip().lower()
+        miss = self._rv_missing_entries()
+        if not t:
+            print(T.hint("Use:  review forget missing   or   review forget <#s>   (numbers from  review missing)"))
+            return
+        if t in ("missing", "all"):
+            paths = [e["path"] for e in miss]
+        else:
+            known = getattr(self, "rv_missing", None)
+            if not known:
+                print(T.hint("List them first:  review missing   then  review forget 1-3"))
+                return
+            try:
+                paths = [known[i] for i in parse_sel(text, len(known))]
+            except ValueError as ex:
+                print("%s (review missing listed %d)." % (str(ex).capitalize(), len(known)))
+                return
+            alive = set(_rv_key(e["path"]) for e in miss)
+            paths = [p for p in paths if _rv_key(p) in alive]
+        if not paths:
+            print("Nothing to forget: every one of those is where it was.")
+            return
+        for p in paths[:10]:
+            print("  %s" % p)
+        if len(paths) > 10:
+            print("  ... and %d more" % (len(paths) - 10))
+        try:
+            ans = input("Forget the rating%s of %d missing item%s? [y/N] " % ("" if len(paths) == 1 else "s", len(paths),
+                                                                             "" if len(paths) == 1 else "s"))
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip().lower() not in ("y", "yes"):
+            print("Cancelled - nothing was changed.")
+            return
+        s = review_store()
+        for p in paths:
+            s.forget(p)
+        s.save()
+        self.rv_missing = None
+        print("%s %d rating%s forgotten." % (T.mark("done"), len(paths), "" if len(paths) == 1 else "s"))
+
+    def _rv_fix(self, quiet=False):
+        """Find rated items that moved inside the open scan. Quick pass (always): files by name + size in the scan's
+        file index, checked by fingerprint; folders by name + file count. Deep pass (review fix): files still missing
+        by size + fingerprint anywhere in the scan (can walk the disk for small files). One match = relinked."""
+        s = review_store()
+        top = self.top_node.path()
+        miss = [e for e in s.items.values() if inside(e["path"], top) and self._rv_live(e) is None]
+        other = sum(1 for e in s.items.values() if not inside(e["path"], top) and not os.path.exists(lp(e["path"])))
+        if not miss:
+            if not quiet:
+                print("%s Every rated item in %s is where it was.%s" % (
+                    T.mark("done"), top, "" if not other else " %d on other drives are not there either: open that"
+                    " drive, then review fix." % other))
+            return 0, 0
+        fixed, unsure, lines = [], [], []
+        taken = set(s.items)
+
+        def relink(e, new):
+            s.forget(e["path"])
+            old = e["path"]
+            e["path"] = new
+            try:
+                st = os.stat(lp(new))
+                e["mtime"] = int(st.st_mtime)
+            except OSError:
+                pass
+            s.put(e)
+            taken.add(_rv_key(new))
+            fixed.append(e)
+            lines.append("  %s %s  %s %s %s" % (T.mark("done"), T.c("rating", "*" + e["r"]), old, T.g("arrow"), new))
+
+        def fp_ok(e, p, sz):
+            if not e.get("fp"):
+                return True
+            try:
+                return quick_hash(p, sz)[:16] == e["fp"]
+            except OSError:
+                return False
+        # quick pass: files by name + size in the file index, folders by name + file count in the tree
+        index = collections.defaultdict(list)
+        for b in list(self.sc.big) + list(getattr(self.sc, "media", [])) + list(getattr(self.sc, "docs", [])):
+            index[(os.path.basename(b[2]).lower(), b[0])].append(b[2])
+        files = [e for e in miss if e["type"] == "file"]
+        folders = [e for e in miss if e["type"] == "folder"]
+        for e in files:
+            cands = [p for p in set(index.get((os.path.basename(e["path"]).lower(), e.get("size")), []))
+                     if _rv_key(p) not in taken and os.path.isfile(lp(p))]
+            cands = [p for p in cands if fp_ok(e, p, e["size"])]
+            if len(cands) == 1:
+                relink(e, cands[0])
+            elif len(cands) > 1:
+                unsure.append((e, len(cands)))
+        if folders:
+            byname = collections.defaultdict(list)
+            for n in self._walk_nodes(self.top_node):
+                byname[n.name.lower()].append(n)
+            for e in folders:
+                cands = [n.path() for n in byname.get(os.path.basename(e["path"].rstrip("\\/")).lower(), [])
+                         if n.files == e.get("files", 0) and _rv_key(n.path()) not in taken]
+                if len(cands) == 1:
+                    relink(e, cands[0])
+                elif len(cands) > 1:
+                    unsure.append((e, len(cands)))
+        if not quiet:      # deep pass: renamed files too, by size + fingerprint
+            done_ids = set(id(e) for e in fixed) | set(id(e) for e, _ in unsure)
+            rest = [e for e in files if id(e) not in done_ids and e.get("fp") and e.get("size")]
+            if rest:
+                print("%sLooking for %d rated file%s by content in %s ...%s" % (
+                    C["b"], len(rest), "" if len(rest) == 1 else "s", top, C["x"]))
+                cands, how = self._same_size_files(self.top_node, set(e["size"] for e in rest),
+                                                   set(os.path.normcase(p) for p in taken))
+                qcache = {}
+                for e in rest:
+                    hits = []
+                    for p, sz in cands.items():
+                        if sz != e["size"] or _rv_key(p) in taken:
+                            continue
+                        try:
+                            if p not in qcache:
+                                qcache[p] = quick_hash(p, sz)[:16]
+                        except OSError:
+                            continue
+                        if qcache[p] == e["fp"]:
+                            hits.append(p)
+                    if len(hits) == 1:
+                        relink(e, hits[0])
+                    elif hits:
+                        unsure.append((e, len(hits)))
+        if fixed:
+            s.save()
+        left = len(miss) - len(fixed)
+        if quiet:
+            said = getattr(self, "_rv_said", {})          # the same "not found" line only once per scan per run
+            if not fixed and said.get(_rv_key(top)) == left:
+                return 0, left
+            said[_rv_key(top)] = left
+            self._rv_said = said
+            if fixed or left:
+                print("%s Review: %s%s" % (T.mark("warn" if left else "done"),
+                                          "%d rated item%s moved and %s found again. " % (
+                                              len(fixed), "" if len(fixed) == 1 else "s",
+                                              "was" if len(fixed) == 1 else "were") if fixed else "",
+                                          "%d not found where %s were (review missing | review fix)." % (
+                                              left, "it" if left == 1 else "they") if left else ""))
+            return len(fixed), left
+        for line in lines:
+            print(line)
+        for e, n in unsure:
+            print("  %s %s %s: %d possible matches, so dsize did not pick one" % (
+                T.mark("warn"), T.c("rating", "*" + e["r"]), e["path"], n))
+        print("%s%d of %d missing rated item%s found again.%s" % (
+            C["b"], len(fixed), len(miss), "" if len(miss) == 1 else "s", C["x"]))
+        if left:
+            print(T.hint("Still missing: %d (deleted outside dsize, or renamed folders). review missing lists them"
+                         " | review forget missing" % left))
+        if other:
+            print(T.c("meta", "  %d more on other drives: open that drive, then review fix." % other))
+        return len(fixed), left
+
+    def _rv_follow(self, old, new):
+        """Moved/renamed through dsize: the rating goes along. Returns how many ratings moved."""
+        s = review_store()
+        if not s.items:
+            return 0
+        n = s.follow(old, new)
+        if n:
+            s.save()
+        return n
+
+    def _rv_drop(self, paths):
+        """Deleted through dsize: the ratings go too. Returns how many."""
+        s = review_store()
+        if not s.items or not paths:
+            return 0
+        n = s.drop(paths)
+        if n:
+            s.save()
+        return n
+
+    RV_SUBS = ("fix", "missing", "forget", "here", "all", "files", "folders", "*0", "*1", "*2", "*3", "*4", "*5",
+               "*K", "*D")
+
+    def complete_review(self, text, line, begidx, endidx):
+        return [w + " " for w in self.RV_SUBS if w.lower().startswith(text.lower())]
+
+    def complete_rate(self, text, line, begidx, endidx):
+        opts = ("mem", "here", "all", "0", "1", "2", "3", "4", "5", "k", "d", "-")
+        return [w + " " for w in opts if w.startswith(text.lower())]
+
     def _mem_load(self):
         try:
             with open(os.path.join(data_dir(), "memory.json"), encoding="utf-8") as f:
@@ -12527,7 +13235,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             else:
                 ident = (it.get("sha256") or "")[:12]
             lbl = "  %s@%s%s" % (C["y"], it["label"], C["x"]) if it.get("label") else ""
-            print("%s  %s %s  %s%s%s  %s%s%s" % (T.num(n, 4), T.size(hs(it["size"])), T.date(fd(it.get("mtime"))),
+            print("%s  %s %s  %s%s%s  %s%s%s" % (self._rn(n, it["path"], 4), T.size(hs(it["size"])), T.date(fd(it.get("mtime"))),
                                                 C["d"], ident, C["x"], it["path"], lbl, gone))
         # 1.12.3 (Chokepoint Labs): the mem list is the current numbered list, so open/show/hash/cd/1 act on mem items
         self.remember(self.MEM_DESC, [self._mem_row(it) for it in items])
@@ -12821,7 +13529,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             for c in copies:
                 rows.append(c)
                 total += c[1]
-                print("%s  %s %s  %s" % (T.num(len(rows), 4), T.size(hs(c[1])), T.date(fd(c[2])), c[3]))
+                print("%s  %s %s  %s" % (self._rn(len(rows), c[3], 4), T.size(hs(c[1])), T.date(fd(c[2])), c[3]))
         if rows:
             print("%s%d cop%s found, %s. The remembered originals are never in this list.%s"
                   % (C["b"], len(rows), "y" if len(rows) == 1 else "ies", hs(total), C["x"]))
@@ -12860,7 +13568,11 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         return [self._mem_row(items[i]) for i in idx]
 
     def _mem_follow(self, old, new, quiet=True):
-        """A file or folder moved/renamed: remembered files at (or under) old now live under new. Returns how many."""
+        """A file or folder moved/renamed: remembered files at (or under) old now live under new. Returns how many.
+        1.16.2: review ratings follow too."""
+        rv = self._rv_follow(old, new)
+        if rv and not quiet:
+            print("  %s" % T.c("meta", "review: %d rating%s moved along" % (rv, "" if rv == 1 else "s")))
         items = self._mem_load()
         n = 0
         for it in items:
@@ -12915,7 +13627,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 state = T.c("warn", "changed since added (%s)" % fd(st.st_mtime))
             else:
                 state = T.c("ok", "in place")
-            print("%s  %s  %s  %s" % (T.num(i + 1, 4), T.size(hs(it["size"])), p, state))
+            print("%s  %s  %s  %s" % (self._rn(i + 1, p, 4), T.size(hs(it["size"])), p, state))
             origin = it.get("origin")
             if origin and not same_path(origin, os.path.dirname(p.rstrip("\\/"))):
                 print("        %s" % T.c("meta", "came from %s" % origin))
@@ -14431,7 +15143,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             rows.sort(reverse=True)
         shown = rows[:self._cap(n)]
         for i, (sz, mt, p) in enumerate(shown, 1):
-            print("%s  %s%-5s%s %s %s  %s" % (T.num(i, 4), C["c"], doc_kind(p), C["x"], T.size(hs(sz)), T.date(fd(mt)), p))
+            print("%s  %s%-5s%s %s %s  %s" % (self._rn(i, p, 4), C["c"], doc_kind(p), C["x"], T.size(hs(sz)), T.date(fd(mt)), p))
             if details or mfilters:
                 print("        %s%s%s" % (C["d"], meta_summary(self._meta_for(p)), C["x"]))
             if p in snippets:
@@ -14482,6 +15194,9 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             if rows is None:
                 return None
             return [(i + 1, r[0], r[3]) for i, r in zip(self.mem_idx, rows)]
+        if self._rv_word(text) is not None:      # 1.16.2: open review *5 (up to the usual limits)
+            rows = self._pick(text, verb)
+            return [(i, r[0], r[3]) for i, r in enumerate(rows, 1)] if rows else None
         if self.SEL_RE.match(text) and not os.path.exists(text):
             desc, rows = self.last_rows
             if (desc or "").startswith(self.BIN_DESC):
@@ -14680,7 +15395,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 if j >= 0 and bold:
                     name = name[:j] + bold + name[j:j + len(t)] + off + name[j + len(t):]
                     break
-            print("%s  %s %s files  %s  %s%s" % (T.num(i, 4), T.size(hs(n.size)), T.count(n.files, 9),
+            print("%s  %s %s files  %s  %s%s" % (self._rn(i, n.path(), 4), T.size(hs(n.size)), T.count(n.files, 9),
                                                 T.date(fd(n.newest, "-"), -10),
                                                          p[:cut], name))
         if len(found) > limit:
@@ -14833,7 +15548,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 desc = "near-empty: %d file%s, %s" % (files, "" if files == 1 else "s", hs(size))
             rows.append(("folder", size, n.newest, n.path()))
             if i <= limit:
-                print("%s  %-34s changed %s  %s" % (T.num(i, 4), desc, T.date(fd(mt)), n.path()))
+                print("%s  %-34s changed %s  %s" % (self._rn(i, n.path(), 4), desc, T.date(fd(mt)), n.path()))
         if len(found) > limit:
             print("%s  ... %d more (empty ... %d, or print saves them all)%s" % (C["d"], len(found) - limit,
                                                                                 len(found), C["x"]))
@@ -14895,9 +15610,9 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         print("  %s folders where nothing changed for %s or more, in %s%s%s in %d folder%s" % (
             T.mark("idle") or "", age_words(secs), scope.path(), dot, T.c("value", hs(total)), len(found), "" if len(found) == 1 else "s"))
         self._say_skipped(what="system/app folders")
-        print("%s  #   %-10s %10s  %-10s  %s%s" % (C["b"], "Size", "Files", "Newest", "Folder", C["x"]))
+        print("%s  #   %s%-10s %10s  %-10s  %s%s" % (C["b"], self._rvh(), "Size", "Files", "Newest", "Folder", C["x"]))
         for i, n in enumerate(found[:limit], 1):
-            print("%s  %s %s  %s  %s" % (T.num(i, 4), T.size(hs(n.size)), T.count(n.files, 10), T.date(fd(n.newest), -10),
+            print("%s  %s %s  %s  %s" % (self._rn(i, n.path(), 4), T.size(hs(n.size)), T.count(n.files, 10), T.date(fd(n.newest), -10),
                                         n.path()))
         if len(found) > limit:
             print("%s  ... %d more (print saves them all)%s" % (C["d"], len(found) - limit, C["x"]))
@@ -14919,20 +15634,20 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             print("  (none of %s or more here)" % hs(self.sc.min_bytes))
         for sz, mt, p in files:
             rows.append(("file", sz, mt, p))
-            print("%s  %s %s  %s" % (T.num(len(rows), 4), T.size(hs(sz)), T.date(fd(mt)), p))
+            print("%s  %s %s  %s" % (self._rn(len(rows), p, 4), T.size(hs(sz)), T.date(fd(mt)), p))
         folders = heapq.nlargest(10, (n for n in [node] + list(self._walk_nodes(node)) if n.own),
                                  key=lambda n: n.own)
         print("%sFolders with the most in their own files (not counting subfolders)%s" % (C["b"], C["x"]))
         for n in folders:
             rows.append(("folder", n.size, n.newest, n.path()))
-            print("%s  %s %s  %s  %s" % (T.num(len(rows), 4), T.size(hs(n.own)), T.date(fd(n.newest)), n.path(),
+            print("%s  %s %s  %s  %s" % (self._rn(len(rows), n.path(), 4), T.size(hs(n.own)), T.date(fd(n.newest)), n.path(),
                                              T.c("meta", "(%s with subfolders)" % hs(n.size)) if n.size > n.own else ""))
         hogs = self._hogs_found()
         if hogs:
             print("%sKnown space hogs (follow the advice before deleting)%s" % (C["b"], C["x"]))
             for sz, rel, why, n in hogs:
                 rows.append(("folder", sz, n.newest, n.path()))
-                print("%s  %s %s  %s" % (T.num(len(rows), 4), T.size(hs(sz)), n.path(), T.c("meta", why)))
+                print("%s  %s %s  %s" % (self._rn(len(rows), n.path(), 4), T.size(hs(sz)), n.path(), T.c("meta", why)))
         rb = recycle_bin_size(node.path())
         if rb is not None:
             print("%sRecycle Bin%s  %s in %s item%s%s" % (C["b"], C["x"], hs(rb[0]), "{:,}".format(rb[1]),
@@ -15204,7 +15919,7 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
                 rows.append(("file", sz, mt, p))
                 if show:
                     mark = T.c("brand.1", star) if ci == g["keep"] else " " * len(star)
-                    print("%s %s %s  %s%s" % (T.num(len(rows), 5), mark, T.date(fd(mt)), p,
+                    print("%s %s %s  %s%s" % (self._rn(len(rows), p, 5), mark, T.date(fd(mt)), p,
                                               T.c("meta", "  (kept)") if ci == g["keep"] else ""))
         if len(d["groups"]) > d["shown"] and only is None:
             print("%s  ... %d more groups (dupes ... %d shows more; print saves every row)%s" % (
@@ -15474,7 +16189,7 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
             for p, sz, mt in sorted(g, key=lambda f: -f[2]):
                 rows.append(("file", sz, mt, p))
                 if show:
-                    print("%s  %s %s  %s" % (T.num(len(rows), 5), T.size(hs(sz)), T.date(fd(mt)), p))
+                    print("%s  %s %s  %s" % (self._rn(len(rows), p, 5), T.size(hs(sz)), T.date(fd(mt)), p))
         if len(groups) > limit:
             print("%s  ... %d more groups (similar ... %d; print saves every row)%s" % (
                 C["d"], len(groups) - limit, len(groups), C["x"]))
@@ -15863,7 +16578,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         fam = {"Drives": "look", "Rescan": "look", "Navigate": "look", "Tree": "look", "Analyse": "look",
                "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
                "Meta": "look", "Docs": "look", "Media": "look", "Open": "look", "Hash": "tools", "Disk": "tools",
-               "Change": "change", "Gather": "change", "Snap": "tools", "Hunt": "change", "Seal": "change", "Bin": "change", "Limit": "look", "Sort": "look", "In": "tools", "Go": "look", "Colours": "settings", "Settings": "settings"}
+               "Change": "change", "Gather": "change", "Snap": "tools", "Review": "tools", "Hunt": "change", "Seal": "change", "Bin": "change", "Limit": "look", "Sort": "look", "In": "tools", "Go": "look", "Colours": "settings", "Settings": "settings"}
 
         def print(line):                   # 1.12.2: numbers in the guide have the list-number colour
             if T.families and C["b"] and line.startswith(C["b"]):     # 1.12.8: command-family colours
@@ -15900,6 +16615,11 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          basket (kept until cleared): mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s>"
               " | mem trace   - and  mem  works as input anywhere: hash mem, open mem 2, collect mem")
         print("          review: mem add <folder> too | mem label <#s> <word> | mem @<word> | mem keep @<word> to <folder>")
+        print("%sReview  %s  rate <#s|mem|here|path> <0-5|k|d|-> (kept outside the files, shown as *3 in every list)"
+              " | review (status) | review *D [here] | review all | review fix | review missing | review forget missing"
+              % (C["b"], C["x"]))
+        print("          act on them: delete review *D here | move review *0 to <folder> | copy review *5 to <folder>"
+              " | sort rating")
         print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [csv] [file]"
               " | export html (web page with a treemap)" % (C["b"], C["x"]))
         print("%sSnap    %s  snap save [name] | snap [all] | snap delete <name|#> | snap auto on|off | compare <name|#|prev>"
@@ -15934,7 +16654,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          layout [source|type|date|year|day|drive|label|ext|flat|{type}/{yyyy}|reset]   (default flat)")
         print("%sIn use  %s  whouses <#|path|here|mem #> (programs using a file or folder) | close <#> (ask it to close)"
               " | end <#> (force; typed END phrase)" % (C["b"], C["x"]))
-        print("%sSort    %s  sort <size|date|age|name|path|ext|type|files> [asc|desc] (re-sort the list on screen)"
+        print("%sSort    %s  sort <size|date|age|name|path|ext|type|files|rating> [asc|desc] (re-sort the list on screen)"
               " | lookup <words|\"part\\of\\path\"> (show matching rows, numbers kept)" % (C["b"], C["x"]))
         print("%sLimit   %s  add  limit [t|b] [s|a|d|n|f] [n]  to any list: ls limit t s 10 | inactive 2y limit b a 5"
               " (help limit)" % (C["b"], C["x"]))
@@ -15960,6 +16680,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sSort    %s  sort size|date|name|ext [asc|desc] | lookup <words>   (the list on screen)" % (b, x))
         print("%sMemory  %s  mem | mem add <#s> | mem label <#s> <word> | mem paste | mem trace" % (b, x))
         print("%sKeep    %s  keep mem @<word> to <folder> [by type|by date|flat]   (copy, check, originals to the Bin)" % (b, x))
+        print("%sReview  %s  rate <#s> <0-5|k|d> | review *D [here] | delete review *D here | review fix" % (b, x))
         print("%sBin     %s  bin (Recycle Bin) | bin restore <#s> | bin flush" % (b, x))
         print("%sChange  %s  copy <#s> <folder> | move <#s> <folder> | cut <#s> / paste | delete <#s> | perma <#s> | restore" % (b, x))
         print("          last  (what the last copy/move put where) | move last <folder>  (finish a move)")
