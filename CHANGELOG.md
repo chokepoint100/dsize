@@ -6,6 +6,17 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+Waiting for the next release (Chokepoint Labs: no separate small release for this).
+
+### Added
+- **Busy dots while dsize saves or loads a scan** (Chokepoint Labs, during the 1.16.2 test: "it waits 3-4 seconds after the scan before showing the ls output... a blinking dot or asterisk to show it did not hang"). The pause was `save_cache`: the whole scan tree is pickled to the scan file, and on the first scan of the day pickled a second time for the automatic snapshot. A new `Busy` live line (`  saving the scan ...`, dots blinking about 3 times a second) shows while that runs, and also for `loading the saved scan`, `loading the previous scan` (diff, compare) and `loading the snapshot`. It appears only after 0.3 s (no flicker on small scans). With the animation off it is one still line, cleared when done; piped output gets nothing.
+
+### Changed
+- **Faster save after a scan.** The automatic daily snapshot is now the scan file just written, gzipped as it is, instead of a second pickling of the whole tree. On a 271,000-folder test tree the save went from about 1.9 s to about 0.95 s (pickling 0.9 s, gzip copy 0.05 s); the snapshot file loads exactly as before.
+
+### Tested
+- `TestBusy` (2): nothing drawn when piped, dots drawn on a console, nothing for work under 0.3 s, snapshot made from the cache file loads with the same tree. Hand-run in a pseudo-terminal. Full suite: 283 passed, 4 skipped (Python 3.13, Linux).
+
 ## [1.16.2] - 2026-12-10
 
 Chokepoint Labs asked for one more feature before testing 1.16.1: a universal review function. Built on 1.16.1 (not Windows-tested yet), so this package replaces 1.16.1 and the sheet `windows-retest-1.16.2.md` holds the 1.16.1 lines plus a review part.

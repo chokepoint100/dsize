@@ -1459,6 +1459,56 @@ class Live(object):
                 sys.stdout.flush()
 
 
+class Busy(Live):
+    """1.16.2 (Chokepoint Labs): '  saving the scan ...' with blinking dots while dsize works without a progress count
+    (saving or loading a scan), so a pause of a few seconds doesn't look like a hang. Shows only after 0.3 s, so
+    quick saves don't flicker. Animation off: one still line instead (no motion), cleared when done. Piped: nothing."""
+    DELAY = 0.3
+
+    def __init__(self, label):
+        self.label = label
+        Live.__init__(self, self._render)
+
+    def _render(self, tick):
+        dots = "." * ((tick // 3 + 1) % 4) if self.mode == "anim" else "..."
+        return ["  %s %s" % (T.c("meta", self.label), T.c("dee", dots.ljust(3)))]
+
+    def start(self):
+        self.t0 = time.time()
+        if self.mode == "off":
+            return self
+        self.th = threading.Thread(target=self._wait_run, name="dsize-busy")
+        self.th.daemon = True
+        self.th.start()
+        return self
+
+    def _wait_run(self):
+        if self._stop.wait(self.DELAY):
+            return
+        with self.lock:
+            if self._stop.is_set():
+                return
+            if self.mode == "anim":
+                sys.stdout.write("\033[?25l")
+                self._draw()
+            else:
+                self._poke_line(time.time())
+        if self.mode == "anim":
+            self._run()
+
+    def close(self):
+        self._stop.set()
+        if self.th is not None:
+            self.th.join(1.0)
+            self.th = None
+        with self.lock:
+            was = self.shown
+            self._clear()
+            if self.mode == "anim" and was:
+                sys.stdout.write("\033[?25h")
+                sys.stdout.flush()
+
+
 class Job(Live):
     """Live line for a job with a count: Dee's eyes fill with progress (known total) or spin (unknown)."""
     def __init__(self, label, total=None):
@@ -4492,14 +4542,19 @@ def snap_files(tag, name):
     return base + SNAP_EXT, base + ".json"
 
 
-def snap_save(root, sc, name, auto=False):
-    """Save the whole scan (tree + file index) as a named snapshot. Returns its info dict."""
+def snap_save(root, sc, name, auto=False, from_file=None):
+    """Save the whole scan (tree + file index) as a named snapshot. Returns its info dict.
+    from_file: a scan cache file holding exactly this (root, sc) pickle - gzipped as it is (1.16.2, much faster)."""
     tag = snap_tag(sc.root)
     data_p, info_p = snap_files(tag, name)
     import gzip
     tmp = data_p + ".tmp"
     with gzip.open(tmp, "wb", compresslevel=1) as f:
-        pickle.dump((root, sc), f, protocol=pickle.HIGHEST_PROTOCOL)
+        if from_file:
+            with open(from_file, "rb") as src:
+                shutil.copyfileobj(src, f, 1 << 20)
+        else:
+            pickle.dump((root, sc), f, protocol=pickle.HIGHEST_PROTOCOL)
     os.replace(tmp, data_p)
     info = {"name": name, "root": sc.root, "tag": tag, "created": time.time(),
             "scanned": getattr(sc, "scanned_at", 0) or time.time(), "size": root.size, "files": root.files,
@@ -4532,7 +4587,7 @@ def snap_all(root_path=None):
 
 def snap_load(info):
     import gzip
-    with gzip.open(snap_files(info["tag"], info["name"])[0], "rb") as f:
+    with Busy("loading the snapshot"), gzip.open(snap_files(info["tag"], info["name"])[0], "rb") as f:
         return pickle.load(f)
 
 
@@ -4544,13 +4599,13 @@ def snap_delete(info):
             pass
 
 
-def snap_auto(root, sc):
+def snap_auto(root, sc, from_file=None):
     """1.15: one automatic snapshot per scanned path per day (the newest scan of the day), last 10 days kept.
     Off with  snap auto off."""
     if load_settings().get("snap_auto") == "off":
         return None
     try:
-        info = snap_save(root, sc, "auto-%s" % time.strftime("%Y-%m-%d"), auto=True)
+        info = snap_save(root, sc, "auto-%s" % time.strftime("%Y-%m-%d"), auto=True, from_file=from_file)
         autos = [i for i in snap_all(sc.root) if i.get("auto")]
         for old in autos[SNAP_AUTO_KEEP:]:
             snap_delete(old)
@@ -10549,7 +10604,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             if not pp or not os.path.exists(pp):
                 print("No previous scan saved yet. It is kept automatically each time you rescan this path.")
                 return
-            with open(pp, "rb") as f:
+            with Busy("loading the previous scan"), open(pp, "rb") as f:
                 self.prev = pickle.load(f)
         proot, psc = self.prev
         pnode = find_node(proot, self.cur.path())
@@ -10750,7 +10805,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 if not pp or not os.path.exists(pp):
                     print("No previous scan saved yet. It is kept automatically each time you rescan this path.")
                     return
-                with open(pp, "rb") as f:
+                with Busy("loading the previous scan"), open(pp, "rb") as f:
                     r, s = pickle.load(f)
                 olds.append(("previous scan (%s)" % fd(getattr(s, "scanned_at", 0) or os.path.getmtime(pp)), r, s))
                 continue
@@ -16714,20 +16769,24 @@ def prev_path(cp):
 
 
 def save_cache(cp, root, sc, rotate=True):
-    try:
-        if rotate and os.path.exists(cp):
-            os.replace(cp, prev_path(cp))     # keep the previous scan for 'diff'
-        tmp = cp + ".tmp"
-        with open(tmp, "wb") as f:
-            pickle.dump((root, sc), f, protocol=pickle.HIGHEST_PROTOCOL)
-        os.replace(tmp, cp)
-    except Exception as ex:
-        print("(could not save scan cache: %s)" % ex)
-    if rotate and not os.environ.get("DSIZE_NO_SNAP"):
-        tag = snap_tag(sc.root)
-        today = "auto-%s" % time.strftime("%Y-%m-%d")
-        if not os.path.exists(snap_files(tag, today)[0]):     # 1.15: the first full scan of the day
-            snap_auto(root, sc)
+    with Busy("saving the scan"):          # 1.16.2: a big drive takes a few seconds here; show it isn't stuck
+        saved = False
+        try:
+            if rotate and os.path.exists(cp):
+                os.replace(cp, prev_path(cp))     # keep the previous scan for 'diff'
+            tmp = cp + ".tmp"
+            with open(tmp, "wb") as f:
+                pickle.dump((root, sc), f, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, cp)
+            saved = True
+        except Exception as ex:
+            print("(could not save scan cache: %s)" % ex)
+        if rotate and not os.environ.get("DSIZE_NO_SNAP"):
+            tag = snap_tag(sc.root)
+            today = "auto-%s" % time.strftime("%Y-%m-%d")
+            if not os.path.exists(snap_files(tag, today)[0]):     # 1.15: the first full scan of the day
+                # 1.16.2: the snapshot is the same pickle, gzipped from the file just written (not pickled again)
+                snap_auto(root, sc, from_file=cp if saved else None)
 
 
 DRIVE_KINDS = {2: "USB/removable", 3: "local disk", 4: "network", 5: "CD/DVD", 6: "RAM disk"}
@@ -16894,7 +16953,7 @@ def open_scan(path, load, min_mb):
     Ctrl+C during a scan raises KeyboardInterrupt."""
     cp = cache_path(path)
     if load and os.path.exists(cp):
-        with open(cp, "rb") as f:
+        with Busy("loading the saved scan"), open(cp, "rb") as f:
             root, sc = pickle.load(f)
         print("Loaded scan of %s from %s" % (sc.root, time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(cp)))))
         if getattr(sc, "usn", None) and load_settings().get("catchup") != "off":
