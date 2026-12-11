@@ -4283,3 +4283,41 @@ class TestReview(Base):
         t = dsize.ReviewStore(s.fn).load()
         self.assertEqual(len(t.items), 5000)
         self.assertEqual(t.rating(os.path.join(base, "IMG_00003.jpg")), "5")
+
+
+class TestBusy(Base):
+    """Chokepoint Labs (after 1.16.2): the pause after a scan (saving it) shows blinking dots instead of looking hung."""
+
+    def test_busy_quiet_when_piped_and_snapshot_from_cache_file(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), dsize.Busy("saving the scan"):
+            time.sleep(0.4)
+        self.assertEqual(out.getvalue(), "")                 # not a console: nothing drawn
+        sc = dsize.Scanner(self.root, quiet=True)
+        root = sc.scan()
+        cp = dsize.cache_path(self.root)
+        with mock.patch.dict(sys.modules, {"dsize": dsize}):       # pickle finds the classes by module name
+            dsize.save_cache(cp, root, sc)
+        snaps = dsize.snap_all(sc.root)
+        self.assertEqual(len(snaps), 1)
+        with mock.patch.dict(sys.modules, {"dsize": dsize}):
+            r2, s2 = dsize.snap_load(snaps[0])                # the gzipped cache file loads as a snapshot
+        self.assertEqual((r2.size, r2.files, s2.root), (root.size, root.files, sc.root))
+
+    def test_busy_draws_dots_on_a_console(self):
+        buf = io.StringIO()
+        b = dsize.Busy("saving the scan")
+        b.mode = "anim"
+        with contextlib.redirect_stdout(buf):
+            b.start()
+            time.sleep(0.8)
+            b.close()
+        self.assertIn("saving the scan", buf.getvalue())
+        self.assertIn(".", buf.getvalue().split("saving the scan")[-1])
+        buf = io.StringIO()
+        b = dsize.Busy("quick")
+        b.mode = "anim"
+        with contextlib.redirect_stdout(buf):
+            b.start()
+            b.close()
+        self.assertEqual(buf.getvalue(), "")                  # under 0.3 s: no flicker
