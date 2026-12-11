@@ -4321,3 +4321,33 @@ class TestBusy(Base):
             b.start()
             b.close()
         self.assertEqual(buf.getvalue(), "")                  # under 0.3 s: no flicker
+
+
+class TestHuntColourName(TestHunt115):
+    """Chokepoint Labs' 1.16.2 Windows test: `hunt new [iphone]` stopped at once with  Error: 'meta'  (the question line
+    asked for a colour that only exists with colours on, so Linux tests never saw it)."""
+
+    def test_questions_with_colour_on_and_bracket_name(self):
+        b = self.browser()
+        dest = os.path.join(self.tmp, "found")
+        with mock.patch.object(dsize.T, "color", "256"):          # colours on, as in Windows Terminal
+            out = self.run_cmd(b, "hunt new [iphone]", os.path.join(self.home, "Docs"), "", "pdf text", "", "",
+                               "", "", "", dest)
+        self.assertNotIn("Error:", out)
+        self.assertIn("Hunt: iphone", out)
+        self.assertTrue(os.path.exists(os.path.join(self.app, "hunts", "iphone.json")))
+
+    def test_names_typed_with_the_command_or_brackets(self):
+        f = dsize.Browser.hunt_clean_name
+        self.assertEqual(f("hunt new Tax papers"), "Tax papers")
+        self.assertEqual(f("<Tax papers>"), "Tax papers")
+        self.assertEqual(f('"my hunt"'), "my hunt")
+        self.assertEqual(f("new phone"), "new phone")
+
+    def test_unexpected_error_is_a_plain_message(self):
+        b = self.browser()
+        with mock.patch.object(dsize.Browser, "_hunt_questions", side_effect=KeyError("x")):
+            out = self.run_cmd(b, "hunt new Oops")
+        self.assertIn("Nothing was saved", out)
+        self.assertIn("hunt new Oops notepad", out)
+        self.assertFalse(os.path.exists(os.path.join(self.app, "hunts", "oops.json")))
