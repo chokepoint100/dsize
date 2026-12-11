@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.16.2"
+VERSION = "1.16.3"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -772,6 +772,21 @@ class Theme(object):
         else:     # working
             e, m = self.eye(frac, tick), "‿" if u else "_"
         return self.c("dee", "(") + self.c("eyes", e) + self.c("dee", m) + self.c("eyes", e) + self.c("dee", ")")
+
+    # 1.16.3 (Chokepoint Labs): Dee reacts to the rating just given. (eyes, mouth) unicode / ascii; extra mark after it.
+    RATING_FACES = {"5": (("◕", "‿", "✓"), ("^", "_", " ok")), "K": (("◕", "‿", "✓"), ("^", "_", " ok")),
+                    "4": (("◕", "‿", ""), ("^", "_", "")), "3": (("◕", "_", ""), ("o", "_", "")),
+                    "2": (("◑", "_", ""), ("o", "_", "")), "1": (("◔", "_", ""), (".", "_", "")),
+                    "0": (("○", "_", ""), (".", "_", "")), "D": (("x", "_", ""), ("x", "_", ""))}
+
+    def rating_face(self, r):
+        """Dee's face for a rating: happy for *5 / *K, calmer down to *1, empty eyes for *0, x_x for *D.
+        Faces off (plain mode, screen readers): 'Done:' like every other result."""
+        if not self.faces or r not in self.RATING_FACES:
+            return self.mark("done")
+        (e, m, extra) = self.RATING_FACES[r][0 if self.unicode else 1]
+        face = self.c("dee", "(") + self.c("eyes", e) + self.c("dee", m) + self.c("eyes", e) + self.c("dee", ")")
+        return face + (self.c("ok", extra) if extra else "")
 
     def mark(self, state):
         """Start of a result line: Dee's face, or a word when faces are off (plain mode, screen readers)."""
@@ -11703,8 +11718,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 return None
             rows, missing = got
             if missing:
-                print("  %s %d rated item%s left out: not where %s were (review missing)" % (
-                    T.mark("warn"), len(missing), "" if len(missing) == 1 else "s", "it" if len(missing) == 1 else "they"))
+                print("  %s %d rated item%s left out: not where %s (review missing)" % (
+                    T.mark("warn"), len(missing), "" if len(missing) == 1 else "s", "it was" if len(missing) == 1 else "they were"))
             if not rows:
                 print("No rated items match  review %s." % rv.strip())
                 return None
@@ -12359,26 +12374,59 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             print("  " + T.c("meta", "%d more moved on or deleted since - left out." % self.last_gone))
         print(T.hint("Next: move all D:\\Final folder | move 1-3 <folder> | copy all <folder> | show 1 | restore"))
 
+    def _restore_list(self, batches):
+        """1.16.3 (Chokepoint Labs): each move batch numbered, with when, what (the first names), from where and to where,
+        so batches can be told apart without reading time stamps."""
+        if not batches:
+            print("No moves recorded.")
+            self.restore_list = None
+            return
+        shown = batches[-15:]
+        self.restore_list = [os.path.basename(b)[6:-4] for b in shown]
+        print("%sMoves that restore can undo (newest last)%s" % (C["b"], C["x"]))
+        for i, b in enumerate(shown, 1):
+            stamp = os.path.basename(b)[6:-4]
+            try:
+                with open(b, newline="", encoding="utf-8-sig") as f:
+                    rows = list(csv.DictReader(f))
+            except (OSError, csv.Error):
+                rows = []
+            left = [r for r in rows if r.get("moved_to") and os.path.exists(lp(r["moved_to"]))]
+            m = re.match(r"^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})", stamp)
+            when = "%s-%s-%s %s:%s" % m.groups() if m else stamp
+            names = [os.path.basename((r.get("original") or "").rstrip("\\/")) + (os.sep if r.get("type") == "folder" else "")
+                     for r in rows]
+            sample = ", ".join(names[:3]) + (" (+%d more)" % (len(names) - 3) if len(names) > 3 else "")
+
+            def folder(key):
+                ps = [os.path.dirname((r.get(key) or "").rstrip("\\/")) for r in rows if r.get(key)]
+                try:
+                    return os.path.commonpath(ps) if ps else "?"
+                except ValueError:
+                    return "several drives"
+            print("%s  %s  %s item%s, %s%s" % (
+                T.num(i), T.date(when), T.count(len(rows)), "" if len(rows) == 1 else "s",
+                T.size(hs(sum(int(r.get("size_bytes") or 0) for r in rows)), 0),
+                "" if len(left) == len(rows) else T.c("meta", "  (%d still in the holding folder)" % len(left))))
+            print("       %s" % (sample or T.c("meta", "(empty)")))
+            print("       %s" % T.c("meta", "from %s %s %s   batch %s" % (folder("original"), T.g("arrow"),
+                                                                         folder("moved_to"), stamp)))
+        print(T.hint("Use: restore 2   (number from this list) | restore last | restore <batch>"))
+
     def do_restore(self, arg):
-        """restore [batch]   put back items from a 'move' (no argument lists the batches).
+        """restore [#|batch|last]   put back items from a 'move' (no argument lists the batches, numbered, with
+                 the first names of what moved and from where to where; then  restore 2).
                  Deleted to the Recycle Bin?  bin  lists it and  bin restore <#s>  puts items back."""
         if (self.last_rows[0] or "").startswith(self.BIN_DESC) and self.SEL_RE.match(
                 re.split(r"\s+to\s+", " %s " % arg, flags=re.I)[0].strip() or "x"):
             return self._bin_restore(arg)          # 1.14: restore 2 right after the bin list means bin restore 2
         batches = sorted(glob.glob(os.path.join(data_dir(), "moves_*.csv")))
         if not arg.strip():
-            if not batches:
-                print("No moves recorded.")
-            for b in batches[-15:]:
-                with open(b, newline="", encoding="utf-8-sig") as f:
-                    rows = list(csv.DictReader(f))
-                left = [r for r in rows if os.path.exists(lp(r["moved_to"]))]
-                print("  %s  %d items, %s still in holding folder" % (os.path.basename(b)[6:-4], len(rows),
-                                                                    hs(sum(int(r["size_bytes"]) for r in left))))
-            if batches:
-                print(T.hint("Use: restore <batch>   e.g. restore %s" % os.path.basename(batches[-1])[6:-4]))
-            return
+            return self._restore_list(batches)
         name = arg.strip()
+        shown = getattr(self, "restore_list", None)
+        if name.isdigit() and shown and 1 <= int(name) <= len(shown):     # 1.16.3: restore 2 = batch 2 of the list
+            name = shown[int(name) - 1]
         fn = os.path.join(data_dir(), "moves_%s.csv" % ("" if name == "last" else name))
         if name == "last" and batches:
             fn = batches[-1]
@@ -12895,9 +12943,11 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         if clear:
             print("%s rating%s taken off." % (T.count(len(done)), "" if len(done) == 1 else "s") if done else
                   "None of those items had a rating.")
+        elif not done:
+            print("%s Nothing was rated." % T.mark("warn"))
         else:
             say = RATING_SAY.get(r)
-            print("%s %s item%s rated %s%s." % (T.mark("done"), T.count(len(done)), "" if len(done) == 1 else "s",
+            print("%s %s item%s rated %s%s." % (T.rating_face(r), T.count(len(done)), "" if len(done) == 1 else "s",
                                                T.c("rating", "*" + r), " (%s)" % say if say else ""))
         if len(done) <= 10:
             for p, old in done:
@@ -12929,7 +12979,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         if not words or sub in ("status", "info"):
             return self._rv_status()
         if sub in ("fix", "heal", "relink"):
-            return self._rv_fix()
+            self._rv_fix()
+            return None
         if sub in ("missing", "lost"):
             return self._rv_missing()
         if sub in ("forget", "drop"):
@@ -12956,8 +13007,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         print("%s%s item%s, %s%s" % (C["b"], "{:,}".format(len(rows)), "" if len(rows) == 1 else "s",
                                      hs(sum(r[1] or 0 for r in rows)), C["x"]))
         if missing:
-            print("  %s %d more rated item%s not found where %s were: review missing | review fix"
-                  % (T.mark("warn"), len(missing), "" if len(missing) == 1 else "s", "it" if len(missing) == 1 else "they"))
+            print("  %s %d more rated item%s not found where %s: review missing | review fix"
+                  % (T.mark("warn"), len(missing), "" if len(missing) == 1 else "s", "it was" if len(missing) == 1 else "they were"))
         self.remember(desc, rows)
         print(T.hint("Next: delete all | move 1-3 D:\\Old | copy all E:\\Best | open 1 | show 1 | rate 2 k | print"))
 
@@ -13006,8 +13057,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         if not miss:
             print("%s Every rated item is where it was." % T.mark("done"))
             return
-        print("%s%d rated item%s not found where %s were:%s" % (C["b"], len(miss), "" if len(miss) == 1 else "s",
-                                                               "it" if len(miss) == 1 else "they", C["x"]))
+        print("%s%d rated item%s not found where %s:%s" % (C["b"], len(miss), "" if len(miss) == 1 else "s",
+                                                               "it was" if len(miss) == 1 else "they were", C["x"]))
         top = self.top_node.path()
         for i, e in enumerate(miss, 1):
             other = "" if inside(e["path"], top) else T.c("meta", "  (not in the open scan: open that drive, then review fix)")
@@ -13057,10 +13108,15 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         self.rv_missing = None
         print("%s %d rating%s forgotten." % (T.mark("done"), len(paths), "" if len(paths) == 1 else "s"))
 
+    RV_WALK_MAX_DIRS = 30000      # opening a scan walks the disk for moved rated files only up to this many folders
+
     def _rv_fix(self, quiet=False):
-        """Find rated items that moved inside the open scan. Quick pass (always): files by name + size in the scan's
-        file index, checked by fingerprint; folders by name + file count. Deep pass (review fix): files still missing
-        by size + fingerprint anywhere in the scan (can walk the disk for small files). One match = relinked."""
+        """Find rated items that moved inside the open scan's folder. 1) the scan's file index: same name and size,
+        checked by fingerprint; folders by name and file count in the tree. 2) the disk itself (the saved scan may
+        be older than the move): every file of the same size, same name first, checked by fingerprint, so renamed
+        files are found too. On opening a scan step 2 runs only for scans up to RV_WALK_MAX_DIRS folders; review fix
+        always runs it. One match = relinked; several = reported, not guessed.
+        Returns None (a do_ command's return value must stay None, or cmd ends the session)."""
         s = review_store()
         top = self.top_node.path()
         miss = [e for e in s.items.values() if inside(e["path"], top) and self._rv_live(e) is None]
@@ -13070,7 +13126,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 print("%s Every rated item in %s is where it was.%s" % (
                     T.mark("done"), top, "" if not other else " %d on other drives are not there either: open that"
                     " drive, then review fix." % other))
-            return 0, 0
+            return None
         fixed, unsure, lines = [], [], []
         taken = set(s.items)
 
@@ -13079,8 +13135,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             old = e["path"]
             e["path"] = new
             try:
-                st = os.stat(lp(new))
-                e["mtime"] = int(st.st_mtime)
+                e["mtime"] = int(os.stat(lp(new)).st_mtime)
             except OSError:
                 pass
             s.put(e)
@@ -13095,20 +13150,35 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 return quick_hash(p, sz)[:16] == e["fp"]
             except OSError:
                 return False
-        # quick pass: files by name + size in the file index, folders by name + file count in the tree
+
+        def pick(e, cands):
+            """One file for entry e from same-size candidates: same name first, then any name (fingerprint only)."""
+            cands = [p for p in cands if _rv_key(p) not in taken]
+            name = os.path.basename(e["path"]).lower()
+            same = [p for p in cands if os.path.basename(p).lower() == name and fp_ok(e, p, e["size"])]
+            if len(same) == 1:
+                return relink(e, same[0])
+            if len(same) > 1:
+                return unsure.append((e, len(same)))
+            if not e.get("fp"):
+                return None                       # without a fingerprint a renamed file can't be told apart
+            other_names = [p for p in cands if os.path.basename(p).lower() != name and fp_ok(e, p, e["size"])]
+            if len(other_names) == 1:
+                relink(e, other_names[0])
+            elif other_names:
+                unsure.append((e, len(other_names)))
+        # 1) the scan's index (no disk reads except fingerprints)
         index = collections.defaultdict(list)
         for b in list(self.sc.big) + list(getattr(self.sc, "media", [])) + list(getattr(self.sc, "docs", [])):
-            index[(os.path.basename(b[2]).lower(), b[0])].append(b[2])
+            index[b[0]].append(b[2])
         files = [e for e in miss if e["type"] == "file"]
         folders = [e for e in miss if e["type"] == "folder"]
         for e in files:
-            cands = [p for p in set(index.get((os.path.basename(e["path"]).lower(), e.get("size")), []))
-                     if _rv_key(p) not in taken and os.path.isfile(lp(p))]
-            cands = [p for p in cands if fp_ok(e, p, e["size"])]
-            if len(cands) == 1:
-                relink(e, cands[0])
-            elif len(cands) > 1:
-                unsure.append((e, len(cands)))
+            name = os.path.basename(e["path"]).lower()
+            cands = [p for p in set(index.get(e.get("size"), [])) if os.path.basename(p).lower() == name
+                     and os.path.isfile(lp(p))]
+            if cands:
+                pick(e, cands)
         if folders:
             byname = collections.defaultdict(list)
             for n in self._walk_nodes(self.top_node):
@@ -13120,38 +13190,37 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                     relink(e, cands[0])
                 elif len(cands) > 1:
                     unsure.append((e, len(cands)))
-        if not quiet:      # deep pass: renamed files too, by size + fingerprint
-            done_ids = set(id(e) for e in fixed) | set(id(e) for e, _ in unsure)
-            rest = [e for e in files if id(e) not in done_ids and e.get("fp") and e.get("size")]
-            if rest:
-                print("%sLooking for %d rated file%s by content in %s ...%s" % (
+        # 2) the disk itself
+        done_ids = set(id(e) for e in fixed) | set(id(e) for e, _ in unsure)
+        rest = [e for e in files if id(e) not in done_ids and e.get("size")]
+        walk = rest and (not quiet or (getattr(self.sc, "scanned_dirs", 0) or 0) <= self.RV_WALK_MAX_DIRS)
+        stopped = False
+        if walk:
+            sizes = set(e["size"] for e in rest)
+            found = {}
+
+            class _Quiet(object):
+                def set(self, *a, **k):
+                    pass
+            live = Busy("looking for moved rated files") if quiet else Job("looking for rated files")
+            if not quiet:
+                print("%sLooking for %d rated file%s on the disk in %s ...%s" % (
                     C["b"], len(rest), "" if len(rest) == 1 else "s", top, C["x"]))
-                cands, how = self._same_size_files(self.top_node, set(e["size"] for e in rest),
-                                                   set(os.path.normcase(p) for p in taken))
-                qcache = {}
-                for e in rest:
-                    hits = []
-                    for p, sz in cands.items():
-                        if sz != e["size"] or _rv_key(p) in taken:
-                            continue
-                        try:
-                            if p not in qcache:
-                                qcache[p] = quick_hash(p, sz)[:16]
-                        except OSError:
-                            continue
-                        if qcache[p] == e["fp"]:
-                            hits.append(p)
-                    if len(hits) == 1:
-                        relink(e, hits[0])
-                    elif hits:
-                        unsure.append((e, len(hits)))
+            try:
+                with live:
+                    self._walk_sizes([lp(top)], sizes, set(), found, live if not quiet else _Quiet())
+            except KeyboardInterrupt:
+                stopped = True
+            for e in rest:
+                pick(e, [p for p, sz in found.items() if sz == e["size"]])
         if fixed:
             s.save()
         left = len(miss) - len(fixed)
+        were = lambda n: "it was" if n == 1 else "they were"
         if quiet:
             said = getattr(self, "_rv_said", {})          # the same "not found" line only once per scan per run
             if not fixed and said.get(_rv_key(top)) == left:
-                return 0, left
+                return None
             said[_rv_key(top)] = left
             self._rv_said = said
             if fixed or left:
@@ -13159,22 +13228,24 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                                           "%d rated item%s moved and %s found again. " % (
                                               len(fixed), "" if len(fixed) == 1 else "s",
                                               "was" if len(fixed) == 1 else "were") if fixed else "",
-                                          "%d not found where %s were (review missing | review fix)." % (
-                                              left, "it" if left == 1 else "they") if left else ""))
-            return len(fixed), left
+                                          "%d not found where %s (review missing | review fix)." % (
+                                              left, were(left)) if left else ""))
+            return None
         for line in lines:
             print(line)
         for e, n in unsure:
             print("  %s %s %s: %d possible matches, so dsize did not pick one" % (
                 T.mark("warn"), T.c("rating", "*" + e["r"]), e["path"], n))
+        if stopped:
+            print("  %s stopped with Ctrl+C - the search did not finish" % T.mark("warn"))
         print("%s%d of %d missing rated item%s found again.%s" % (
             C["b"], len(fixed), len(miss), "" if len(miss) == 1 else "s", C["x"]))
         if left:
-            print(T.hint("Still missing: %d (deleted outside dsize, or renamed folders). review missing lists them"
-                         " | review forget missing" % left))
+            print(T.hint("Still missing: %d (deleted outside dsize, renamed folders, or changed since rated). review"
+                         " missing lists them | review forget missing" % left))
         if other:
             print(T.c("meta", "  %d more on other drives: open that drive, then review fix." % other))
-        return len(fixed), left
+        return None
 
     def _rv_follow(self, old, new):
         """Moved/renamed through dsize: the rating goes along. Returns how many ratings moved."""

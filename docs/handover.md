@@ -1,9 +1,16 @@
-# dsize – project handover (v1.16.2, 2026-12-10)
+# dsize – project handover (v1.16.3, 2026-12-11)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.16.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.16.3.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.16.3 (1.16.2 test fixes)
+- `do_review` returns None (cmd stops on a true return; `_rv_fix` returned counts). `_rv_fix`: index pass (name+size), then disk pass via `_walk_sizes` over the scan root (same size, same name first, fingerprint; renamed files too); on scan open only when `sc.scanned_dirs <= RV_WALK_MAX_DIRS` (30,000), under `Busy`. Returns None.
+- `Busy(Live)` (dots after 0.3 s; still line when anim off; nothing piped) around save_cache, saved-scan/previous/snapshot loads. `snap_save(from_file=)` gzips the cache file instead of pickling again.
+- `Theme.rating_face(r)` / `RATING_FACES`. `_restore_list` (numbered, names, from -> to; `self.restore_list` makes `restore 2` work).
+- Hunter: `_hunt_ask` wraps `_hunt_questions` (no raw errors); `T.code("meta")` (was `C["meta"]`, KeyError with colours on); `hunt_clean_name`.
+- Run the suite with `dsize.T.color = "256"` too: Linux tests are colourless by default and miss colour-only paths.
 
 ## New in 1.16.2 (review ratings, Chokepoint Labs)
 - Module: `RATINGS` (5 4 3 2 1 0 K D = list order), `RATING_SAY`, `norm_rating`, `RATING_TOKEN` (*5/*D in T.hint take the new `rating` colour token, lime A3E635, in COLOUR_ELEMENTS/legend), `_rv_key` (normcase/normpath), `_rv_split` (drive anchor + rest), `ReviewStore` (review.gz in data_dir: gzip text, `dsize-review 1`, `@<anchor>` lines, then `rating TAB rel TAB size TAB mtime TAB fp` where fp = quick_hash[:16] for files or `/files` for folders; load again only when mtime/size of the file changed, checked at most once a second; save atomic, gzip mtime 0; `follow(old,new)`, `drop(paths)`), `review_store()` (one store per data dir), `file_fingerprint` (skips online-only cloud files).
