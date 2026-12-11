@@ -1,5 +1,10 @@
-dsize 1.16.2 - portable disk space auditor for Windows
+dsize 1.16.3 - portable disk space auditor for Windows
 ====================================================
+
+NEW IN 1.16.3
+  restore                          numbered move batches with the first names and from where to where; restore 2
+  saving the scan ...              blinking dots while a big scan is saved or loaded
+  review fix                       now also searches the disk (moved or renamed after the saved scan)
 
 REVIEW RATINGS (1.16.2)
   rate 3 5 | rate 1-4 d | rate 2 k | rate 3 -   rate items of any list *0 (worst) to *5 (must keep), *K keep, *D delete;

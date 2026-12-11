@@ -6,12 +6,19 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
-Waiting for the next release (Chokepoint Labs: no separate small release for this).
+## [1.16.3] - 2026-12-11
+
+Fixes and small requests from Chokepoint Labs' 1.16.2 Windows test (everything OK except two review self-heal lines), plus two things he asked for during the test. Bench results from that test: scan 1.10x and 0.95x against 1.15.5 (no clear gain on his drives), and the bulk folder read was 0.76x the speed of `os.scandir`, so dsize keeps `os.scandir`.
 
 ### Added
+- **Dee reacts to the rating** (Chokepoint Labs): `(◕‿◕)✓` for *5 and *K, `(◕‿◕)` *4, `(◕_◕)` *3, `(◑_◑)` *2, `(◔_◔)` *1, `(○_○)` *0, `(x_x)` *D (ASCII forms in ascii mode; `Done:` in plain mode). Rating nothing now says "Nothing was rated." instead of "0 items rated".
+- **`restore` says what each move batch holds** (Chokepoint Labs: the list showed only time stamps). Each batch is numbered, with its date and time, item count and size, the first three names (`+N more`), and from where to where; `restore 2` restores batch 2 of the list (the batch name and `restore last` still work).
 - **Busy dots while dsize saves or loads a scan** (Chokepoint Labs, during the 1.16.2 test: "it waits 3-4 seconds after the scan before showing the ls output... a blinking dot or asterisk to show it did not hang"). The pause was `save_cache`: the whole scan tree is pickled to the scan file, and on the first scan of the day pickled a second time for the automatic snapshot. A new `Busy` live line (`  saving the scan ...`, dots blinking about 3 times a second) shows while that runs, and also for `loading the saved scan`, `loading the previous scan` (diff, compare) and `loading the snapshot`. It appears only after 0.3 s (no flicker on small scans). With the animation off it is one still line, cleared when done; piped output gets nothing.
 
 ### Fixed
+- **`review fix` ended dsize without a word** (sheet part 8). `do_review` passed on the result of the search (a pair of counts); Python's command loop treats any true value returned by a command as "quit". It now returns nothing, and a check over every command found no other command that could do this.
+- **A rated file moved in Explorer was not found when a saved scan was opened** (sheet part 8). The search only looked in the scan's own file index, and the saved scan did not know the move. Now, when the index has no match, dsize looks on the disk itself: every file of the same size under the scanned folder, same name first, confirmed by the fingerprint, so renamed files are found too. On opening a scan this runs for scans up to 30,000 folders (D:\ with 10,924 qualifies; it shows `looking for moved rated files` with dots); `review fix` always runs it, with a progress line, Ctrl+C stops it.
+- "1 not found where it were" now reads "where it was".
 - **`hunt new <name>` stopped at once with `Error: 'meta'`** (Chokepoint Labs' 1.16.2 Windows test, `hunt new [iphone]`). The question line asked for a colour code under a name that only the theme knows, so it failed whenever colours are on (always on Windows) and never in the Linux tests, which run without colour. Now uses the theme's code. The whole automated suite was also run with colours forced on: no other such failure.
 - `hunt new` and `hunt edit` never show a raw error any more: an unexpected problem says what happened, that nothing was saved, and offers `hunt new <name> notepad`.
 - Names typed with brackets or quotes (`hunt new [iphone]`, `<Tax papers>`, `"my hunt"`) or with the command repeated (`hunt new hunt new Tax papers`) now mean the name inside.
@@ -21,7 +28,8 @@ Waiting for the next release (Chokepoint Labs: no separate small release for thi
 
 ### Tested
 - `TestBusy` (2): nothing drawn when piped, dots drawn on a console, nothing for work under 0.3 s, snapshot made from the cache file loads with the same tree. Hand-run in a pseudo-terminal.
-- `TestHuntColourName` (3, plus inherited Hunter tests): guided `hunt new [iphone]` with colours on (fails on 1.16.2, passes now), name cleaning, a plain message instead of a raw error. Full suite: 294 passed, 4 skipped, with colours off and again with colours forced on (Python 3.13, Linux).
+- `TestHuntColourName` (3, plus inherited Hunter tests): guided `hunt new [iphone]` with colours on (fails on 1.16.2, passes now), name cleaning, a plain message instead of a raw error.
+- `TestReview1163` (5): review fix/missing/forget never end the session; a saved scan older than the move still finds the file on opening; "where it was" wording; Dee's faces per rating; numbered restore list with names and from-where, `restore 1`. `TestReview` self-heal test now covers the disk search on opening and `review fix` for big scans. Reproduced both part 8 failures first (session ended after `review fix`; "not found" with a saved scan). Full suite: 299 passed, 4 skipped, with colours off and again forced on (Python 3.13, Linux); a run that watched every command's return value found none that would end the session.
 
 ## [1.16.2] - 2026-12-10
 

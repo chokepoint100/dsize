@@ -4233,10 +4233,20 @@ class TestReview(Base):
             b = self.browser()
         self.assertIn("found again", out.getvalue())
         self.assertEqual(dsize.review_store().rating(moved), "5")
-        # renamed too: the quick pass can't tell, review fix finds it by size + fingerprint
+        # renamed too: found on the disk by size + fingerprint when the scan opens (small scan) ...
         renamed = os.path.join(self.folder_b, "deep", "other name.bin")
         os.rename(self.big2, renamed)
         with contextlib.redirect_stdout(io.StringIO()):
+            b = self.browser()
+        self.assertEqual(dsize.review_store().rating(renamed), "K")
+        # ... and by review fix when the scan is too big for that on opening
+        os.rename(renamed, self.big2)
+        dsize._REVIEW_STORES.clear()
+        s = dsize.review_store()
+        s.follow(renamed, self.big2)
+        s.save()
+        os.rename(self.big2, renamed)
+        with mock.patch.object(dsize.Browser, "RV_WALK_MAX_DIRS", 0), contextlib.redirect_stdout(io.StringIO()):
             b = self.browser()
         self.assertIn(self.big2, self.run_cmd(b, "review missing"))
         out = self.run_cmd(b, "review fix")
@@ -4351,3 +4361,71 @@ class TestHuntColourName(TestHunt115):
         self.assertIn("Nothing was saved", out)
         self.assertIn("hunt new Oops notepad", out)
         self.assertFalse(os.path.exists(os.path.join(self.app, "hunts", "oops.json")))
+
+
+class TestReview1163(Base):
+    """Chokepoint Labs' 1.16.2 Windows test: review fix ended dsize, self-heal missed a file moved after the saved scan,
+    Dee's face should follow the rating, restore list should say what each batch holds."""
+
+    def rate(self, b, path, r):
+        self.run_cmd(b, "top")
+        return self.run_cmd(b, "rate %d %s" % (self.top_index(b, path), r))
+
+    def test_review_fix_keeps_the_session_going(self):
+        b = self.browser()
+        self.rate(b, self.big1, "4")
+        os.rename(self.big1, os.path.join(self.folder_b, "big1.bin"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            for line in ("review fix", "review", "review missing", "review forget missing"):
+                self.assertFalse(b.onecmd(line), line)     # a true value ends cmdloop: dsize quit without a word
+
+    def test_saved_scan_older_than_the_move(self):
+        b = self.browser()
+        self.rate(b, self.big1, "4")
+        # the saved scan does not know the move (like a scan the change journal didn't bring up to date)
+        new = os.path.join(self.folder_b, "deep", "big1.bin")
+        os.rename(self.big1, new)
+        sc = b.sc
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dsize.Browser(b.top_node, sc)
+        self.assertIn("1 rated item moved and was found again", out.getvalue())
+        self.assertEqual(dsize.review_store().rating(new), "4")
+
+    def test_not_found_wording(self):
+        b = self.browser()
+        self.rate(b, self.big1, "4")
+        os.remove(self.big1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dsize.Browser(b.top_node, b.sc)
+        self.assertIn("1 not found where it was", out.getvalue())
+        self.assertNotIn("it were", out.getvalue())
+
+    def test_dee_face_follows_rating(self):
+        with mock.patch.object(dsize.T, "faces", True), mock.patch.object(dsize.T, "unicode", True):
+            self.assertIn("‿", dsize.T.rating_face("5"))
+            self.assertIn("✓", dsize.T.rating_face("K"))
+            self.assertIn("○_○", dsize.T.rating_face("0"))
+            self.assertIn("x_x", dsize.T.rating_face("D"))
+            self.assertNotEqual(dsize.T.rating_face("3"), dsize.T.rating_face("5"))
+        with mock.patch.object(dsize.T, "faces", True), mock.patch.object(dsize.T, "unicode", False):
+            self.assertIn("(.", dsize.T.rating_face("1"))
+        with mock.patch.object(dsize.T, "faces", False):
+            self.assertEqual(dsize.T.rating_face("D"), "Done:")
+
+    def test_restore_list_says_what_moved(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        self.run_cmd(b, "move %d" % self.top_index(b, self.big1), "MOVE 1")
+        self.run_cmd(b, "top")
+        self.run_cmd(b, "move %d" % self.top_index(b, self.big2), "MOVE 1")
+        out = self.run_cmd(b, "restore")
+        self.assertIn("big1.bin", out)
+        self.assertIn("big2.bin", out)
+        self.assertIn("1 item", out)
+        self.assertIn(os.path.join(self.root, "a"), out)          # from where
+        self.assertIn("restore 2", out)
+        self.run_cmd(b, "restore 1", "RESTORE 1")                  # number from the list = the first batch
+        self.assertTrue(os.path.exists(self.big1))
+        self.assertFalse(os.path.exists(self.big2))
