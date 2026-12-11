@@ -11025,7 +11025,19 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("  %s  %-24s %s" % (T.num(i), name, T.c("meta", desc)))
         print(T.hint("hunt <#|name> runs one (plan first) | hunt show <#> | hunt edit <#> | hunt new <name>", "meta"))
 
+    @staticmethod
+    def hunt_clean_name(name):
+        """Chokepoint Labs (1.16.2 test): 'hunt new [iphone]', 'hunt new <Tax papers>', 'hunt new hunt new Tax papers' and
+        quotes all mean the name inside."""
+        name = name.strip()
+        while re.match(r"^hunt\s+(new|make|create)\s+\S", name, re.I):
+            name = re.sub(r"^hunt\s+(new|make|create)\s+", "", name, flags=re.I).strip()
+        while len(name) >= 2 and name[0] + name[-1] in ("[]", "<>", '""', "''", "()", "{}"):
+            name = name[1:-1].strip()
+        return name
+
     def _hunt_new(self, name):
+        name = self.hunt_clean_name(name)
         words = name.split()
         notepad = bool(words) and words[-1].lower() in ("notepad", "blank", "template")
         if notepad:
@@ -11070,6 +11082,17 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         print(T.hint("Run it:  hunt %s   |  change it:  hunt edit %s   (or  hunt notepad %s)" % (slug, slug, slug)))
 
     def _hunt_ask(self, name, old):
+        """The questions, with any unexpected error turned into a plain message (1.16.2 test: a raw Error: 'meta')."""
+        try:
+            return self._hunt_questions(name, old)
+        except Exception as ex:          # never a raw KeyError: say what happened and that nothing was saved
+            print()
+            print("%s The questions stopped because of a problem in dsize (%s: %s). Nothing was saved."
+                  % (T.mark("error"), type(ex).__name__, ex))
+            print(T.hint("You can still make the profile in Notepad:  hunt new %s notepad" % name))
+            return None
+
+    def _hunt_questions(self, name, old):
         """1.16.1: make or change a profile by answering questions, so nobody has to edit JSON by hand.
         old: the current profile dict (hunt edit) - Enter keeps each value, a single - clears it."""
         old = old or {}
@@ -11085,7 +11108,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         def ask(question, cur, check, example=""):
             for _ in range(3):
                 try:
-                    ans = input("  %s %s[%s]%s: " % (question, C["meta"] if T.color != "none" else "", show(cur),
+                    ans = input("  %s %s[%s]%s: " % (question, T.code("meta"), show(cur),
                                                      C["x"])).strip()
                 except (EOFError, KeyboardInterrupt):
                     print()

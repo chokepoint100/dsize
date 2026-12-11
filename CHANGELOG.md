@@ -11,11 +11,17 @@ Waiting for the next release (Chokepoint Labs: no separate small release for thi
 ### Added
 - **Busy dots while dsize saves or loads a scan** (Chokepoint Labs, during the 1.16.2 test: "it waits 3-4 seconds after the scan before showing the ls output... a blinking dot or asterisk to show it did not hang"). The pause was `save_cache`: the whole scan tree is pickled to the scan file, and on the first scan of the day pickled a second time for the automatic snapshot. A new `Busy` live line (`  saving the scan ...`, dots blinking about 3 times a second) shows while that runs, and also for `loading the saved scan`, `loading the previous scan` (diff, compare) and `loading the snapshot`. It appears only after 0.3 s (no flicker on small scans). With the animation off it is one still line, cleared when done; piped output gets nothing.
 
+### Fixed
+- **`hunt new <name>` stopped at once with `Error: 'meta'`** (Chokepoint Labs' 1.16.2 Windows test, `hunt new [iphone]`). The question line asked for a colour code under a name that only the theme knows, so it failed whenever colours are on (always on Windows) and never in the Linux tests, which run without colour. Now uses the theme's code. The whole automated suite was also run with colours forced on: no other such failure.
+- `hunt new` and `hunt edit` never show a raw error any more: an unexpected problem says what happened, that nothing was saved, and offers `hunt new <name> notepad`.
+- Names typed with brackets or quotes (`hunt new [iphone]`, `<Tax papers>`, `"my hunt"`) or with the command repeated (`hunt new hunt new Tax papers`) now mean the name inside.
+
 ### Changed
 - **Faster save after a scan.** The automatic daily snapshot is now the scan file just written, gzipped as it is, instead of a second pickling of the whole tree. On a 271,000-folder test tree the save went from about 1.9 s to about 0.95 s (pickling 0.9 s, gzip copy 0.05 s); the snapshot file loads exactly as before.
 
 ### Tested
-- `TestBusy` (2): nothing drawn when piped, dots drawn on a console, nothing for work under 0.3 s, snapshot made from the cache file loads with the same tree. Hand-run in a pseudo-terminal. Full suite: 283 passed, 4 skipped (Python 3.13, Linux).
+- `TestBusy` (2): nothing drawn when piped, dots drawn on a console, nothing for work under 0.3 s, snapshot made from the cache file loads with the same tree. Hand-run in a pseudo-terminal.
+- `TestHuntColourName` (3, plus inherited Hunter tests): guided `hunt new [iphone]` with colours on (fails on 1.16.2, passes now), name cleaning, a plain message instead of a raw error. Full suite: 294 passed, 4 skipped, with colours off and again with colours forced on (Python 3.13, Linux).
 
 ## [1.16.2] - 2026-12-10
 
