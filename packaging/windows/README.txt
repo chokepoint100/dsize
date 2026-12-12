@@ -1,4 +1,4 @@
-dsize 1.16.5 - portable disk space auditor for Windows
+dsize 1.16.6 - portable disk space auditor for Windows
 ====================================================
 
 NEW IN 1.16.3
@@ -17,9 +17,9 @@ REVIEW RATINGS (1.16.2)
   folder, never in your files. dsize move/rename/restore take the rating along; dsize delete removes it.
 
 HUNTER WITHOUT HAND-EDITING (1.16.1)
-  hunt new Test hunt               asks a few questions (folders, name words, types, size, dates, copy or move)
+  hunt new profile "Test hunt"     asks a few questions (folders, name words, types, size, dates, copy or move)
                                    and saves the profile; Enter takes the suggestion, q stops
-  hunt edit test-hunt              the same questions with your answers; Enter keeps each one
+  hunt edit profile test-hunt      the same questions with your answers; Enter keeps each one
   hunt notepad test-hunt           the file itself; single backslashes, comments and trailing commas are fine,
                                    and a mistake is reported with its line and column
   whouse / whousing                other names for whouses

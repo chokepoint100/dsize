@@ -4,6 +4,21 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [1.16.6] - 2026-12-12
+
+Fixes from Chokepoint Labs' 1.16.5 sheet (everything else OK) and his request for `hunt new profile`.
+
+### Changed
+- **`hunt new profile "Tax papers"`** is now the documented form (Chokepoint Labs), likewise `hunt edit profile <name>`, `hunt show profile <name>`, `hunt notepad profile <name>`, in help, hints, the "Run it / change it" line and the README. The old `hunt new Tax papers` still works. Tab completion for hunt: `new edit show notepad folder`, then `profile`, then the profile names.
+- **Space notes moved off the move screens** (Chokepoint Labs: "too much information without real need"). The move confirmation and the restore list are back to their 1.16.4 lines; the full explanation is in `help space` (copy, move, restore, keep, delete), pointed to from `help move`. `keep` keeps four words: "Space: twice until the Recycle Bin is emptied."
+
+### Fixed
+- **`review fix` offered 7 identical copies for a rating whose file is in the Recycle Bin** (sheet part 2: `*4 D:\$RECYCLE.BIN\...\$REWLKKJ\Trip\b.mp4`, deleted from `D:\dsize-test\Trip_unsealed\Trip\b.mp4`). A rated item that is in the Recycle Bin (its path is inside the Bin, or the Bin's record says it was deleted from that path) is now set aside before any search: never matched to copies elsewhere, listed as `in the Recycle Bin (deleted <date>) - not searched for. Restore it in the Bin to keep the rating, or review forget missing`. When the deleted-from path already has its own rating, dsize says so instead of moving the rating silently.
+- **Hunt: impossible date range** (sheet part 1: changed after `6m` and before `6m` both gave 2026-06-13). The "Changed before" question now refuses a date that is not at least a day after "Changed after" and asks again; a profile with such a range says "nothing could match - change one of them".
+
+### Tested
+- `TestReviewBin1166` (2, with a fake Recycle Bin record and an identical copy elsewhere: no question, no relink to the copy), `TestHuntDates1166`, `TestHelpSpace1166` (help space; move screen has no Space line), `TestHuntProfileWord1166` (profile word, old form, completion). Full suite: 336 passed, 4 skipped, colours off and forced on (Python 3.13, Linux).
+
 ## [1.16.5] - 2026-12-12
 
 Fixes from Chokepoint Labs' 1.16.4 sheet (everything else OK), his question about moves and space, and the colour fix held back from 1.16.4.
