@@ -1,9 +1,15 @@
-# dsize – project handover (v1.16.6, 2026-12-12)
+# dsize – project handover (v1.17, 2026-12-12)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.16.6.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.17.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.17 (tidy release)
+- History: `hist_begin` (in `onecmd`, one batch per command line), `hist_add(op, src, dst, type, size, **extra)` at every file-changing site, `hist_load`, `hist_mark` (undone), `history.jsonl` in the data folder. Ops: rename move copy make recycle perma mkdir rmdir link unlink binrestore binperma attr lock unlock; `UNDO_OPS` vs `NO_UNDO`. `TidyMixin` (a base of `Browser`) holds history, undo, rename (`_rename_one` = old single rename, `_rename_many`, `_renamed_tree`), tweak, safepoint, lock/unlock (`_recount`), longpaths.
+- Rename engine: `rename_tokens`, `parse_rename_rules`, `rename_apply`, `rename_pairs` (two passes via `.dsize-ren-*.tmp`). `longpaths_enabled()` reads LongPathsEnabled.
+- `safepoint_make` (`sr_create` = SRSetRestorePointW BEGIN/END_SYSTEM_CHANGE, packed structs; `sr_list` = PowerShell Get-ComputerRestorePoint, admin only). `_confirm` calls `_safepoint_before` after a typed phrase (safepoint auto).
+- Lock: `LOCK_NAME`, `LOCK_TXT`, `lock_refusal`, `unlock_flow` (uses `unseal_flow(mode="unlock")` then `unlock_into`), `cli_unlock` (`--unlock`), `lock_register` (HKCU `Software\Classes\Directory\shell\dsize.unlock`).
 
 ## New in 1.16.6 (1.16.5 test fixes)
 - `_rv_fix`: after `_rv_unbin`, missing entries in the Bin (`_rv_bin_map` or `in_recycle_bin`) are set aside before the index/disk search (never matched to copies). `move_space_note` removed; `help_space` holds the explanation. Hunt: `before - after < 1 day` refused (question + `hunt_load`). `do_hunt` drops a `profile` word after the subcommand; `complete_hunt`.

@@ -74,6 +74,17 @@ SEAL AND UNSEAL (1.15)
   seal register                    double-click on .dee files opens dsize (your Windows account only)
   There is NO passphrase recovery: a forgotten passphrase means the files are gone for good.
 
+TIDY (1.17)
+  rename 1-20 replace "IMG_" "Trip "   rename many at once; also: number, upper/lower/title, ext lower, tidy,
+  rename all "{date} {name}"          templates ({n} {date} {taken} {artist} {title} ...). Preview first, RENAME n.
+  undo                             take back the last file operation (rename, move, copy, delete to the Bin ...)
+  history                          every file operation, numbered;  undo 3  takes back entry 3
+  tweak 1-5 date from name         set modified dates from the name (or: from taken, a date); readonly/hidden on|off
+  longpaths                        paths over 260 characters and names other programs trip on
+  lock 3  |  unlock 3              lock a folder with a passphrase: it keeps its name, the files are sealed inside
+  lock register                    right-click any folder: Unlock with dsize (runs dsize-unlock.cmd)
+  safepoint                        Windows restore point (run as admin); safepoint auto on = before system changes
+
 
   whouses 3 | whouses "D:\x\a.docx"  (1.14.7) which programs have it open;  close 1 | end 1
   sort size | sort date | sort ext | sort name desc   (1.14.6) re-sort the list on screen
