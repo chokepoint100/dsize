@@ -4429,3 +4429,59 @@ class TestReview1163(Base):
         self.run_cmd(b, "restore 1", "RESTORE 1")                  # number from the list = the first batch
         self.assertTrue(os.path.exists(self.big1))
         self.assertFalse(os.path.exists(self.big2))
+
+
+class TestReviewCopies(Base):
+    """Chokepoint Labs' 1.16.3 test: three rated b.mp4 whose folders were renamed, with 9 identical copies on the disk:
+    review fix said '9 possible matches' and stopped. Now: folder names decide when they can, otherwise it asks."""
+
+    def setUp(self):
+        Base.setUp(self)
+        data = os.urandom(300000)
+        self.copies = []
+        for folder in ("Copy1\\Trip", "Copy2\\Trip", "view", "other"):
+            p = os.path.join(self.root, "t", *folder.split("\\"), "b.mp4")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+            os.utime(p, (1700000000, 1700000000))           # copies keep the date, like copy2 / Explorer
+            self.copies.append(p)
+
+    def test_folder_names_decide_or_it_asks(self):
+        b = self.browser()
+        self.run_cmd(b, 'rate "%s" 4' % self.copies[0])      # Copy1\Trip\b.mp4
+        self.run_cmd(b, 'rate "%s" k' % self.copies[2])      # view\b.mp4
+        # Copy1 renamed: Copy1x\Trip\b.mp4 matches 'Trip\b.mp4' best (Copy2\Trip too!) -> tie -> asked
+        os.rename(os.path.join(self.root, "t", "Copy1"), os.path.join(self.root, "t", "Copy1x"))
+        os.rename(os.path.join(self.root, "t", "view"), os.path.join(self.root, "t", "view2"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            b = self.browser()
+        out = self.run_cmd(b, "review fix", "1", "")
+        self.assertIn("identical copies found", out)
+        self.assertIn("Which one gets the rating?", out)
+        s = dsize.review_store()
+        moved = os.path.join(self.root, "t", "Copy1x", "Trip", "b.mp4")
+        self.assertEqual(s.rating(moved), "4")          # first in the list = best folder match (sorted)
+        self.assertIsNone(s.rating(os.path.join(self.root, "t", "view2", "b.mp4")))   # Enter = left missing
+        self.assertIn("duplicates", out)
+
+    def test_unique_folder_match_relinks_by_itself(self):
+        b = self.browser()
+        self.run_cmd(b, 'rate "%s" 5' % self.copies[0])
+        # remove the other Trip copy: Copy1x\Trip\b.mp4 is now the only 'Trip\b.mp4' among the copies
+        os.remove(self.copies[1])
+        os.rename(os.path.join(self.root, "t", "Copy1"), os.path.join(self.root, "t", "Copy1x"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.browser()
+        self.assertIn("found again", out.getvalue())
+        self.assertEqual(dsize.review_store().rating(os.path.join(self.root, "t", "Copy1x", "Trip", "b.mp4")), "5")
+
+    def test_open_line_names_duplicates(self):
+        b = self.browser()
+        self.run_cmd(b, 'rate "%s" 3' % self.copies[3])       # other\b.mp4
+        os.rename(os.path.join(self.root, "t", "other"), os.path.join(self.root, "t", "other2"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.browser()
+        self.assertIn("identical copies in several places; review fix asks which one", out.getvalue())

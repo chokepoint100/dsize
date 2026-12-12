@@ -1,9 +1,12 @@
-# dsize – project handover (v1.16.3, 2026-12-11)
+# dsize – project handover (v1.16.4, 2026-12-12)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.16.3.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.16.4.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.16.4 (identical copies in review self-heal)
+- `_rv_walk(top, sizes, names)` (skips RV_SKIP_DIRS: $Recycle.Bin, System Volume Information; real size via os.stat). `_rv_fix`: `same()` size+fp, `narrow()` = unique date match, then unique best path-tail match (>= 2 parts); else unsure -> `review fix` asks (input; Enter = leave missing).
 
 ## New in 1.16.3 (1.16.2 test fixes)
 - `do_review` returns None (cmd stops on a true return; `_rv_fix` returned counts). `_rv_fix`: index pass (name+size), then disk pass via `_walk_sizes` over the scan root (same size, same name first, fingerprint; renamed files too); on scan open only when `sc.scanned_dirs <= RV_WALK_MAX_DIRS` (30,000), under `Busy`. Returns None.

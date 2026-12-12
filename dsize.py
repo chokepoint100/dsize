@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.16.3"
+VERSION = "1.16.4"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -13110,12 +13110,46 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
 
     RV_WALK_MAX_DIRS = 30000      # opening a scan walks the disk for moved rated files only up to this many folders
 
+    RV_SKIP_DIRS = ("$recycle.bin", "system volume information", "recycler")
+
+    def _rv_walk(self, top, sizes, names):
+        """Every file under top whose size is in sizes or whose name (lower case) is in names, as {path: size}.
+        The Recycle Bin and System Volume Information are left out (deleted copies there are not 'moved'); links
+        are not followed. The size is the real one (os.stat), because a folder listing can show an old size."""
+        out, stack = {}, [lp(top)]
+        while stack:
+            path = stack.pop()
+            try:
+                it = os.scandir(path)
+            except OSError:
+                continue
+            with it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                        attrs = getattr(st, "st_file_attributes", 0)
+                        if Scanner.is_link(e, attrs, getattr(st, "st_reparse_tag", None)):
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            if e.name.lower() not in self.RV_SKIP_DIRS:
+                                stack.append(e.path)
+                            continue
+                        if attrs & CLOUD_ATTRS:
+                            continue
+                        if st.st_size in sizes or e.name.lower() in names:
+                            p = disp(e.path)
+                            out[p] = os.stat(lp(p)).st_size
+                    except OSError:
+                        pass
+        return out
+
     def _rv_fix(self, quiet=False):
         """Find rated items that moved inside the open scan's folder. 1) the scan's file index: same name and size,
         checked by fingerprint; folders by name and file count in the tree. 2) the disk itself (the saved scan may
-        be older than the move): every file of the same size, same name first, checked by fingerprint, so renamed
+        be older than the move): same size or same name, checked by size and fingerprint, same name first, so renamed
         files are found too. On opening a scan step 2 runs only for scans up to RV_WALK_MAX_DIRS folders; review fix
-        always runs it. One match = relinked; several = reported, not guessed.
+        always runs it. One match = relinked. Several (a copy elsewhere): the one with the rated file's date wins if
+        only one has it; otherwise review fix asks which one, and opening a scan says how many are unsure.
         Returns None (a do_ command's return value must stay None, or cmd ends the session)."""
         s = review_store()
         top = self.top_node.path()
@@ -13143,42 +13177,74 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             fixed.append(e)
             lines.append("  %s %s  %s %s %s" % (T.mark("done"), T.c("rating", "*" + e["r"]), old, T.g("arrow"), new))
 
-        def fp_ok(e, p, sz):
-            if not e.get("fp"):
-                return True
+        def same(e, p):
+            """Is p the rated file e: same size now, and the same fingerprint when e has one."""
             try:
-                return quick_hash(p, sz)[:16] == e["fp"]
+                st = os.stat(lp(p))
+                if st.st_size != e.get("size"):
+                    return False
+                return not e.get("fp") or quick_hash(p, st.st_size)[:16] == e["fp"]
             except OSError:
                 return False
 
+        def tail(a, b):
+            """How many path parts match from the end (b.mp4 = 1, Trip\\b.mp4 = 2 ...)."""
+            pa = os.path.normcase(os.path.normpath(a)).split(os.sep)
+            pb = os.path.normcase(os.path.normpath(b)).split(os.sep)
+            n = 0
+            while n < min(len(pa), len(pb)) and pa[-1 - n] == pb[-1 - n]:
+                n += 1
+            return n
+
+        def narrow(e, hits):
+            """Several identical files (copies): keep the one still carrying the rated file's date if only one does,
+            else the one whose folder names match the old path furthest back (Trip\\b.mp4 beats x\\b.mp4) if only
+            one does. Otherwise all of them stay, best first, and review fix asks."""
+            if len(hits) < 2:
+                return hits
+            if e.get("mtime"):
+                dated = []
+                for p in hits:
+                    try:
+                        if abs(os.stat(lp(p)).st_mtime - e["mtime"]) <= 2:
+                            dated.append(p)
+                    except OSError:
+                        pass
+                if len(dated) == 1:
+                    return dated
+                hits = dated or hits
+            score = dict((p, tail(e["path"], p)) for p in hits)
+            best = max(score.values())
+            top_hits = [p for p in hits if score[p] == best]
+            if best >= 2 and len(top_hits) == 1:
+                return top_hits
+            return sorted(hits, key=lambda p: (-score[p], p.lower()))
+
         def pick(e, cands):
-            """One file for entry e from same-size candidates: same name first, then any name (fingerprint only)."""
-            cands = [p for p in cands if _rv_key(p) not in taken]
+            """One file for entry e: same name first, then any name (only with a fingerprint)."""
+            cands = sorted(set(p for p in cands if _rv_key(p) not in taken), key=str.lower)
             name = os.path.basename(e["path"]).lower()
-            same = [p for p in cands if os.path.basename(p).lower() == name and fp_ok(e, p, e["size"])]
-            if len(same) == 1:
-                return relink(e, same[0])
-            if len(same) > 1:
-                return unsure.append((e, len(same)))
-            if not e.get("fp"):
-                return None                       # without a fingerprint a renamed file can't be told apart
-            other_names = [p for p in cands if os.path.basename(p).lower() != name and fp_ok(e, p, e["size"])]
-            if len(other_names) == 1:
-                relink(e, other_names[0])
-            elif other_names:
-                unsure.append((e, len(other_names)))
+            hits = narrow(e, [p for p in cands if os.path.basename(p).lower() == name and same(e, p)])
+            if not hits and e.get("fp"):
+                hits = narrow(e, [p for p in cands if os.path.basename(p).lower() != name and same(e, p)])
+            if len(hits) == 1:
+                relink(e, hits[0])
+                return True
+            if hits:
+                unsure.append((e, hits))
+                return True
+            return False
         # 1) the scan's index (no disk reads except fingerprints)
         index = collections.defaultdict(list)
         for b in list(self.sc.big) + list(getattr(self.sc, "media", [])) + list(getattr(self.sc, "docs", [])):
-            index[b[0]].append(b[2])
+            index[os.path.basename(b[2]).lower()].append(b[2])
         files = [e for e in miss if e["type"] == "file"]
         folders = [e for e in miss if e["type"] == "folder"]
+        rest = []
         for e in files:
-            name = os.path.basename(e["path"]).lower()
-            cands = [p for p in set(index.get(e.get("size"), [])) if os.path.basename(p).lower() == name
-                     and os.path.isfile(lp(p))]
-            if cands:
-                pick(e, cands)
+            cands = [p for p in index.get(os.path.basename(e["path"]).lower(), []) if os.path.isfile(lp(p))]
+            if not (cands and pick(e, cands)):
+                rest.append(e)
         if folders:
             byname = collections.defaultdict(list)
             for n in self._walk_nodes(self.top_node):
@@ -13189,30 +13255,43 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 if len(cands) == 1:
                     relink(e, cands[0])
                 elif len(cands) > 1:
-                    unsure.append((e, len(cands)))
+                    unsure.append((e, cands))
         # 2) the disk itself
-        done_ids = set(id(e) for e in fixed) | set(id(e) for e, _ in unsure)
-        rest = [e for e in files if id(e) not in done_ids and e.get("size")]
+        rest = [e for e in rest if e.get("size")]
         walk = rest and (not quiet or (getattr(self.sc, "scanned_dirs", 0) or 0) <= self.RV_WALK_MAX_DIRS)
         stopped = False
         if walk:
             sizes = set(e["size"] for e in rest)
-            found = {}
-
-            class _Quiet(object):
-                def set(self, *a, **k):
-                    pass
-            live = Busy("looking for moved rated files") if quiet else Job("looking for rated files")
+            names = set(os.path.basename(e["path"]).lower() for e in rest)
             if not quiet:
                 print("%sLooking for %d rated file%s on the disk in %s ...%s" % (
                     C["b"], len(rest), "" if len(rest) == 1 else "s", top, C["x"]))
+            found = {}
             try:
-                with live:
-                    self._walk_sizes([lp(top)], sizes, set(), found, live if not quiet else _Quiet())
+                with Busy("looking for moved rated files" if quiet else "looking on the disk"):
+                    found = self._rv_walk(top, sizes, names)
             except KeyboardInterrupt:
                 stopped = True
             for e in rest:
-                pick(e, [p for p, sz in found.items() if sz == e["size"]])
+                name = os.path.basename(e["path"]).lower()
+                pick(e, [p for p, sz in found.items() if sz == e["size"] or os.path.basename(p).lower() == name])
+        # several possible matches: ask (review fix in a console), else say so
+        if unsure and not quiet:
+            for e, hits in list(unsure):
+                hits = [p for p in hits if _rv_key(p) not in taken]
+                if not hits:
+                    continue
+                print("%s %s %s: %d identical copies found, dsize can't tell which one was rated:" % (
+                    T.mark("warn"), T.c("rating", "*" + e["r"]), e["path"], len(hits)))
+                for i, p in enumerate(hits, 1):
+                    print("  %s  %s" % (T.num(i), p))
+                try:
+                    ans = input("Which one gets the rating? number, Enter = leave it missing: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    ans = ""
+                if ans.isdigit() and 1 <= int(ans) <= len(hits):
+                    unsure = [u for u in unsure if u[0] is not e]
+                    relink(e, hits[int(ans) - 1])
         if fixed:
             s.save()
         left = len(miss) - len(fixed)
@@ -13224,18 +13303,20 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             said[_rv_key(top)] = left
             self._rv_said = said
             if fixed or left:
+                amb = (" - %d of them %s identical copies in several places; review fix asks which one" % (
+                    len(unsure), "has" if len(unsure) == 1 else "have")) if unsure else ""
                 print("%s Review: %s%s" % (T.mark("warn" if left else "done"),
                                           "%d rated item%s moved and %s found again. " % (
                                               len(fixed), "" if len(fixed) == 1 else "s",
                                               "was" if len(fixed) == 1 else "were") if fixed else "",
-                                          "%d not found where %s (review missing | review fix)." % (
-                                              left, were(left)) if left else ""))
+                                          "%d not found where %s%s (review missing | review fix)." % (
+                                              left, were(left), amb) if left else ""))
             return None
         for line in lines:
             print(line)
-        for e, n in unsure:
-            print("  %s %s %s: %d possible matches, so dsize did not pick one" % (
-                T.mark("warn"), T.c("rating", "*" + e["r"]), e["path"], n))
+        for e, hits in unsure:
+            print("  %s %s %s: %d identical copies found (duplicates), so dsize did not pick one" % (
+                T.mark("warn"), T.c("rating", "*" + e["r"]), e["path"], len(hits)))
         if stopped:
             print("  %s stopped with Ctrl+C - the search did not finish" % T.mark("warn"))
         print("%s%d of %d missing rated item%s found again.%s" % (
