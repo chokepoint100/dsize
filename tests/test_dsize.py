@@ -3729,7 +3729,7 @@ class TestHunt1161(TestHunt115):
             self.assertIn(words, msg)
         b = self.browser()
         out = self.run_cmd(b, "hunt show test-hunt")
-        self.assertIn("hunt edit test-hunt", out)
+        self.assertIn("hunt edit profile test-hunt", out)
         self.assertIn("can't run", self.run_cmd(b, "hunt"))
 
     def test_guided_new_then_run(self):
@@ -4359,7 +4359,7 @@ class TestHuntColourName(TestHunt115):
         with mock.patch.object(dsize.Browser, "_hunt_questions", side_effect=KeyError("x")):
             out = self.run_cmd(b, "hunt new Oops")
         self.assertIn("Nothing was saved", out)
-        self.assertIn("hunt new Oops notepad", out)
+        self.assertIn("hunt new profile Oops notepad", out)
         self.assertFalse(os.path.exists(os.path.join(self.app, "hunts", "oops.json")))
 
 
@@ -4605,7 +4605,7 @@ class TestReviewBin1165(Base):
         b._bin_folders = lambda: [(self.root, self.bin)]
         self.assertIn("Not where it was", self.run_cmd(b, "review"))
         out = self.run_cmd(b, "review fix")
-        self.assertIn("is in the Recycle Bin", out)
+        self.assertIn("in the Recycle Bin", out)
         s = dsize.review_store()
         self.assertEqual(s.rating(self.orig), "4")
         self.assertIsNone(s.rating(inbin))
@@ -4614,12 +4614,96 @@ class TestReviewBin1165(Base):
         self.assertIn("Every rated item is where it was", self.run_cmd(b, "review missing"))
 
 
-class TestMoveSpace1165(Base):
-    """1.16.5 (Chokepoint Labs: does a restorable move take more space than a copy?): the move screens say what it costs."""
+class TestReviewBin1166(TestReviewBin1165):
+    """1.16.6 (Chokepoint Labs' 1.16.5 test): review fix offered 7 identical copies for a rating whose file is in the
+    Recycle Bin. A deleted file is never searched for."""
 
-    def test_space_note(self):
-        note = dsize.move_space_note([self.big1], os.path.join(self.root, "_dsize_moved", "x"), holding=True)
-        self.assertIn("no extra space", note)
-        self.assertIn("holding folder is emptied", note)
-        with mock.patch.object(dsize, "same_volume", return_value=False):
-            self.assertIn("never kept twice", dsize.move_space_note([self.big1], "/elsewhere"))
+    def setUp(self):
+        TestReviewBin1165.setUp(self)
+        p = mock.patch.object(dsize, "bin_folders", lambda: [(self.root, self.bin)])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_binned_rating_is_not_matched_to_copies(self):
+        b = self.browser()
+        self.run_cmd(b, 'rate "%s" 4' % self.orig)
+        copy = os.path.join(self.root, "t", "Other", "b.mp4")
+        os.makedirs(os.path.dirname(copy))
+        with open(copy, "wb") as f:
+            f.write(self.blob)
+        self.to_bin()
+        with contextlib.redirect_stdout(io.StringIO()):
+            b = self.browser()
+        b._bin_folders = lambda: [(self.root, self.bin)]
+        out = self.run_cmd(b, "review fix", "1")
+        self.assertNotIn("Which one gets the rating?", out)
+        self.assertIn("in the Recycle Bin", out)
+        s = dsize.review_store()
+        self.assertEqual(s.rating(self.orig), "4")
+        self.assertIsNone(s.rating(copy))
+
+    def test_inside_bin_with_copy_points_back_only(self):
+        inbin = self.to_bin()
+        copy = os.path.join(self.root, "t", "Other", "b.mp4")
+        os.makedirs(os.path.dirname(copy))
+        with open(copy, "wb") as f:
+            f.write(self.blob)
+        s = dsize.review_store()
+        s.put({"path": inbin, "r": "4", "size": len(self.blob), "mtime": int(os.stat(inbin).st_mtime),
+               "type": "file", "fp": dsize.quick_hash(inbin, len(self.blob))[:16]})
+        s.save()
+        with contextlib.redirect_stdout(io.StringIO()):
+            b = self.browser()
+        b._bin_folders = lambda: [(self.root, self.bin)]
+        out = self.run_cmd(b, "review fix", "1")
+        self.assertIn("in the Recycle Bin", out)
+        self.assertNotIn("Which one gets the rating?", out)
+        s = dsize.review_store()
+        self.assertEqual(s.rating(self.orig), "4")
+        self.assertIsNone(s.rating(copy))
+
+
+class TestHuntDates1166(TestHunt115):
+    def test_after_not_before_is_refused(self):
+        b = self.browser()
+        out = self.run_cmd(b, "hunt new Dd", self.home, "tax", "", "", "", "6m", "6m", "1m", "", "")
+        self.assertIn("before must be later", out)
+        prof, _ = dsize.hunt_load(os.path.join(self.app, "hunts", "dd.json"))
+        self.assertLess(prof["after"], prof["before"])
+        p = os.path.join(self.app, "hunts", "bad.json")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write('{"search": ["%s"], "name_contains": ["tax"], "modified": {"after": "6m", "before": "6m"}}'
+                    % self.home.replace("\\", "/"))
+        with self.assertRaises(ValueError) as cm:
+            dsize.hunt_load(p)
+        self.assertIn("nothing could match", str(cm.exception))
+
+
+class TestHelpSpace1166(Base):
+    def test_help_space_and_quiet_move_screen(self):
+        b = self.browser()
+        out = self.run_cmd(b, "help space")
+        self.assertIn("restorable move costs no extra space", out)
+        self.run_cmd(b, "top")
+        self.assertNotIn("Space:", self.run_cmd(b, "move 1", "no"))
+
+
+class TestHuntProfileWord1166(TestHunt115):
+    """1.16.6 (Chokepoint Labs): hunt new profile "xxxx" is the documented form; hunt new xxxx still works."""
+
+    def test_profile_word(self):
+        b = self.browser()
+        out = self.run_cmd(b, 'hunt new profile "Tax 2"', self.home, "tax", "", "", "", "", "", "", "")
+        self.assertTrue(os.path.exists(os.path.join(self.app, "hunts", "tax-2.json")))
+        self.assertIn("hunt edit profile tax-2", out)
+        self.run_cmd(b, "hunt new Old way", self.home, "tax", "", "", "", "", "", "", "")
+        self.assertTrue(os.path.exists(os.path.join(self.app, "hunts", "old-way.json")))
+        self.assertIn("Hunt: Tax 2", self.run_cmd(b, "hunt show profile tax-2"))
+        self.assertEqual(dsize.Browser.hunt_clean_name('hunt new profile "x y"'), "x y")
+
+    def test_tab_completion(self):
+        b = self.browser()
+        self.profile()
+        self.assertIn("new ", b.complete_hunt("n", "hunt n", 5, 6))
+        self.assertEqual(b.complete_hunt("p", "hunt new p", 9, 10), ["profile "])
+        self.assertIn("tax-papers ", b.complete_hunt("", "hunt edit profile ", 18, 18))

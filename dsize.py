@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.16.5"
+VERSION = "1.16.6"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -292,7 +292,7 @@ HINT_SWITCHES = set((
     " junction shortcut auto quick full history test now exact near clean apps min unicode ascii dark reader campbell"
     " large font size fonttest md5 sha1 sha256 name video audio image pdf word excel ppt text with details contains"
     " drive by path go folder where adv advanced label source date year day ext reset html csv list info register"
-    " unregister remove new edit run prev auto perma fix missing forget everywhere folders").split())
+    " unregister remove new edit run prev auto perma fix missing forget everywhere folders profile").split())
 CHANGE_WORDS = set("move delete perma paste copy clean restore flush purge keep".split())     # these make a mem/dupes phrase 'change'
 HINT_STARTERS = set("| or then next: use: now: try: e.g. e.g.: type with also basket: example: examples:".split())
 
@@ -3900,18 +3900,6 @@ def fs_name(path):
     return None
 
 
-def move_space_note(paths, dest, holding=False):
-    """1.16.5 (Chokepoint Labs: does a restorable move use more space than a copy?): one line on what a move costs in space.
-    A move keeps one copy only; restore needs just the small list of what went where."""
-    same = all(same_volume(p, dest) for p in paths) if paths else True
-    if same:
-        return ("Space: same drive, so each item is just renamed - no extra space is used, and none is freed until"
-                " %s." % ("the holding folder is emptied (delete it, or  move last <folder>  to another drive)"
-                          if holding else "you delete them or move them to another drive"))
-    return ("%sSpace: other drive - each item is copied, checked, then removed here, so it is never kept twice once"
-            " done (slower, and needs free space there).%s" % (C["y"], C["x"]))
-
-
 def same_volume(a, b):
     """True when both paths are on the same drive (hard links only work there)."""
     try:
@@ -5612,6 +5600,9 @@ def hunt_load(path):
     prof["after"] = _hunt_date(mod.get("after"), "modified after")
     prof["before"] = _hunt_date(mod.get("before"), "modified before")
     prof["after_raw"], prof["before_raw"] = str(mod.get("after") or ""), str(mod.get("before") or "")
+    if prof["after"] and prof["before"] and prof["before"] - prof["after"] < 86400:
+        raise ValueError("modified: changed after %s and before %s leaves no dates in between, so nothing could match"
+                         " - change one of them (hunt edit)" % (fd(prof["after"]), fd(prof["before"])))
     prof["include_system"] = bool(raw.get("include_system"))
     act = str(raw.get("action") or "copy").lower()
     if act not in ("copy", "move"):
@@ -6106,7 +6097,7 @@ def hunt_cli(word, auto=False):
         if word:
             print("No hunt profile called %s." % word)
         if not profs:
-            print("No hunt profiles yet. Inside dsize:  hunt new <name>  makes one by asking a few questions (saved in %s)." % hunt_dirs()[0])
+            print("No hunt profiles yet. Inside dsize:  hunt new profile <name>  makes one by asking a few questions (saved in %s)." % hunt_dirs()[0])
             return
         print("Hunt profiles:")
         keys = list(profs)
@@ -10940,23 +10931,26 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
 
     # --- 1.15: Hunter ---
     def do_hunt(self, arg):
-        r"""hunt | hunt <name> | hunt new <name> | hunt edit <name> | hunt show <name> | hunt folder   run saved hunts
+        r"""hunt | hunt <name> | hunt new profile <name> | hunt edit profile <name> | hunt show profile <name> | hunt folder   run saved hunts
                  A hunt profile (a small .json file in dsize's hunts folder) says where to look, what to look for
                  (name words, types, size, dates, words inside documents) and where to COPY what it finds.
-                 hunt new Tax papers   make a profile by answering a few questions (folders, name words,
-                                       types, size, dates, copy or move, where to put them)
-                 hunt edit <name>      the same questions, Enter keeps each answer
-                 hunt notepad <name>   change the file itself in Notepad (hunt new <name> notepad = template)
+                 hunt new profile "Tax papers"   make a profile by answering a few questions (folders, name
+                                       words, types, size, dates, copy or move, where to put them)
+                                       (hunt new Tax papers works too)
+                 hunt edit profile <name>   the same questions, Enter keeps each answer
+                 hunt notepad profile <name>   change the file itself in Notepad (... <name> notepad = template);
                                        single backslashes, comments and trailing commas are fine there
                  hunt Tax papers       show the plan; Enter starts it, n cancels. Matches are copied (the
                                        originals are not touched) into <destination>\<name>_<date_time>\ with
                                        hunt_report.html, which opens in your browser.
-                 hunt show <name>      the plan only;  hunt  lists the profiles
+                 hunt show profile <name>      the plan only;  hunt  lists the profiles
                  Hunter always runs in this visible window with you at the keyboard: it shows its plan, waits for
                  you, and writes the report. "action": "move" in a profile still needs the typed MOVE phrase.
                  Outside dsize: dsize-hunt.cmd (double-click), or  dsize --hunt <name> [--auto]  (5 s countdown)."""
         words = arg.split()
         sub = words[0].lower() if words else ""
+        if len(words) > 2 and words[1].lower() in ("profile", "profiles") and sub not in ("list", "ls", "folder"):
+            words = words[:1] + words[2:]          # 1.16.6 (Chokepoint Labs): hunt new profile "Tax papers" = hunt new Tax papers
         rest = " ".join(words[1:]).strip().strip('"')
         if not sub or sub in ("list", "ls"):
             return self._hunt_list()
@@ -10983,7 +10977,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 cur = lenient_json(open(path, encoding="utf-8-sig", errors="replace").read(), os.path.basename(path))
             except ValueError as ex:
                 print("%s %s" % (T.mark("warn"), ex))
-                print(T.hint("Fix that line:  hunt notepad %s   or start again:  hunt new <other name>"
+                print(T.hint("Fix that line:  hunt notepad profile %s   or start again:  hunt new profile <other name>"
                              % os.path.splitext(os.path.basename(path))[0]))
                 return
             if not isinstance(cur, dict):
@@ -11006,7 +11000,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             except ValueError as ex:
                 print("%s %s" % (T.mark("warn"), ex))
                 slug = os.path.splitext(os.path.basename(path))[0]
-                print(T.hint("Fix it:  hunt edit %s  (answers questions)  or  hunt notepad %s" % (slug, slug)))
+                print(T.hint("Fix it:  hunt edit profile %s  (answers questions)  or  hunt notepad profile %s" % (slug, slug)))
                 return
             show_hunt_plan(prof, notes)
             print(T.hint("Run it:  hunt %s" % prof["name"]))
@@ -11021,7 +11015,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         except ValueError as ex:
             print("%s %s" % (T.mark("warn"), ex))
             slug = os.path.splitext(os.path.basename(path))[0]
-            print(T.hint("Fix it:  hunt edit %s  (answers questions)  or  hunt notepad %s" % (slug, slug)))
+            print(T.hint("Fix it:  hunt edit profile %s  (answers questions)  or  hunt notepad profile %s" % (slug, slug)))
             return
         rows = hunt_run(prof, notes)
         if rows:
@@ -11047,7 +11041,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
 
     def _hunt_path(self, word):
         if not word:
-            print(T.hint("Say which hunt:  hunt <name>   (hunt lists them,  hunt new <name>  makes one)"))
+            print(T.hint("Say which hunt:  hunt <name>   (hunt lists them,  hunt new profile <name>  makes one)"))
             return None
         profs = hunt_profiles()
         if word.isdigit() and getattr(self, "hunt_list", None) and 0 < int(word) <= len(self.hunt_list):
@@ -11055,14 +11049,14 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         path = hunt_find(word)
         if not path:
             print(T.hint("No hunt profile called %s. %s" % (word, "hunt lists them." if profs else
-                                                                "Make one:  hunt new %s" % word)))
+                                                                "Make one:  hunt new profile %s" % word)))
         return path
 
     def _hunt_list(self):
         profs = hunt_profiles()
         self.hunt_list = list(profs.values())
         if not profs:
-            print("No hunt profiles yet. %s" % T.hint("Make one:  hunt new Tax papers   (it opens in Notepad to edit)"))
+            print("No hunt profiles yet. %s" % T.hint("Make one:  hunt new profile \"Tax papers\"   (it opens in Notepad to edit)"))
             print(T.c("meta", "Profiles live in %s" % self._hunt_home()))
             return
         print("%sHunt profiles%s" % (C["b"], C["x"]))
@@ -11076,15 +11070,15 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             except ValueError as ex:
                 name, desc = os.path.splitext(os.path.basename(p))[0], T.c("warn", "can't run: %s" % str(ex).split("\n")[0][:70])
             print("  %s  %-24s %s" % (T.num(i), name, T.c("meta", desc)))
-        print(T.hint("hunt <#|name> runs one (plan first) | hunt show <#> | hunt edit <#> | hunt new <name>", "meta"))
+        print(T.hint("hunt <#|name> runs one (plan first) | hunt show profile <#> | hunt edit profile <#> | hunt new profile <name>", "meta"))
 
     @staticmethod
     def hunt_clean_name(name):
-        """Chokepoint Labs (1.16.2 test): 'hunt new [iphone]', 'hunt new <Tax papers>', 'hunt new hunt new Tax papers' and
+        """Chokepoint Labs (1.16.2 test): 'hunt new [iphone]', 'hunt new <Tax papers>', 'hunt new hunt new Tax papers', 'hunt new profile "x"' and
         quotes all mean the name inside."""
         name = name.strip()
-        while re.match(r"^hunt\s+(new|make|create)\s+\S", name, re.I):
-            name = re.sub(r"^hunt\s+(new|make|create)\s+", "", name, flags=re.I).strip()
+        while re.match(r"^(hunt\s+(new|make|create)\s+(profile\s+)?|profile\s+)\S", name, re.I):
+            name = re.sub(r"^(hunt\s+(new|make|create)\s+(profile\s+)?|profile\s+)", "", name, flags=re.I).strip()
         while len(name) >= 2 and name[0] + name[-1] in ("[]", "<>", '""', "''", "()", "{}"):
             name = name[1:-1].strip()
         return name
@@ -11096,12 +11090,12 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if notepad:
             name = " ".join(words[:-1])
         if not name:
-            print(T.hint("Give it a name:  hunt new Tax papers"))
+            print(T.hint("Give it a name:  hunt new profile \"Tax papers\""))
             return
         d = self._hunt_home()
         path = os.path.join(d, hunt_slug(name) + ".json")
         if os.path.exists(path):
-            print(T.hint("%s already exists. Change it:  hunt edit %s" % (path, hunt_slug(name))))
+            print(T.hint("%s already exists. Change it:  hunt edit profile %s" % (path, hunt_slug(name))))
             return
         if notepad or not interactive():
             prof = collections.OrderedDict(HUNT_TEMPLATE)
@@ -11132,7 +11126,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return
         show_hunt_plan(p, notes)
         slug = os.path.splitext(os.path.basename(path))[0]
-        print(T.hint("Run it:  hunt %s   |  change it:  hunt edit %s   (or  hunt notepad %s)" % (slug, slug, slug)))
+        print(T.hint("Run it:  hunt %s   |  change it:  hunt edit profile %s   (or  hunt notepad profile %s)" % (slug, slug, slug)))
 
     def _hunt_ask(self, name, old):
         """The questions, with any unexpected error turned into a plain message (1.16.2 test: a raw Error: 'meta')."""
@@ -11142,7 +11136,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print()
             print("%s The questions stopped because of a problem in dsize (%s: %s). Nothing was saved."
                   % (T.mark("error"), type(ex).__name__, ex))
-            print(T.hint("You can still make the profile in Notepad:  hunt new %s notepad" % name))
+            print(T.hint("You can still make the profile in Notepad:  hunt new profile %s notepad" % name))
             return None
 
     def _hunt_questions(self, name, old):
@@ -11244,7 +11238,16 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
 
         def date(field):
             def check(a):
-                _hunt_date(a, field)
+                t = _hunt_date(a, field)
+                if field == "changed before":       # 1.16.6: after 6m + before 6m = an empty range
+                    m2 = prof.get("modified") if isinstance(prof.get("modified"), dict) else {}
+                    try:
+                        t0 = _hunt_date(m2.get("after"), "changed after")
+                    except ValueError:
+                        t0 = None
+                    if t and t0 and t - t0 < 86400:
+                        raise ValueError("changed after is %s, so before must be later than that (nothing could"
+                                         " match)" % fd(t0))
                 return a
             return check
 
@@ -11327,7 +11330,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                     prof["name_contains"] = v
         for k in ("exclude", "include_system", "layout", "notes"):
             prof.setdefault(k, HUNT_TEMPLATE[k] if k != "notes" else
-                            "Made with hunt new. Change it with: hunt edit %s" % hunt_slug(name))
+                            "Made with hunt new. Change it with: hunt edit profile %s" % hunt_slug(name))
         order = [k for k in HUNT_KEYS if k in prof] + [k for k in prof if k not in HUNT_KEYS]
         return collections.OrderedDict((k, prof[k]) for k in order)
 
@@ -12079,7 +12082,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  move 2 here | move mem D:\\Sorted   here = the folder you are looking at; mem = the basket
                  ... tree     keep each item's original folder path under it (default: side by side)
                  Nothing there is ever overwritten (a different file with the same name arrives as 'name (2)').
-                 Typed MOVE phrase first; 'restore' undoes it. Moving out of a cloud-synced folder removes the
+                 Typed MOVE phrase first; 'restore' undoes it (help space: what it costs). Moving out of a cloud-synced folder removes the
                  items from the cloud too: the phrase then ends in OUT OF THE CLOUD.
 move <#s|all>    no folder: to a holding folder <drive>\\_dsize_moved\\<date_time>\\ (original paths kept)
                  Finish it later in one line:  move last D:\\Final folder   (last  lists them first)
@@ -12109,7 +12112,9 @@ move <#s|all>    no folder: to a holding folder <drive>\\_dsize_moved\\<date_tim
             plan.append((t, sz, mt, p, os.path.join(dest, rel)))
         notes = ["Destination: %s" % dest]
         drives = set(os.path.splitdrive(os.path.normcase(x[3]))[0] for x in items)
-        notes.append(move_space_note([x[3] for x in items], dest, holding=True))
+        drives = set(os.path.splitdrive(os.path.normcase(x[3]))[0] for x in items)
+        if IS_WIN and drives and drives != {os.path.splitdrive(os.path.normcase(dest))[0]}:
+            notes.append("%sOther drive: files are copied then removed - slower, and needs free space there.%s" % (C["y"], C["x"]))
         notes.append("Undo later with:  restore %s" % stamp)
         notes += self.check_notes
         phrase, warnings = "MOVE %d" % len(items), []
@@ -12474,8 +12479,6 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             print("       %s" % (sample or T.c("meta", "(empty)")))
             print("       %s" % T.c("meta", "from %s %s %s   batch %s" % (folder("original"), T.g("arrow"),
                                                                          folder("moved_to"), stamp)))
-        print("  " + T.c("meta", "A move keeps no second copy: restore only needs the small list of what went where,"
-                                 " so a restorable move never takes more space than the files themselves."))
         print(T.hint("Use: restore 2   (number from this list) | restore last | restore <batch>"))
 
     def do_restore(self, arg):
@@ -13152,7 +13155,12 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         n = 0
         for e in inbin:
             orig = (where.get(_rv_key(e["path"])) or (None, 0))[0]
-            if not orig or _rv_key(orig) in s.items:
+            if not orig:
+                continue
+            if _rv_key(orig) in s.items:
+                if not quiet:
+                    print("  %s %s %s is in the Recycle Bin; %s already has its own rating, so this one stays as it is"
+                          % (T.mark("warn"), T.c("rating", "*" + e["r"]), e["path"], orig))
                 continue
             old = e["path"]
             s.forget(old)
@@ -13278,6 +13286,25 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         top = self.top_node.path()
         self._rv_unbin(quiet)
         miss = [e for e in s.items.values() if inside(e["path"], top) and self._rv_live(e) is None]
+        # 1.16.6 (Chokepoint Labs' 1.16.5 test): a rated file that is in the Recycle Bin was deleted. It is never searched
+        # for (its identical copies elsewhere are other files): it stays missing until restored or forgotten.
+        inbin = self._rv_bin_map(miss)
+        binned = [e for e in miss if _rv_key(e["path"]) in inbin or in_recycle_bin(e["path"])]
+        if binned:
+            ids = set(id(e) for e in binned)
+            miss = [e for e in miss if id(e) not in ids]
+            if not quiet:
+                for e in binned:
+                    when = (inbin.get(_rv_key(e["path"])) or (None, 0))[1]
+                    print(T.hint("  %s %s %s: in the Recycle Bin%s - not searched for. Restore it in the Bin to keep"
+                                 " the rating, or  review forget missing" % (
+                                     T.mark("warn"), T.c("rating", "*" + e["r"]), e["path"],
+                                     " (deleted %s)" % fd(when) if when else "")))
+            if not miss:
+                if not quiet:
+                    print(T.hint("%d rated item%s in the Recycle Bin; nothing else to look for." % (
+                        len(binned), "" if len(binned) == 1 else "s")))
+                return None
         other = sum(1 for e in s.items.values() if not inside(e["path"], top) and self._rv_live(e) is None)
         if not miss:
             if not quiet:
@@ -13479,6 +13506,24 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
 
     def complete_review(self, text, line, begidx, endidx):
         return [w + " " for w in self.RV_SUBS if w.lower().startswith(text.lower())]
+
+    def complete_hunt(self, text, line, begidx, endidx):
+        """1.16.6: hunt <Tab> = new / edit / show / notepad / folder and the profiles; after those, profile + names."""
+        words = line[:begidx].split()[1:]
+        subs = ("new", "edit", "show", "notepad", "folder")
+        try:
+            names = list(hunt_profiles())
+        except Exception:
+            names = []
+        if not words:
+            opts = list(subs) + names
+        elif words[0].lower() in subs[:4] and len(words) == 1:
+            opts = ["profile"] + ([] if words[0].lower() == "new" else names)
+        elif words[0].lower() in subs[1:4] and len(words) == 2 and words[1].lower() == "profile":
+            opts = names
+        else:
+            opts = []
+        return [w + " " for w in opts if w.lower().startswith(text.lower())]
 
     def complete_rate(self, text, line, begidx, endidx):
         opts = ("mem", "here", "all", "0", "1", "2", "3", "4", "5", "k", "d", "-")
@@ -14333,8 +14378,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             phrase, warnings = "KEEP %d" % len(plan), []
             notes.append("Then each original whose copy checked out goes to the Recycle Bin (bin restore brings it"
                          " back). A failed copy leaves its original where it is.")
-            notes.append("Space: until the Recycle Bin is emptied the files take space twice (the kept copy and the"
-                         " original in the Bin).")
+            notes.append("Space: twice until the Recycle Bin is emptied.")
             if from_mem:
                 notes.append("mem then points at the kept copies (mem trace still shows where they came from).")
             nobin = []
@@ -14366,7 +14410,6 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                                  notes, source, warnings, tags=tags):
                 return
         elif move:
-            notes.append(move_space_note([x[3] for x in plan], dest))
             notes.append("Undo later with:  restore %s" % stamp)
             phrase, warnings = "MOVE %d" % len(plan), []
             ro = self._readonly_warning(len(plan), "moved")
@@ -16917,6 +16960,19 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
 
     HELP_ADV = ("adv", "advanced", "all", "full", "more")
 
+    def help_space(self):
+        """1.16.6 (Chokepoint Labs: the space notes on the move screens were too much; explained here, on request)."""
+        for line in (
+                "%sWhat copy, move, keep and restore cost in disk space%s" % (C["b"], C["x"]),
+                "  copy      always two copies: the original and the new one.",
+                "  move      never a second copy. On the same drive (the holding folder too) each item is just renamed:",
+                "            no extra space, and none freed until the holding folder is emptied (delete, or  move last <folder>",
+                "            to another drive). To another drive: copied, checked, then removed here - once only when done.",
+                "  restore   needs only the small list of what went where, so a restorable move costs no extra space.",
+                "  keep      copy, check, then the original goes to the Recycle Bin: twice until the Bin is emptied (bin flush).",
+                "  delete    to the Recycle Bin: the space comes back only when the Bin is emptied.  perma frees it at once."):
+            builtins.print(T.hint(line))
+
     def do_help(self, arg):
         """help | help adv | help <command>   the common commands | every command in detail | one command"""
         adv = arg.strip().lower() in self.HELP_ADV
@@ -16983,7 +17039,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               " | export html (web page with a treemap)" % (C["b"], C["x"]))
         print("%sSnap    %s  snap save [name] | snap [all] | snap delete <name|#> | snap auto on|off | compare <name|#|prev>"
               " [<name|#>] [html]" % (C["b"], C["x"]))
-        print("%sHunt    %s  hunt | hunt new <name> | hunt edit <name> | hunt show <name> | hunt <name>   (copies what a"
+        print("%sHunt    %s  hunt | hunt new profile <name> | hunt edit profile <name> | hunt show profile <name> | hunt <name>   (copies what a"
               " saved profile finds; plan first)" % (C["b"], C["x"]))
         print("%sSeal    %s  seal <mem|#s|path> [to <file>] [remove] | unseal <file|#> [to <folder>] [list] | seal info"
               " <file> | seal register" % (C["b"], C["x"]))
