@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.16.6"
+VERSION = "1.17"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -276,11 +276,11 @@ CMD_FAMILY = {}
 for _fam, _words in (
         ("look", "prev next back fwd forward last drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
                  " info diff mem meta media docs play open show limit bin sort lookup"),
-        ("clean", "scour inactive empty dupes similar"),
-        ("change", "delete perma move restore mkdir md rename ren collect bridge unbridge keep close end hunt seal unseal"
-                   " copy cut paste"),
+        ("clean", "scour inactive empty dupes similar longpaths"),
+        ("change", "delete perma move restore mkdir md rename ren renames collect bridge unbridge keep close end hunt seal"
+                   " unseal copy cut paste undo tweak lock unlock"),
         ("tools", "match print ticked export hash diskinfo bench threads whouses whouse whousing snap compare"
-                  " rate review"),
+                  " rate review history safepoint"),
         ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
@@ -292,7 +292,9 @@ HINT_SWITCHES = set((
     " junction shortcut auto quick full history test now exact near clean apps min unicode ascii dark reader campbell"
     " large font size fonttest md5 sha1 sha256 name video audio image pdf word excel ppt text with details contains"
     " drive by path go folder where adv advanced label source date year day ext reset html csv list info register"
-    " unregister remove new edit run prev auto perma fix missing forget everywhere folders profile").split())
+    " unregister remove new edit run prev auto perma fix missing forget everywhere folders profile"
+    " dry replace regex prefix suffix number upper lower title tidy readonly hidden taken from step front open"
+    " settings none").split())
 CHANGE_WORDS = set("move delete perma paste copy clean restore flush purge keep".split())     # these make a mem/dupes phrase 'change'
 HINT_STARTERS = set("| or then next: use: now: try: e.g. e.g.: type with also basket: example: examples:".split())
 
@@ -350,6 +352,8 @@ class Theme(object):
         "box": ("▤", "#"), "line": ("─", "-"), "head": ("▶", ">"), "bin": ("░", "."), "plank": ("═╤", "=+"),
         # 1.15: seal / unseal (wax-seal stamp: the seal ◉ cracks open ○ when unsealed)
         "sealbox": ("▣", "#"), "stamp": ("⊥", "T"), "seal": ("◉", "(@)"), "cracked": ("○", "( )"),
+        # 1.17: lock / unlock (a padlock-like box: shut ⊠, open □)
+        "locked": ("⊠", "[x]"), "unlocked": ("□", "[ ]"),
     }
 
     def __init__(self):
@@ -1693,7 +1697,7 @@ def data_dir():
 
 
 SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
-                 "snap_auto", "dee_offer", "catchup")   # chosen with anim / glyphs / plain / wt / threads
+                 "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer")   # chosen with anim / glyphs / plain / wt / threads
 
 
 def load_settings():
@@ -5306,7 +5310,8 @@ class Stamp(Live):
         frac = max(0.0, min(1.0, self.bytes / float(self.total)))
         dot = " %s " % T.g("dot")
         tm = T.c("meta", clock(self.t0, frac))
-        words = {"seal": "sealing", "check": "checking", "unseal": "unsealing", "list": "reading"}[self.mode]
+        words = {"seal": "sealing", "check": "checking", "unseal": "unsealing", "list": "reading", "lock": "locking",
+                 "unlock": "unlocking"}[self.mode]
         amount = "%s of %s" % (hs(self.bytes), hs(self.total))
         if not T.animate:
             return ["  " + dot.join(x for x in ("%s %.0f%%" % (words, frac * 100), amount, T.c("meta", self.name), tm) if x)]
@@ -5314,11 +5319,14 @@ class Stamp(Live):
         full = int(round(frac * w))
         box = "[" + T.c("dee", T.g("sealbox") * full) + T.c("dust", T.g("bin") * (w - full)) + "]"
         face = T.face("working", frac, tick)
-        if self.mode == "seal":
+        if self.mode in ("seal", "lock"):
             art = "%s %s %s%s %s" % (T.c("dust", T.g("box") * 3), T.c("meta", T.g("line") + T.g("head")), box,
-                                     T.c("warn", T.g("stamp")), face)
+                                     T.c("warn", T.g("stamp") if self.mode == "seal" else T.g("locked")), face)
         elif self.mode in ("check", "list"):
             art = "%s %s %s" % (box, T.c("error", T.g("seal")), face)
+        elif self.mode == "unlock":
+            mark = T.g("locked") if tick % 6 < 3 else T.g("unlocked")
+            art = "%s %s %s %s" % (T.c("error", mark), face, T.c("meta", T.g("line") + T.g("head")), box)
         else:
             mark = T.g("seal") if tick % 6 < 3 else T.g("cracked")
             art = "%s %s %s %s" % (T.c("error", mark), face, T.c("meta", T.g("line") + T.g("head")), box)
@@ -6069,6 +6077,10 @@ def _hunt_copy(prof, matches, run_dir, stamp, move):
             except (OSError, CopyFailed) as ex:
                 res, note, final = "FAILED", str(ex) + busy_note(ex, p), ""
             rows.append((sz, mt, p, final, res, note))
+            if res == "moved":
+                hist_add("move", p, final, "file", sz)
+            elif res == "copied":
+                hist_add("copy", p, final, "file", sz, mt=hist_mtime(final))
             log_action("hunt-move" if move else "hunt-copy", sz, p, "%s -> %s%s" % (res, final or "-",
                                                                                     " (%s)" % note if note else ""))
             job.say("  %s  %s" % (T.c("error" if res == "FAILED" else "warn" if res == "skipped" else "ok", "%-8s" % res),
@@ -6091,6 +6103,7 @@ def _hunt_copy(prof, matches, run_dir, stamp, move):
 
 def hunt_cli(word, auto=False):
     """dsize --hunt <profile> [--auto] (dsize-hunt.cmd). No profile: list them and ask."""
+    hist_begin("hunt %s" % (word or ""))
     profs = hunt_profiles()
     path = hunt_find(word) if word else None
     if not path:
@@ -6121,7 +6134,7 @@ def hunt_cli(word, auto=False):
     hunt_run(prof, notes, auto=auto)
 
 
-def unseal_flow(path, dest_parent=None, list_only=False):
+def unseal_flow(path, dest_parent=None, list_only=False, mode=None):
     """Ask the passphrase (3 tries), then list or unpack with the cracking-seal animation. Returns the result dict
     or None. Used by unseal inside dsize and by a .dee double-click (--unseal)."""
     try:
@@ -6159,7 +6172,7 @@ def unseal_flow(path, dest_parent=None, list_only=False):
         if not pw:
             print("Cancelled - nothing was written.")
             return None
-        job = Stamp("list" if list_only else "unseal", size)
+        job = Stamp("list" if list_only else (mode or "unseal"), size)
         job.start()
         try:
             res = unseal_read(path, pw, dest_parent, list_only=list_only, on_bytes=job.add,
@@ -6193,10 +6206,12 @@ def unseal_flow(path, dest_parent=None, list_only=False):
             print("%s %s holds %s file%s in %s folder%s, %s  %s every piece checks out" % (
                 T.mark("done"), os.path.basename(path), "{:,}".format(n), "" if n == 1 else "s",
                 "{:,}".format(res["folders"]), "" if res["folders"] == 1 else "s", hs(res["bytes"]), T.g("dot")))
-        else:
+        elif mode != "unlock":
             print("%s unsealed %s %s file%s (%s) to %s" % (T.mark("done"), T.c("meta", T.g("cracked")), "{:,}".format(n),
                                                            "" if n == 1 else "s", hs(res["bytes"]), res["dest"]))
             log_action("unseal", res["bytes"], path, "ok -> %s" % res["dest"])
+            if res.get("dest"):
+                hist_add("make", path, res["dest"], "folder", res["bytes"], what="unsealed folder")
         if res["refused"]:
             print("  %s" % T.c("warn", "%d entr%s refused for safety (links, devices or names pointing outside):"
                                % (len(res["refused"]), "y" if len(res["refused"]) == 1 else "ies")))
@@ -6212,6 +6227,7 @@ def unseal_flow(path, dest_parent=None, list_only=False):
 def cli_unseal(path):
     """A .dee double-click (registered with  seal register): unseal next to the file, show it, wait for Enter."""
     path = os.path.abspath(path)
+    hist_begin("unseal %s" % path)
     print("dsize %s %s unseal" % (VERSION, T.g("dot")))
     if not os.path.isfile(lp(path)):
         print("%s is not there." % path)
@@ -6219,6 +6235,740 @@ def cli_unseal(path):
         res = unseal_flow(path)
         if res and res.get("dest"):
             explorer_select(res["dest"])
+    try:
+        input("\nPress Enter to close. ")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 1.17 "tidy" (Chokepoint Labs, 2026-12-12): one history of every file operation with undo, rename for many items with
+# rules, tweak (dates and attributes), safepoint (Windows restore points, opt-in), lock / unlock (a folder that
+# keeps its name, its contents sealed in one .dee) and longpaths.
+
+HIST_STATE = {"batch": None, "cmd": "", "undo_of": None}
+HIST_MAX = 4 << 20                      # history.jsonl is trimmed to its newer half past 4 MB
+UNDO_OPS = ("rename", "move", "copy", "make", "recycle", "mkdir", "rmdir", "link", "binrestore", "attr")
+HIST_WORDS = {"rename": "renamed", "move": "moved", "copy": "copied", "make": "made", "recycle": "to the Recycle Bin",
+              "perma": "deleted permanently", "mkdir": "new folder", "rmdir": "empty folder removed",
+              "link": "link made", "unlink": "link removed", "binrestore": "back from the Recycle Bin",
+              "binperma": "deleted from the Recycle Bin", "attr": "changed", "lock": "locked", "unlock": "unlocked"}
+NO_UNDO = {"perma": "deleted permanently", "binperma": "deleted from the Recycle Bin for good",
+           "unlink": "bridge it again to make the link", "lock": "use  unlock  with the passphrase",
+           "unlock": "use  lock  to lock it again"}
+
+
+def hist_file():
+    return os.path.join(data_dir(), "history.jsonl")
+
+
+def hist_begin(line):
+    """A new command line: its file operations become one batch (made when the first one is written)."""
+    HIST_STATE.update(batch=None, cmd=(line or "").strip()[:300], undo_of=None)
+
+
+def hist_mtime(p):
+    try:
+        return round(os.lstat(lp(p)).st_mtime, 3)
+    except OSError:
+        return None
+
+
+def hist_add(op, src="", dst="", t="", size=0, **extra):
+    """1.17: one step of a file operation, written at once (a crash or Ctrl+C keeps what was done)."""
+    if HIST_STATE["batch"] is None:
+        HIST_STATE["batch"] = "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"),
+                                         base64.b32encode(os.urandom(5)).decode().lower()[:4])
+    rec = {"b": HIST_STATE["batch"], "t": round(time.time(), 3), "cmd": HIST_STATE["cmd"], "op": op,
+           "src": src or "", "dst": dst or "", "type": t or "", "size": int(size or 0)}
+    if HIST_STATE.get("undo_of"):
+        rec["undo_of"] = HIST_STATE["undo_of"]
+    rec.update(dict((k, v) for k, v in extra.items() if v is not None))
+    try:
+        fn = hist_file()
+        with open(fn, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if os.path.getsize(fn) > HIST_MAX:
+            hist_trim(fn)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def hist_trim(fn):
+    """Keep the newer half of the history, cut where a batch starts."""
+    with open(fn, encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+    i = len(lines) // 2
+    def bid(line):
+        m = re.match(r'^\{"b": "([^"]+)"', line)
+        return m.group(1) if m else None
+    while 0 < i < len(lines) and bid(lines[i]) == bid(lines[i - 1]):
+        i += 1
+    tmp = fn + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines[i:]) + "\n")
+    os.replace(tmp, fn)
+
+
+def hist_mark(batch, how, by):
+    """A batch was undone ('all' or 'partly') by the batch `by`."""
+    try:
+        with open(hist_file(), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"b": batch, "t": round(time.time(), 3), "op": "undone", "how": how, "by": by}) + "\n")
+    except OSError:
+        pass
+
+
+def hist_load():
+    """Every batch, oldest first: {id, t, cmd, ops, undo_of, undone ('all'/'partly'/None)}."""
+    batches, marks = collections.OrderedDict(), {}
+    try:
+        with open(hist_file(), encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict) or not r.get("b") or not r.get("op"):
+            continue
+        if r["op"] == "undone":
+            marks[r["b"]] = r.get("how") or "all"
+            continue
+        b = batches.get(r["b"])
+        if b is None:
+            b = batches[r["b"]] = {"id": r["b"], "t": r.get("t") or 0, "cmd": r.get("cmd") or "", "ops": [],
+                                   "undo_of": r.get("undo_of")}
+        b["ops"].append(r)
+    out = list(batches.values())
+    for b in out:
+        b["undone"] = marks.get(b["id"])
+    return out
+
+
+def hist_can_undo(b):
+    return any(o["op"] in UNDO_OPS for o in b["ops"])
+
+
+def hist_summary(b):
+    """'3 renamed, 1 to the Recycle Bin' for a batch."""
+    n = collections.Counter(o["op"] for o in b["ops"])
+    return ", ".join("%d %s" % (k, HIST_WORDS.get(op, op)) for op, k in n.most_common())
+
+
+# ---------- rename: many items, rules, two passes ----------
+RENAME_RULES = ("replace", "remove", "regex", "prefix", "suffix", "number", "upper", "lower", "title", "ext", "tidy")
+RENAME_FIELDS = ("name", "n", "date", "taken", "exif_date", "year", "artist", "title", "album", "folder", "ext")
+
+
+def rename_tokens(text):
+    """[(text, quoted)]: words, or "quoted text" (may be empty, may hold spaces)."""
+    return [(m.group(1), True) if m.group(1) is not None else (m.group(2), False)
+            for m in re.finditer(r'"([^"]*)"|(\S+)', text)]
+
+
+def parse_rename_rules(toks):
+    """[(text, quoted)] -> (rules, error). Rules: (kind, args...). A word with { } (and the words after it up to
+    the next rule word) is a template; plain words that are not rules make a literal name ('lit')."""
+    rules, i = [], 0
+
+    def arg(k):
+        if i + k >= len(toks):
+            return None
+        return toks[i + k][0]
+    while i < len(toks):
+        w, q = toks[i]
+        kw = w.lower() if not q else ""
+        if kw in ("replace", "regex"):
+            a, b = arg(1), arg(2)
+            if a is None or b is None:
+                return None, '%s needs two parts:  %s "old" "new"   (use "" for nothing)' % (kw, kw)
+            if kw == "regex":
+                try:
+                    re.compile(a)
+                except re.error as ex:
+                    return None, "the regex %s doesn't work: %s" % (a, ex)
+            rules.append((kw, a, b))
+            i += 3
+        elif kw in ("remove", "prefix", "suffix"):
+            a = arg(1)
+            if a is None or a == "":
+                return None, '%s needs the text:  %s "text"' % (kw, kw)
+            rules.append((kw, a))
+            i += 2
+        elif kw == "number":
+            start, step, front, width, j = 1, 1, False, 0, i + 1
+            while j < len(toks) and not toks[j][1]:
+                x = toks[j][0].lower()
+                if re.match(r"^\d+$", x) and j == i + 1:
+                    start, width = int(x), len(x) if x.startswith("0") and len(x) > 1 else 0
+                elif x == "step" and j + 1 < len(toks) and re.match(r"^\d+$", toks[j + 1][0]):
+                    step = max(1, int(toks[j + 1][0]))
+                    j += 1
+                elif x in ("front", "first", "before"):
+                    front = True
+                else:
+                    break
+                j += 1
+            rules.append(("number", start, step, front, width))
+            i = j
+        elif kw in ("upper", "lower", "title", "tidy"):
+            rules.append((kw,))
+            i += 1
+        elif kw == "ext":
+            a = arg(1)
+            if a is None:
+                return None, "ext needs:  ext lower | ext upper | ext .jpg | ext none"
+            rules.append(("ext", a))
+            i += 2
+        else:
+            j, words = i, []
+            while j < len(toks) and (toks[j][1] or toks[j][0].lower() not in RENAME_RULES):
+                words.append(toks[j][0])
+                j += 1
+            text = " ".join(words)
+            if "{" in text:
+                bad = [f for f in re.findall(r"\{(\w+)(?::[^}]*)?\}", text) if f.lower() not in RENAME_FIELDS]
+                if bad:
+                    return None, "unknown field {%s} - use %s" % (bad[0], " ".join("{%s}" % f for f in RENAME_FIELDS))
+                rules.append(("template", text))
+            else:
+                rules.append(("lit", text))
+            i = j
+    return rules, None
+
+
+def _date_fmt(t, spec):
+    spec = spec or "yyyy-mm-dd"
+    tm = time.localtime(t)
+    vals = {"yyyy": "%04d" % tm.tm_year, "yy": "%02d" % (tm.tm_year % 100), "mm": "%02d" % tm.tm_mon,
+            "dd": "%02d" % tm.tm_mday, "hh": "%02d" % tm.tm_hour, "nn": "%02d" % tm.tm_min, "ss": "%02d" % tm.tm_sec}
+    return re.sub(r"yyyy|yy|mm|dd|hh|nn|ss", lambda m: vals[m.group(0)], spec)
+
+
+def taken_time(text):
+    """'2019-07-14 10:22' (meta date_taken) -> epoch seconds, or None."""
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}))?", str(text or ""))
+    if not m:
+        return None
+    y, mo, d, h, mi = [int(x) if x else 0 for x in m.groups()]
+    try:
+        return time.mktime((y, mo, d, h, mi, 0, 0, 0, -1))
+    except (OverflowError, ValueError):
+        return None
+
+
+DATE_IN_NAME = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])"
+                          r"(?:[ _T-]?([01]\d|2[0-3])[-_.:h]?([0-5]\d)(?:[-_.:m]?([0-5]\d))?)?(?!\d)")
+
+
+def date_from_name(name):
+    """IMG_20231225_143000.jpg, 2023-12-25 party.mp4 ... -> epoch seconds (local time), or None."""
+    m = DATE_IN_NAME.search(name)
+    if not m:
+        return None
+    y, mo, d, h, mi, s = [int(x) if x else 0 for x in m.groups()]
+    try:
+        return time.mktime((y, mo, d, h, mi, s, 0, 0, -1))
+    except (OverflowError, ValueError):
+        return None
+
+
+TIDY_RES = (re.compile(r"\s+-\s+copy(\s*\(\d+\))?$", re.I), re.compile(r"\s*\(\d+\)$"), re.compile(r"^copy of\s+", re.I),
+            re.compile(r"\s+copy$", re.I))
+
+
+def tidy_stem(stem):
+    s = "".join(ch for ch in stem if ch not in BAD_NAME_CHARS and ord(ch) >= 32)
+    for _ in range(3):
+        for rx in TIDY_RES:
+            s = rx.sub("", s)
+    s = re.sub(r"\s{2,}", " ", s).strip().rstrip(". ")
+    return s or stem
+
+
+def _title_case(s):
+    return re.sub(r"(^|[\s_\-(\[])([a-z])", lambda m: m.group(1) + m.group(2).upper(), s.lower())
+
+
+def rename_apply(rules, t, name, i, count, look):
+    """New name for one item. look(field) -> value or None (metadata, dates). Returns (new name, notes, problem)."""
+    if t == "file":
+        stem, ext = os.path.splitext(name)
+    else:
+        stem, ext = name, ""
+    notes = []
+    nums = [r for r in rules if r[0] == "number"]
+    start, step, width = (nums[0][1], nums[0][2], nums[0][4]) if nums else (1, 1, 0)
+    last = start + step * (count - 1)
+    n = start + step * i
+    width = width or len(str(last))
+    for r in rules:
+        k = r[0]
+        if k == "replace":
+            stem = re.sub(re.escape(r[1]), lambda m: r[2], stem, flags=re.I) if r[1] else stem
+        elif k == "remove":
+            stem = re.sub(re.escape(r[1]), "", stem, flags=re.I)
+        elif k == "regex":
+            try:
+                whole = re.fullmatch(r[1], stem)          # ".*" means the whole name once, not twice
+                stem = whole.expand(r[2]) if whole else re.sub(r[1], r[2], stem)
+            except (re.error, IndexError) as ex:
+                return None, notes, "the regex replacement doesn't work: %s" % ex
+        elif k == "prefix":
+            stem = r[1] + stem
+        elif k == "suffix":
+            stem = stem + r[1]
+        elif k == "number":
+            num = str(n).zfill(width)
+            stem = (num + " " + stem) if r[3] else (stem + " " + num)
+        elif k == "upper":
+            stem = stem.upper()
+        elif k == "lower":
+            stem = stem.lower()
+        elif k == "title":
+            stem = _title_case(stem)
+        elif k == "tidy":
+            stem = tidy_stem(stem)
+        elif k == "ext":
+            if t != "file":
+                continue
+            v = r[1].lower()
+            ext = ext.lower() if v == "lower" else ext.upper() if v == "upper" else "" if v in ("none", "") else \
+                ("." + r[1].lstrip("."))
+        elif k in ("template", "lit"):
+            text = r[1]
+            if k == "lit":
+                if count == 1:
+                    if t == "file" and os.path.splitext(text)[1] and len(rules) == 1:
+                        return text, notes, None          # a whole new name, extension included
+                    stem = text
+                    continue
+                text = text + " {n}"                      # many items, one name: numbered so the names differ
+            problem = []
+
+            def field(m):
+                f, spec = m.group(1).lower(), m.group(2)
+                if f == "name":
+                    return stem
+                if f == "n":
+                    return str(n).zfill(int(spec)) if spec and spec.isdigit() else str(n).zfill(width)
+                if f == "ext":
+                    return ext.lstrip(".")
+                if f == "folder":
+                    return look("folder") or ""
+                if f == "date":
+                    return _date_fmt(look("mtime"), spec)
+                if f in ("taken", "exif_date"):
+                    tt = taken_time(look("date_taken"))
+                    if tt is None:
+                        notes.append("no taken date: modified date used")
+                        tt = look("mtime")
+                    return _date_fmt(tt, spec)
+                if f == "year":
+                    tt = taken_time(look("date_taken"))
+                    y = look("year")
+                    if tt is not None:
+                        return time.strftime("%Y", time.localtime(tt))
+                    if y:
+                        return str(y)[:4]
+                    notes.append("no year tag: modified year used")
+                    return time.strftime("%Y", time.localtime(look("mtime")))
+                v = look(f)
+                if not v:
+                    problem.append("no %s tag" % f)
+                    return ""
+                return "".join("_" if ch in BAD_NAME_CHARS or ord(ch) < 32 else ch for ch in str(v)).strip()
+            stem = re.sub(r"\{(\w+)(?::([^}]*))?\}", field, text)
+            if problem:
+                return None, notes, problem[0]
+    return stem + ext, notes, None
+
+
+def rename_pairs(pairs):
+    """Rename [(old path, new path)] in two passes through temporary names in the same folder, so swaps
+    (a -> b, b -> a) and case-only changes work. Nothing is overwritten. Returns (done [(old, new)],
+    failed [(old, error)])."""
+    tag = base64.b32encode(os.urandom(5)).decode().lower()[:6]
+    staged, failed, done = [], [], []
+    for k, (old, new) in enumerate(pairs):
+        tmp = os.path.join(os.path.dirname(old.rstrip("\\/")), ".dsize-ren-%s-%d.tmp" % (tag, k))
+        try:
+            os.rename(lp(old), lp(tmp))
+            staged.append((old, new, tmp))
+        except OSError as ex:
+            failed.append((old, str(ex)))
+    for old, new, tmp in staged:
+        try:
+            if os.path.lexists(lp(new)):
+                raise OSError("something called %s is there now - nothing is overwritten" % os.path.basename(new))
+            os.rename(lp(tmp), lp(new))
+            done.append((old, new))
+        except OSError as ex:
+            back = ""
+            try:
+                if os.path.lexists(lp(old)):
+                    raise OSError("the old name is taken too")
+                os.rename(lp(tmp), lp(old))
+            except OSError as ex2:
+                back = "; it is now called %s (%s)" % (os.path.basename(tmp), ex2)
+            failed.append((old, str(ex) + back))
+    return done, failed
+
+
+_lp_on = None
+
+
+def longpaths_enabled():
+    """Windows' long path support (LongPathsEnabled). Other systems have no 260-character limit."""
+    global _lp_on
+    if not IS_WIN:
+        return True
+    if _lp_on is None:
+        _lp_on = False
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\FileSystem") as k:
+                _lp_on = winreg.QueryValueEx(k, "LongPathsEnabled")[0] == 1
+        except OSError:
+            pass
+    return _lp_on
+
+
+LONG_PATH = 259
+
+
+def path_trouble(path, name):
+    """Why a path or name breaks other programs (long path, trailing space/dot, reserved or bad name), or None."""
+    full = disp(path)
+    if len(full) > LONG_PATH:
+        return "path is %d characters (over 260)" % len(full)
+    why = name_problem(name)
+    if why:
+        return why.replace("Windows does not allow a name that ends in a space or a dot", "name ends in a space or a dot")
+    return None
+
+
+# ---------- tweak: dates and attributes ----------
+ATTR_HIDDEN = 0x2
+
+
+def get_attrs(p):
+    st = os.lstat(lp(p))
+    fa = getattr(st, "st_file_attributes", None)
+    ro = bool(fa & ATTR_READONLY) if fa is not None else not (st.st_mode & stat.S_IWUSR)
+    hidden = bool(fa & ATTR_HIDDEN) if fa is not None else os.path.basename(p.rstrip("\\/")).startswith(".")
+    return {"mtime": st.st_mtime, "ro": ro, "hidden": hidden}
+
+
+def _win_attr(p, bit, on):
+    import ctypes
+    k = ctypes.windll.kernel32
+    k.GetFileAttributesW.restype = ctypes.c_uint32
+    a = k.GetFileAttributesW(lp(p))
+    if a == 0xFFFFFFFF:
+        raise OSError("can't read the attributes of %s" % p)
+    a = (a | bit) if on else (a & ~bit)
+    if a == 0:
+        a = 0x80                                   # FILE_ATTRIBUTE_NORMAL
+    if not k.SetFileAttributesW(lp(p), a & 0xFFFFFFFF):
+        raise OSError("Windows refused to change the attributes of %s" % p)
+
+
+def set_attrs(p, want):
+    """Apply {'mtime', 'ro', 'hidden'} (only the keys given). Read-only is lifted first so the date can change."""
+    now = get_attrs(p)
+    if want.get("ro") is False or ("mtime" in want and now["ro"]):
+        if IS_WIN:
+            _win_attr(p, ATTR_READONLY, False)
+        else:
+            os.chmod(lp(p), os.lstat(lp(p)).st_mode | stat.S_IWUSR)
+    if "mtime" in want:
+        st = os.stat(lp(p))
+        os.utime(lp(p), (st.st_atime, want["mtime"]))
+    ro = want.get("ro", now["ro"])
+    if ro:
+        if IS_WIN:
+            _win_attr(p, ATTR_READONLY, True)
+        else:
+            os.chmod(lp(p), os.lstat(lp(p)).st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    if "hidden" in want and want["hidden"] != now["hidden"]:
+        if not IS_WIN:
+            raise OSError("hidden is a Windows attribute")
+        _win_attr(p, ATTR_HIDDEN, want["hidden"])
+
+
+# ---------- safepoint: Windows System Restore points (opt-in, never changes Windows settings) ----------
+SR_BEGIN, SR_END, SR_MODIFY_SETTINGS = 100, 101, 12
+
+
+def sr_create(description):
+    """Ask Windows for a restore point. Returns (ok, status code, sequence number)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class RESTOREPOINTINFOW(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [("dwEventType", wintypes.DWORD), ("dwRestorePtType", wintypes.DWORD),
+                    ("llSequenceNumber", ctypes.c_int64), ("szDescription", ctypes.c_wchar * 256)]
+
+    class STATEMGRSTATUS(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [("nStatus", wintypes.DWORD), ("llSequenceNumber", ctypes.c_int64)]
+    try:                                             # System Restore calls back into the caller over COM
+        ole = ctypes.windll.ole32
+        ole.CoInitializeEx(None, 0)
+        ole.CoInitializeSecurity(None, -1, None, None, 6, 2, None, 0, None)
+    except Exception:
+        pass
+    fn = ctypes.WinDLL("srclient.dll").SRSetRestorePointW
+    fn.argtypes = [ctypes.POINTER(RESTOREPOINTINFOW), ctypes.POINTER(STATEMGRSTATUS)]
+    fn.restype = wintypes.BOOL
+    info, st = RESTOREPOINTINFOW(), STATEMGRSTATUS()
+    info.dwEventType, info.dwRestorePtType, info.llSequenceNumber = SR_BEGIN, SR_MODIFY_SETTINGS, 0
+    info.szDescription = description[:255]
+    if not fn(ctypes.byref(info), ctypes.byref(st)):
+        return False, st.nStatus, 0
+    seq = st.llSequenceNumber
+    info.dwEventType, info.llSequenceNumber = SR_END, seq
+    fn(ctypes.byref(info), ctypes.byref(st))
+    return True, 0, seq
+
+
+def sr_list():
+    """[(sequence, description, epoch seconds)] oldest first from Windows' own list, or None when it can't be read
+    (needs Administrator rights)."""
+    if not IS_WIN:
+        return None
+    import calendar
+    import subprocess
+    ps = ("Get-ComputerRestorePoint | ForEach-Object { '{0}|{1}|{2}' -f $_.SequenceNumber, $_.CreationTime,"
+          " $_.Description }")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
+                             text=True, timeout=60, creationflags=0x08000000).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    got = []
+    for line in (out or "").splitlines():
+        parts = line.strip().split("|", 2)
+        if len(parts) != 3 or not parts[0].isdigit():
+            continue
+        m = re.match(r"^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})", parts[1])
+        when = None
+        if m:
+            try:
+                when = calendar.timegm(tuple(int(x) for x in m.groups()) + (0, 0, 0))
+            except (OverflowError, ValueError):
+                when = None
+        got.append((int(parts[0]), parts[2], when))
+    return sorted(got)
+
+
+SR_STATUS = {1058: "System Restore is turned off on this PC",
+             5: "Windows refused: dsize needs to run as Administrator",
+             1060: "the System Restore service is not installed (Windows Server or a trimmed Windows)",
+             112: "the drive has too little free space for a restore point",
+             1450: "Windows is short of resources - try again in a minute"}
+
+
+def safepoint_make(description):
+    """Make (or find Windows' reuse of) a restore point. Returns (ok, message lines)."""
+    if not IS_WIN:
+        return False, ["Restore points are a Windows feature."]
+    if not is_elevated():
+        return False, ["safepoint needs Administrator rights: type  admin  to open dsize as Administrator, then"
+                       " safepoint there."]
+    before = sr_list()
+    try:
+        ok, status, seq = sr_create(description)
+    except (OSError, AttributeError) as ex:
+        return False, ["Windows could not make a restore point: %s" % ex]
+    if not ok:
+        why = SR_STATUS.get(status, "Windows error %d" % status)
+        lines = ["No restore point: %s." % why]
+        if status == 1058:
+            lines.append("dsize does not switch it on. To do that yourself:  safepoint settings  (System Protection,"
+                         " pick C:, Configure, Turn on).")
+        return False, lines
+    old = dict((s, (d, w)) for s, d, w in (before or []))
+    if seq in old:
+        d, w = old[seq]
+        hrs = (time.time() - w) / 3600.0 if w else None
+        ago = "" if hrs is None else " from %s ago" % ("%d hour%s" % (round(hrs), "" if round(hrs) == 1 else "s")
+                                                      if hrs < 48 else age_words(hrs * 3600))
+        return True, ["Windows used the restore point%s (%s) instead of making a new one: it makes at most one a day."
+                      % (ago, d or "no description"), "That point still covers this change. Number %d." % seq]
+    if before is None:
+        return True, ["Windows reported restore point number %d." % seq,
+                      "dsize could not read the list of restore points to check whether Windows reused one from the"
+                      " last 24 hours (it makes at most one a day)."]
+    return True, ["Restore point made: number %d, \"%s\"." % (seq, description)]
+
+
+# ---------- lock / unlock: a folder that keeps its name, its contents sealed in one .dee ----------
+LOCK_NAME = "LOCKED by dsize.dee"
+LOCK_TXT = "HOW TO UNLOCK.txt"
+LOCK_VERB = "dsize.unlock"
+
+
+def lock_file(folder):
+    p = os.path.join(folder, LOCK_NAME)
+    return p if os.path.isfile(lp(p)) else None
+
+
+def lock_text(folder, hint):
+    return "\r\n".join([
+        "This folder is locked by dsize (Chokepoint Labs).",
+        "",
+        "Its files are sealed in \"%s\" with a passphrase." % LOCK_NAME,
+        "Hint: %s" % (hint or "(no hint)"),
+        "",
+        "To unlock: right-click the folder and choose  Unlock with dsize,",
+        "or in dsize type:  unlock \"%s\"" % folder,
+        "Without the passphrase the files can't be opened, not even by dsize.",
+        "",
+        "Locked on %s with dsize %s." % (time.strftime("%Y-%m-%d %H:%M"), VERSION), ""])
+
+
+def lock_hint(folder):
+    try:
+        with open(lp(os.path.join(folder, LOCK_TXT)), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("Hint: "):
+                    return line[6:].strip()
+    except OSError:
+        pass
+    return None
+
+
+def lock_open_command():
+    """What 'Unlock with dsize' runs: the unlock-only launcher of the portable package when it is there."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    launcher = os.path.join(here, "dsize-unlock.cmd")
+    if os.path.isfile(launcher):
+        return '"%s" "%%1"' % launcher
+    return '"%s" "%s" --unlock "%%1"' % (sys.executable, os.path.abspath(__file__))
+
+
+def lock_registered():
+    if not IS_WIN:
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\Directory\shell\%s\command" % LOCK_VERB) as k:
+            return winreg.QueryValue(k, None) or None
+    except OSError:
+        return None
+
+
+def lock_register(on=True):
+    """'Unlock with dsize' on the right-click menu of every folder, for this Windows account (HKCU, no admin)."""
+    if not IS_WIN:
+        return "the right-click entry is for Windows"
+    import winreg
+    base = r"Software\Classes\Directory\shell\%s" % LOCK_VERB
+    try:
+        if on:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base) as k:
+                winreg.SetValueEx(k, "MUIVerb", 0, winreg.REG_SZ, "Unlock with dsize")
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base + r"\command") as k:
+                winreg.SetValue(k, "", winreg.REG_SZ, lock_open_command())
+        else:
+            for sub in (r"\command", ""):
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, base + sub)
+                except OSError:
+                    pass
+        return None
+    except OSError as ex:
+        return str(ex)
+
+
+def lock_refusal(folder):
+    """Why a folder must not be locked, or None."""
+    if not os.path.isdir(lp(folder)):
+        return "it is not a folder"
+    if is_link(folder):
+        return "it is a link - lock the folder it points to"
+    why = protected_reason(folder)
+    if why:
+        return why
+    why = system_reason(folder, is_file=False)
+    if why:
+        return "a system or program folder (%s)" % why
+    if lock_file(folder):
+        return "it is already locked"
+    return None
+
+
+def unlock_into(folder, unsealed):
+    """Move what unseal put in `unsealed` (inside folder) up into folder. Returns how many arrived renamed."""
+    renamed = 0
+    for name in sorted(os.listdir(lp(unsealed))):
+        target = os.path.join(folder, name)
+        if os.path.lexists(lp(target)):
+            target = unique_path(folder, name)
+            renamed += 1
+        os.rename(lp(os.path.join(unsealed, name)), lp(target))
+    os.rmdir(lp(unsealed))
+    return renamed
+
+
+def unlock_flow(folder):
+    """Ask the passphrase, unpack the folder's locked file back into it, remove the .dee and the note.
+    Returns the result dict of unseal, or None. Used by unlock and by the right-click launcher."""
+    dee = lock_file(folder)
+    if not dee:
+        print("%s is not locked by dsize - nothing to unlock." % folder)
+        return None
+    hint = lock_hint(folder)
+    if hint:
+        print("Hint: %s" % hint)
+    res = unseal_flow(dee, folder, mode="unlock")
+    if not res or not res.get("dest"):
+        return None
+    try:
+        res["renamed_up"] = unlock_into(folder, res["dest"])
+    except OSError as ex:
+        print("%s The files were unpacked into %s but could not all be moved up into the folder: %s. The locked"
+              " file was kept." % (T.mark("warn"), res["dest"], ex))
+        return None
+    left = remove_path(dee)
+    for extra in (LOCK_TXT,):
+        try:
+            os.remove(lp(os.path.join(folder, extra)))
+        except OSError:
+            pass
+    n = len(res["files"])
+    print("%s unlocked %s %s file%s (%s) back into %s" % (T.mark("done"), T.c("ok", T.g("unlocked")), "{:,}".format(n),
+                                                         "" if n == 1 else "s", hs(res["bytes"]), folder))
+    if res.get("renamed_up"):
+        print("  %s" % T.c("meta", "%d item%s arrived as 'name (2)': something with that name was added while it was"
+                           " locked." % (res["renamed_up"], "" if res["renamed_up"] == 1 else "s")))
+    if left:
+        print("  %s" % T.c("warn", "The locked file could not be removed (%s) - delete %s yourself." % (left, LOCK_NAME)))
+    log_action("unlock", res["bytes"], folder, "ok")
+    hist_add("unlock", folder, "", "folder", res["bytes"])
+    return res
+
+
+def cli_unlock(folder):
+    """'Unlock with dsize' (right-click on a folder): unlock it here, show it, wait for Enter."""
+    folder = os.path.abspath(folder.strip().strip('"'))
+    if folder.lower().endswith(".dee") and os.path.isfile(lp(folder)):
+        folder = os.path.dirname(folder)
+    hist_begin("unlock %s" % folder)
+    print("dsize %s %s unlock" % (VERSION, T.g("dot")))
+    if not os.path.isdir(lp(folder)):
+        print("%s is not there." % folder)
+    elif not lock_file(folder):
+        print("Not locked: %s is not a folder locked by dsize." % folder)
+    else:
+        if unlock_flow(folder):
+            launch(folder)
     try:
         input("\nPress Enter to close. ")
     except (EOFError, KeyboardInterrupt):
@@ -8415,7 +9165,1154 @@ class _Capture(object):
         return "".join(self.parts).splitlines()
 
 
-class Browser(cmd.Cmd):
+class TidyMixin(object):
+    """1.17 commands for the browser: history, undo, rename (many), tweak, safepoint, lock, unlock, longpaths."""
+
+    # --- history / undo ---
+    def do_history(self, arg):
+        """history [all] | history <#>   what dsize did to files, newest last (numbered for  undo <#>)
+                 Every rename, move, copy, paste, collect, keep, delete, restore, bin restore, mkdir, bridge, seal,
+                 lock and tweak is written to one history (history.jsonl in the data folder), one entry per command.
+                 history 3   shows every step of entry 3.  undo  takes back the newest entry that can be undone."""
+        a = arg.strip().lower()
+        batches = hist_load()
+        if not batches:
+            print("Nothing in the history yet - it starts with dsize 1.17.")
+            return
+        if a.isdigit() and getattr(self, "hist_list", None):
+            n = int(a)
+            if not 1 <= n <= len(self.hist_list):
+                print("There is no entry %d in the history list (1-%d)." % (n, len(self.hist_list)))
+                return
+            want = self.hist_list[n - 1]
+            b = [x for x in batches if x["id"] == want]
+            if not b:
+                print("That entry is no longer in the history.")
+                return
+            return self._hist_detail(n, b[0])
+        shown = batches if a == "all" else batches[-20:]
+        self.hist_list = [b["id"] for b in shown]
+        print("%sHistory of file operations (newest last)%s" % (C["b"], C["x"]))
+        for i, b in enumerate(shown, 1):
+            state = ""
+            if b["undone"]:
+                state = T.c("meta", "  [undone%s]" % ("" if b["undone"] == "all" else ", partly"))
+            elif not hist_can_undo(b):
+                state = T.c("meta", "  [can't be undone]")
+            elif b.get("undo_of"):
+                state = T.c("meta", "  [an undo]")
+            print("%s  %s  %s%s" % (T.num(i), T.date(time.strftime("%Y-%m-%d %H:%M", time.localtime(b["t"]))),
+                                    hist_summary(b), state))
+            if b["cmd"]:
+                print("       %s" % T.c("meta", b["cmd"][:100]))
+        if len(batches) > len(shown):
+            print(T.c("meta", "  %d older entries: history all" % (len(batches) - len(shown))))
+        print(T.hint("Use: history 3 (every step) | undo (the newest) | undo 3"))
+
+    def _hist_detail(self, n, b):
+        print("%sEntry %d: %s%s" % (C["b"], n, b["cmd"] or "(no command line)", C["x"]))
+        for o in b["ops"][:self._cap(200)]:
+            src, dst = o.get("src") or "", o.get("dst") or ""
+            word = HIST_WORDS.get(o["op"], o["op"])
+            if o["op"] == "attr":
+                word = "changed %s" % ", ".join(sorted((o.get("new") or {}).keys()))
+            where = ("%s %s %s" % (src, T.g("arrow"), dst)) if src and dst else (src or dst)
+            print("  %-26s %s" % (word, where))
+        if len(b["ops"]) > 200:
+            print(T.c("meta", "  ... and %d more" % (len(b["ops"]) - 200)))
+        if b["undone"]:
+            print(T.c("meta", "Already undone%s." % ("" if b["undone"] == "all" else " (partly)")))
+        elif hist_can_undo(b):
+            print(T.hint("Take it back:  undo %d" % n))
+
+    def do_undo(self, arg):
+        """undo | undo <#>   take back the newest file operation (or entry # of  history)
+                 Renames go back, moves go back, Recycle Bin items come back, copies and new files go to the Recycle
+                 Bin, new empty folders go, changed dates and attributes go back. You see every step and type
+                 UNDO n first. Steps that can't be undone are shown and left alone: a permanent delete, an emptied
+                 Recycle Bin, a locked folder (use unlock). Nothing is ever overwritten."""
+        a = arg.strip()
+        batches = hist_load()
+        if a:
+            if not a.isdigit() or not getattr(self, "hist_list", None):
+                print(T.hint("Use:  undo   (the newest)  or  history  first, then  undo 3"))
+                return
+            n = int(a)
+            if not 1 <= n <= len(self.hist_list):
+                print("There is no entry %d in the history list (1-%d)." % (n, len(self.hist_list)))
+                return
+            got = [b for b in batches if b["id"] == self.hist_list[n - 1]]
+            if not got:
+                print("That entry is no longer in the history.")
+                return
+            b = got[0]
+            if b["undone"] == "all":
+                print("Entry %d was undone already." % n)
+                return
+        else:
+            cand = [x for x in batches if not x["undone"] and not x.get("undo_of")]
+            if not cand:
+                print("Nothing to undo.")
+                return
+            b = cand[-1]
+            if not hist_can_undo(b):
+                print("The newest file operation can't be undone: %s  (%s)." % (hist_summary(b), b["cmd"] or "?"))
+                why = sorted(set(NO_UNDO.get(o["op"], "") for o in b["ops"]) - {""})
+                if why:
+                    print("  " + T.c("meta", "; ".join(why)))
+                print(T.hint("history  lists older entries:  undo 3"))
+                return
+        self._undo_batch(b)
+
+    def _bin_find(self, path, after):
+        items = getattr(self, "_bin_cache", None)
+        if items is None:
+            try:
+                items = read_bin()[0]
+            except Exception:
+                items = []
+            self._bin_cache = items
+        for it in items:
+            if same_path(it.orig, path) and (it.deleted or 0) >= after - 120:
+                return it
+        return None
+
+    def _undo_plan(self, b):
+        """[(op, label, problem or None)] in the order they run (newest step first)."""
+        steps = []
+        made = set(os.path.normcase(o.get("dst") or "") for o in b["ops"] if o["op"] == "mkdir")
+        for o in reversed(b["ops"]):
+            k, src, dst, t = o["op"], o.get("src") or "", o.get("dst") or "", o.get("type") or ""
+            why, label = None, ""
+            if k in NO_UNDO:
+                why, label = "can't be undone: %s" % NO_UNDO[k], "%s %s" % (HIST_WORDS[k], src or dst)
+            elif k in ("rename", "move"):
+                label = "%s %s %s %s" % ("rename back" if k == "rename" else "move back", dst, T.g("arrow"),
+                                         os.path.basename(src) if k == "rename" else src)
+                if not os.path.lexists(lp(dst)):
+                    why = "not at %s any more" % dst
+                elif os.path.lexists(lp(src)) and os.path.normcase(src) != os.path.normcase(dst):
+                    why = "something is at %s now - nothing is overwritten" % src
+            elif k in ("copy", "make", "binrestore"):
+                nobin = (not IS_WIN) or bool(no_recycle_bin(dst))
+                label = "%s %s" % ("delete PERMANENTLY (no Recycle Bin there)" if nobin else "to the Recycle Bin", dst)
+                if not os.path.lexists(lp(dst)):
+                    why = "already gone"
+                elif k == "copy" and src and not os.path.lexists(lp(src)):
+                    why = "the original is gone, so this copy is the only one - left alone"
+                elif o.get("mt") and t == "file" and abs((hist_mtime(dst) or 0) - o["mt"]) > 2:
+                    why = "changed since - left alone"
+                elif protected_reason(dst):
+                    why = "protected (%s)" % protected_reason(dst)
+            elif k == "recycle":
+                label = "back from the Recycle Bin %s %s" % (T.g("arrow"), src)
+                if os.path.lexists(lp(src)):
+                    why = "something is at %s now - nothing is overwritten" % src
+                elif not IS_WIN:
+                    why = "the Recycle Bin is only on Windows"
+                elif self._bin_find(src, o.get("t") or 0) is None:
+                    why = "not in the Recycle Bin any more"
+            elif k == "mkdir":
+                label = "remove the new folder %s" % dst
+                if not os.path.isdir(lp(dst)):
+                    why = "already gone"
+                elif [x for x in os.listdir(lp(dst)) if os.path.normcase(os.path.join(dst, x)) not in made]:
+                    why = "not empty any more - left alone"
+            elif k == "rmdir":
+                label = "make the folder again %s" % dst
+                if os.path.lexists(lp(dst)):
+                    why = "already there"
+            elif k == "link":
+                label = "remove the link %s" % dst
+                if not is_link(dst) and not (dst.lower().endswith(".lnk") and os.path.isfile(lp(dst))) and \
+                        o.get("kind") != "hardlink":
+                    why = "not a link any more"
+                elif not os.path.lexists(lp(dst)):
+                    why = "already gone"
+            elif k == "attr":
+                label = "put back %s on %s" % (", ".join(sorted((o.get("old") or {}).keys())), src)
+                if not os.path.lexists(lp(src)):
+                    why = "not there any more"
+            else:
+                why, label = "can't be undone", "%s %s" % (k, src or dst)
+            steps.append((o, label, why))
+        return steps
+
+    def _undo_batch(self, b):
+        self._bin_cache = None
+        steps = self._undo_plan(b)
+        ok = [s for s in steps if not s[2]]
+        print("%sUndo: %s%s" % (C["b"], b["cmd"] or hist_summary(b), C["x"]))
+        print(T.c("meta", "  from %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(b["t"]))))
+        for i, (o, label, why) in enumerate(steps[:self._cap(200)], 1):
+            if why:
+                print("  %s  %s  %s" % (T.num(i), label, T.c("warn", "- " + why)))
+            else:
+                print("  %s  %s" % (T.num(i), label))
+        if len(steps) > 200:
+            print(T.c("meta", "  ... and %d more steps" % (len(steps) - 200)))
+        if not ok:
+            print("Nothing here can be undone now.")
+            return
+        if len(ok) < len(steps):
+            print(T.c("warn", "%d of %d steps can't be undone and are left alone." % (len(steps) - len(ok), len(steps))))
+        phrase = "UNDO %d" % len(ok)
+        if any(o["op"] in ("copy", "make", "binrestore") and "PERMANENTLY" in label for o, label, why in ok):
+            phrase += " PERMANENTLY"
+        try:
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip() != phrase:
+            print("Cancelled - nothing was changed.")
+            return
+        HIST_STATE["undo_of"] = b["id"]
+        done = failed = 0
+        renames = [(o["dst"], o["src"], o.get("type") or "") for o, label, why in ok if o["op"] == "rename"]
+        if renames:
+            d, f = rename_pairs([(x, y) for x, y, t in renames])
+            types = dict((x, t) for x, y, t in renames)
+            for old, new in d:
+                log_action("undo-rename", 0, old, "-> %s" % new)
+                hist_add("rename", old, new, types.get(old, ""))
+                print("  %s  %s %s %s" % (T.c("ok", "done"), old, T.g("arrow"), os.path.basename(new)))
+            for old, err in f:
+                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], old, err))
+            self._renamed_tree(d, types)
+            done, failed = done + len(d), failed + len(f)
+        for o, label, why in ok:
+            if o["op"] == "rename":
+                continue
+            err = self._undo_one(o)
+            if err:
+                failed += 1
+                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], label, err))
+            else:
+                done += 1
+                print("  %s  %s" % (T.c("ok", "done"), label))
+        HIST_STATE["undo_of"] = None
+        self._bin_cache = None
+        by = HIST_STATE["batch"] or ""
+        if done:
+            hist_mark(b["id"], "all" if done == len(steps) else "partly", by)
+        print("%d of %d step%s undone." % (done, len(ok), "" if len(ok) == 1 else "s"))
+        self.gen += 1
+        if self.cache_file:
+            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+        self.set_prompt()
+
+    def _undo_one(self, o):
+        """Run one undo step. Returns None or an error text; keeps the open scan and mem in step."""
+        k, src, dst, t, sz = o["op"], o.get("src") or "", o.get("dst") or "", o.get("type") or "", o.get("size") or 0
+        try:
+            if k == "move":
+                os.makedirs(lp(os.path.dirname(src.rstrip("\\/"))), exist_ok=True)
+                if os.path.lexists(lp(src)):
+                    return "something is at %s now" % src
+                if same_volume(dst, os.path.dirname(src.rstrip("\\/"))):
+                    os.rename(lp(dst), lp(src))
+                else:
+                    shutil.move(lp(dst), lp(src))
+                prune_holding([dst])
+                log_action("undo-move", sz, dst, "-> %s" % src)
+                hist_add("move", dst, src, t, sz)
+                if inside(dst, self.top_node.path()):
+                    self._forget(dst, "undo", sz)
+                self._tree_add(t or ("folder" if os.path.isdir(lp(src)) else "file"), src)
+                self._mem_follow(dst, src)
+            elif k in ("copy", "make", "binrestore"):
+                nobin = (not IS_WIN) or bool(no_recycle_bin(dst))
+                err = remove_path(dst) if nobin else recycle(dst)
+                if err:
+                    return err
+                log_action("undo-" + k, sz, dst, "deleted permanently" if nobin else "to the Recycle Bin")
+                hist_add("perma" if nobin else "recycle", dst, "", t, sz)
+                if inside(dst, self.top_node.path()):
+                    self._forget(dst, "undo", sz)
+            elif k == "recycle":
+                self._bin_cache = None
+                it = self._bin_find(src, o.get("t") or 0)
+                if it is None:
+                    return "not in the Recycle Bin any more"
+                os.makedirs(lp(os.path.dirname(src.rstrip("\\/"))), exist_ok=True)
+                if os.path.lexists(lp(src)):
+                    return "something is at %s now" % src
+                if same_volume(it.data, os.path.dirname(src.rstrip("\\/"))):
+                    os.rename(lp(it.data), lp(src))
+                else:
+                    shutil.move(lp(it.data), lp(src))
+                try:
+                    os.remove(lp(it.info))
+                except OSError:
+                    pass
+                log_action("undo-recycle", it.size, src, "back from the Recycle Bin")
+                hist_add("binrestore", src, src, "folder" if it.is_dir else "file", it.size, mt=hist_mtime(src))
+                self._tree_add("folder" if it.is_dir else "file", src)
+            elif k == "mkdir":
+                os.rmdir(lp(dst))
+                log_action("undo-mkdir", 0, dst, "removed")
+                hist_add("rmdir", "", dst, "folder")
+                node = find_node(self.top_node, dst)
+                if node is not None and node.parent is not None:
+                    node.parent.children.pop(node.name, None)
+            elif k == "rmdir":
+                os.makedirs(lp(dst))
+                hist_add("mkdir", "", dst, "folder")
+                self._tree_node_for(dst)
+            elif k == "link":
+                err = remove_path(dst)
+                if err:
+                    return err
+                log_action("undo-bridge", 0, dst, "link removed")
+                hist_add("unlink", src, dst, "", 0, kind=o.get("kind"))
+            elif k == "attr":
+                old, new = o.get("old") or {}, o.get("new") or {}
+                set_attrs(src, old)
+                log_action("undo-tweak", 0, src, json.dumps(old))
+                hist_add("attr", src, "", t, 0, old=new, new=old)
+                self._mtime_follow(src)
+            else:
+                return "can't be undone"
+        except (OSError, shutil.Error) as ex:
+            return str(ex) + busy_note(ex, src or dst)
+        return None
+
+    # --- rename: one or many ---
+    REN_SEL = re.compile(r"^(all|\d+(-\d+)?(,(\d+(-\d+)?)?)*)$", re.I)
+
+    def do_rename(self, arg):
+        r"""rename <#> <new name>          one item from the last list (ls, top, find, mem ...)
+                 rename <#s|all|mem [#s|@word]|review ...> <rules> [dry] [system]   many at once
+                 Rules (stack them, they run left to right on the name without its extension):
+                   replace "IMG_" "Holiday "    remove " - Copy"     regex "(\d+)" "#\1"
+                   prefix "2024 "  suffix " old"  number [1|001] [step 2] [front]   upper | lower | title | tidy
+                   ext lower | ext upper | ext .jpg | ext none      (the extension)
+                   a template: "{date} {name}"  "Trip {n:03}"  "{taken:yyyy-mm-dd} {n}"  "{artist} - {title}"
+                   fields: {name} {n} {date} {taken} {year} {artist} {title} {album} {folder} {ext}
+                   dates: yyyy yy mm dd hh nn (minutes) ss, e.g. {date:yyyymmdd}
+                 rename 1-20 Holiday            the same name for many: Holiday 01, Holiday 02 ...
+                 tidy takes away (1), - Copy, Copy of, double spaces and characters Windows refuses.
+                 Numbers follow the order of the list (sort date first to number by date).
+                 You always see old -> new first. Problems are marked and nothing is renamed while there are any:
+                 two items with one name, a name already taken, a name Windows refuses, a path over 260 characters
+                 (when long paths are off), protected items. dry = preview only. Type RENAME n to go ahead.
+                 Two passes through temporary names, so swapping names works. undo puts every name back.
+                 System and program files need the word system."""
+        toks = rename_tokens(arg)
+        flags = set()
+        while toks and not toks[-1][1] and toks[-1][0].lower() in ("dry", "system", "preview"):
+            flags.add("dry" if toks[-1][0].lower() == "preview" else toks[-1][0].lower())
+            toks.pop()
+        if not toks:
+            print(T.hint('Use:  rename 3 Holiday 2024 | rename 1-10 replace "IMG_" "Trip " | rename all "{date} {name}"'
+                         ' | help rename'))
+            return
+        i, sel = 0, []
+        w0 = toks[0][0].lower() if not toks[0][1] else ""
+        if w0 == "mem":
+            sel, i = ["mem"], 1
+            while i < len(toks) and not toks[i][1] and (self.REN_SEL.match(toks[i][0]) or toks[i][0].startswith("@")):
+                sel.append(toks[i][0])
+                i += 1
+        elif w0 == "review":
+            sel, i = ["review"], 1
+            while i < len(toks) and not toks[i][1] and re.match(r"^(\*?[0-5kd-]|here|all|files|folders)$", toks[i][0], re.I):
+                sel.append(toks[i][0])
+                i += 1
+        elif w0 == "last":
+            sel, i = ["last"], 1
+        else:
+            while i < len(toks) and not toks[i][1] and self.REN_SEL.match(toks[i][0]):
+                sel.append(toks[i][0])
+                i += 1
+        rest = toks[i:]
+        if not sel or not rest:
+            print(T.hint('Say which items and the new name:  rename 3 Holiday 2024   or   rename 1-10 replace "IMG_" "Trip "'))
+            return
+        try:
+            rows = self._pick(" ".join(sel), "rename")
+        except ValueError as ex:
+            print("%s." % str(ex).capitalize())
+            return
+        if not rows:
+            return
+        rules, err = parse_rename_rules(rest)
+        braces = any("{" in x for x, q in rest)
+        if len(rows) == 1 and not flags and ((err and not braces) or (rules and rules[0][0] == "lit" and len(rules) == 1)):
+            m = re.match(r"^\s*(?:mem\s+)?\S+\s+(.+?)\s*$", arg, re.I)       # the old one-item rename, as before
+            return self._rename_one(rows[0], m.group(1).strip().strip('"') if m else rest[0][0], sel)
+        if err:
+            print("Can't read the rules: %s." % err)
+            print(T.hint("help rename  shows them all with examples"))
+            return
+        self._rename_many(rows, rules, "dry" in flags, "system" in flags)
+
+    do_ren = do_rename
+    do_renames = do_rename
+
+    def _rename_one(self, row, new, sel):
+        num = sel[-1] if sel and sel[-1].isdigit() else "1"
+        p = row[3].rstrip("\\/")
+        if not os.path.lexists(lp(p)):
+            self._gone(int(num) if num.isdigit() else 1, p)
+            return
+        t = "folder" if os.path.isdir(lp(p)) and not is_link(p) else "file"
+        why = name_problem(new)
+        if why:
+            print("Can't use the name '%s': %s." % (new, why))
+            return
+        why = protected_reason(p)
+        if why:
+            print("Refusing to rename %s (%s)." % (p, why))
+            return
+        if same_path(p, self.top_node.path()):
+            print("That is the folder this scan starts at - rename it in Explorer, then scan it again.")
+            return
+        target = os.path.join(os.path.dirname(p), new)
+        if os.path.basename(p) == new:
+            print("It is already called %s." % new)
+            return
+        if os.path.lexists(lp(target)) and not same_path(target, p):
+            print("Refusing: something called %s is already in %s - nothing is overwritten. Pick another name."
+                  % (new, os.path.dirname(p)))
+            return
+        if not longpaths_enabled() and len(disp(target)) > LONG_PATH:
+            print("Refusing: the new path would be %d characters, and long paths are off in Windows, so many programs"
+                  " could not open it. Pick a shorter name (help longpaths)." % len(disp(target)))
+            return
+        print("%sRename %s:%s" % (C["b"], t, C["x"]))
+        print("  %s" % p)
+        print("  %s %s" % (T.g("arrow"), target))
+        if t == "file":
+            a, b = os.path.splitext(p)[1].lower(), os.path.splitext(new)[1].lower()
+            if a != b:
+                print("%s  ! The extension changes from %s to %s: Windows may open it with another app, or not at"
+                      " all.%s" % (C["y"], a or "(none)", b or "(none)", C["x"]))
+        else:
+            print("  %s" % T.c("meta", "Shortcuts, playlists and recent-file lists that point inside it will not find"
+                                       " those files any more."))
+        if cloud_service(p):
+            print("  %s" % T.c("meta", "It is in %s: the name changes in the cloud too." % cloud_service(p)))
+        try:
+            ans = input("Rename it? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip().lower() not in ("y", "yes"):
+            print("Cancelled - nothing was changed.")
+            return
+        try:
+            if os.path.normcase(p) == os.path.normcase(target):
+                done, failed = rename_pairs([(p, target)])       # only the case changes: via a temporary name
+                if failed:
+                    raise OSError(failed[0][1])
+            else:
+                os.rename(lp(p), lp(target))
+        except OSError as ex:
+            log_action("rename", 0, p, str(ex))
+            print("%s Could not rename it: %s%s" % (T.mark("error"), ex, busy_note(ex, p) or
+                                                   ("  (is it open in a program?  whouses shows which)" if IS_WIN else "")))
+            return
+        log_action("rename", row[1], p, "-> %s" % target)
+        hist_add("rename", p, target, t, row[1])
+        self._renamed_tree([(p, target)], {p: t}, quiet=False)
+        print("%s renamed to %s" % (T.mark("done"), new) + T.c("meta", "   (undo puts the old name back)"))
+
+    def _rename_many(self, rows, rules, dry, system):
+        count = len(rows)
+        plan, problems, same = [], 0, 0
+        seen, srcs = {}, set(os.path.normcase(r[3].rstrip("\\/")) for r in rows)
+        folders = [os.path.normcase(r[3].rstrip("\\/")) for r in rows if r[0] == "folder"]
+        long_ok = longpaths_enabled()
+        for i, (t, sz, mt, p) in enumerate(rows):
+            p = p.rstrip("\\/")
+            name = os.path.basename(p)
+            why, notes, new = None, [], name
+            if not os.path.lexists(lp(p)):
+                why = "no longer there"
+            else:
+                t = "folder" if os.path.isdir(lp(p)) and not is_link(p) else "file"
+                cache = {}
+
+                def look(f, p=p, cache=cache, t=t):
+                    if f == "mtime":
+                        try:
+                            return os.lstat(lp(p)).st_mtime
+                        except OSError:
+                            return time.time()
+                    if f == "folder":
+                        return os.path.basename(os.path.dirname(p))
+                    if t != "file":
+                        return None
+                    if "m" not in cache:
+                        cache["m"] = self._meta_for(p)
+                    return cache["m"].get(f)
+                new, notes, why = rename_apply(rules, t, name, i, count, look)
+                np = os.path.normcase(p)
+                if why:
+                    pass
+                elif protected_reason(p):
+                    why = "protected (%s)" % protected_reason(p)
+                elif same_path(p, self.top_node.path()):
+                    why = "the folder this scan starts at - rename it in Explorer"
+                elif not system and system_reason(p, is_file=(t == "file")):
+                    why = "system or program file (%s) - add  system  to include it" % system_reason(p, is_file=(t == "file"))
+                elif any(np != f and np.startswith(f + os.sep) for f in folders):
+                    why = "inside a selected folder - rename the folder and its contents separately"
+                elif new == name:
+                    same += 1
+                else:
+                    why = name_problem(new)
+                    target = os.path.join(os.path.dirname(p), new)
+                    key = os.path.normcase(target)
+                    if why is None and key in seen:
+                        why = "would have the same name as #%d" % (seen[key] + 1)
+                    elif why is None and os.path.lexists(lp(target)) and key not in srcs:
+                        why = "%s already exists - nothing is overwritten" % new
+                    elif why is None and not long_ok and len(disp(target)) > LONG_PATH:
+                        why = "the path would be %d characters (long paths are off: help longpaths)" % len(disp(target))
+                    seen.setdefault(key, i)
+            if why:
+                problems += 1
+            plan.append((t, sz, p, new, notes, why))
+        changing = [x for x in plan if not x[5] and x[3] != os.path.basename(x[2])]
+        dirs = set(os.path.dirname(x[2]) for x in plan)
+        print("%sRename %d item%s%s%s" % (C["b"], count, "" if count == 1 else "s",
+                                         (" in %s" % list(dirs)[0]) if len(dirs) == 1 else "", C["x"]))
+        cap = self._cap(200)
+        for i, (t, sz, p, new, notes, why) in enumerate(plan, 1):
+            if i > cap and not why:
+                continue
+            name = os.path.basename(p) + (os.sep if t == "folder" else "")
+            where = "" if len(dirs) == 1 else T.c("meta", "  in %s" % os.path.dirname(p))
+            if why:
+                print("  %s  %s  %s%s" % (T.num(i), name, T.c("error", "! " + why), where))
+            elif new == os.path.basename(p):
+                print("  %s  %s  %s%s" % (T.num(i), name, T.c("meta", "(no change)"), where))
+            else:
+                print("  %s  %s  %s  %s%s%s" % (T.num(i), name, T.g("arrow"), new, where,
+                                                T.c("meta", "  (%s)" % "; ".join(sorted(set(notes)))) if notes else ""))
+        if count > cap:
+            print(T.c("meta", "  ... %d more not shown (problems are always shown)" % (count - cap)))
+        print("%s%d to rename, %d unchanged, %d problem%s%s" % (C["b"], len(changing), same, problems,
+                                                               "" if problems == 1 else "s", C["x"]))
+        if problems:
+            print("Nothing was renamed: fix the problems above, or leave those items out (e.g. rename 1-4,6 ...).")
+            return
+        if not changing:
+            print("Nothing to rename - every name stays the same.")
+            return
+        if dry:
+            print(T.hint("Preview only (dry) - nothing was renamed. Run it again without  dry  to rename."))
+            return
+        phrase = "RENAME %d" % len(changing)
+        if any(cloud_service(x[2]) for x in changing):
+            print("  %s" % T.c("meta", "Some are in a cloud-synced folder: the names change in the cloud too."))
+        try:
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip() != phrase:
+            print("Cancelled - nothing was changed.")
+            return
+        if not self._safepoint_before([(t, sz, None, p) for t, sz, p, new, notes, why in changing]):
+            return
+        pairs = [(p, os.path.join(os.path.dirname(p), new)) for t, sz, p, new, notes, why in changing]
+        types = dict((p, t) for t, sz, p, new, notes, why in changing)
+        sizes = dict((p, sz) for t, sz, p, new, notes, why in changing)
+        done, failed = rename_pairs(pairs)
+        for old, new in done:
+            log_action("rename", sizes.get(old, 0), old, "-> %s" % new)
+            hist_add("rename", old, new, types.get(old, ""), sizes.get(old, 0))
+        for old, err in failed:
+            log_action("rename", 0, old, err)
+            print("  %sFAILED%s %s - %s" % (C["r"], C["x"], old, err + busy_note(err, old)))
+        self._renamed_tree(done, types, quiet=False)
+        print("%s %d of %d renamed.%s" % (T.mark("done" if not failed else "warn"), len(done), len(pairs),
+                                          T.c("meta", "   undo puts every name back.") if done else ""))
+
+    def _renamed_tree(self, done, types, quiet=True):
+        """Renames happened: the open scan, the lists, mem and review ratings follow the new names."""
+        if not done:
+            return
+        for old, new in done:
+            node = find_node(self.top_node, old) if types.get(old) != "file" else None
+            if node is not None and node.parent is not None and node is not self.top_node:
+                node.parent.children.pop(node.name, None)
+                node.name = os.path.basename(new)
+                node.parent.children[node.name] = node
+        olds = dict((os.path.normcase(os.path.normpath(o)), n) for o, n in done)
+        dirs = [(os.path.normcase(os.path.normpath(o)), n) for o, n in done if types.get(o) != "file"]
+
+        def fix(p):
+            k = os.path.normcase(os.path.normpath(p))
+            if k in olds:
+                return olds[k]
+            for o, n in dirs:
+                if k.startswith(o + os.sep):
+                    return os.path.join(n, os.path.normpath(p)[len(o) + 1:])
+            return p
+        for attr in ("big", "media", "docs"):
+            lst = getattr(self.sc, attr, None)
+            if lst:
+                setattr(self.sc, attr, [tuple(b[:2]) + (fix(b[2]),) + tuple(b[3:]) for b in lst])
+        desc, rows = self.last_rows
+        if rows:
+            self.last_rows = (desc, [(t, sz, mt, fix(p)) for t, sz, mt, p in rows])
+        s = review_store()
+        rv = 0
+        if s.items:
+            rv = sum(s.follow(o, n) for o, n in done)
+            if rv:
+                s.save()
+        items = self._mem_load()
+        mn = 0
+        for it in items:
+            np = fix(it["path"])
+            if np != it["path"]:
+                it.setdefault("origin", os.path.dirname(it["path"].rstrip("\\/")))
+                it["path"] = np
+                mn += 1
+        if mn:
+            self._mem_save(items)
+        if not quiet and (rv or mn):
+            print("  %s" % T.c("meta", "followed: %s" % ", ".join(x for x in (
+                "%d mem item%s" % (mn, "" if mn == 1 else "s") if mn else "",
+                "%d review rating%s" % (rv, "" if rv == 1 else "s") if rv else "") if x)))
+        self.gen += 1
+        if self.cache_file:
+            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+        self.set_prompt()
+
+    # --- tweak: dates and attributes ---
+    def do_tweak(self, arg):
+        r"""tweak <#s|all|mem ...> date from name | date from taken | date 2024-06-01 [14:30]   set the modified date
+                 tweak <#s> readonly on|off | hidden on|off    the Windows attributes
+                 ... dry   preview only.  Same preview and typed TWEAK n as rename; undo puts the old values back.
+                 date from name reads 20240601, 2024-06-01, IMG_20240601_143000 ... in the file name;
+                 date from taken uses the photo's taken date (EXIF)."""
+        toks = arg.split()
+        dry = bool(toks) and toks[-1].lower() in ("dry", "preview")
+        if dry:
+            toks.pop()
+        low = [x.lower() for x in toks]
+        k = next((j for j, x in enumerate(low) if x in ("date", "readonly", "read-only", "hidden")), None)
+        if k is None or k == 0 or k + 1 >= len(toks):
+            print(T.hint("Use:  tweak 1-5 date from name | tweak 3 date from taken | tweak all date 2024-06-01"
+                         " | tweak 2 readonly off | tweak 2 hidden on"))
+            return
+        what, val = low[k], " ".join(toks[k + 1:])
+        what = "readonly" if what == "read-only" else what
+        try:
+            rows = self._pick(" ".join(toks[:k]), "tweak")
+        except ValueError as ex:
+            print("%s." % str(ex).capitalize())
+            return
+        if not rows:
+            return
+        if what in ("readonly", "hidden"):
+            if val.lower() not in ("on", "off", "yes", "no"):
+                print(T.hint("Use:  tweak <#s> %s on   or   tweak <#s> %s off" % (what, what)))
+                return
+            if what == "hidden" and not IS_WIN:
+                print("hidden is a Windows attribute.")
+                return
+            setv = val.lower() in ("on", "yes")
+            key = "ro" if what == "readonly" else "hidden"
+        else:
+            key = "mtime"
+            src = val.lower()
+            fixed = None
+            if src not in ("from name", "from taken", "from exif"):
+                m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?$", val.strip())
+                if not m:
+                    print(T.hint("Use:  tweak <#s> date from name | date from taken | date 2024-06-01 [14:30]"))
+                    return
+                y, mo, d, h, mi = [int(x) if x else 0 for x in m.groups()]
+                try:
+                    fixed = time.mktime((y, mo, d, h if m.group(4) else 12, mi, 0, 0, 0, -1))
+                except (OverflowError, ValueError):
+                    print("That date doesn't work.")
+                    return
+        plan, problems = [], 0
+        for t, sz, mt, p in rows:
+            p = p.rstrip("\\/")
+            why, old, new = None, None, None
+            try:
+                old = get_attrs(p)
+            except OSError:
+                why = "no longer there"
+            if why is None:
+                why = protected_reason(p) and "protected (%s)" % protected_reason(p)
+            if why is None and key == "mtime":
+                if fixed is not None:
+                    new = fixed
+                elif src == "from name":
+                    new = date_from_name(os.path.basename(p))
+                    why = None if new else "no date in the name"
+                else:
+                    new = taken_time(self._meta_for(p).get("date_taken")) if t == "file" else None
+                    why = None if new else "no taken date"
+                if new and abs(new - old["mtime"]) < 1:
+                    new = None
+            elif why is None:
+                new = setv if old[key] != setv else None
+            if why:
+                problems += 1
+            plan.append((t, sz, p, old, new, why))
+        label = {"mtime": "modified date", "ro": "read-only", "hidden": "hidden"}[key]
+
+        def show(v):
+            if key == "mtime":
+                return time.strftime("%Y-%m-%d %H:%M", time.localtime(v))
+            return "on" if v else "off"
+        print("%sTweak %s of %d item%s%s" % (C["b"], label, len(plan), "" if len(plan) == 1 else "s", C["x"]))
+        for i, (t, sz, p, old, new, why) in enumerate(plan[:self._cap(200)], 1):
+            if why:
+                print("  %s  %s  %s" % (T.num(i), p, T.c("error", "! " + why)))
+            elif new is None:
+                print("  %s  %s  %s" % (T.num(i), p, T.c("meta", "(no change)")))
+            else:
+                print("  %s  %s  %s %s %s" % (T.num(i), p, show(old[key]), T.g("arrow"), show(new)))
+        go = [x for x in plan if not x[5] and x[4] is not None]
+        print("%s%d to change, %d problem%s%s" % (C["b"], len(go), problems, "" if problems == 1 else "s", C["x"]))
+        if problems:
+            print("Nothing was changed: leave the problem items out (e.g. tweak 1-4,6 ...).")
+            return
+        if not go:
+            print("Nothing to change.")
+            return
+        if dry:
+            print(T.hint("Preview only (dry) - nothing was changed."))
+            return
+        phrase = "TWEAK %d" % len(go)
+        try:
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip() != phrase:
+            print("Cancelled - nothing was changed.")
+            return
+        done = 0
+        for t, sz, p, old, new, why in go:
+            try:
+                set_attrs(p, {key: new})
+            except OSError as ex:
+                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, ex))
+                continue
+            done += 1
+            log_action("tweak", 0, p, "%s %s -> %s" % (label, show(old[key]), show(new)))
+            hist_add("attr", p, "", t, 0, old={key: old[key]}, new={key: new})
+            self._mtime_follow(p)
+        print("%s %d of %d changed.%s" % (T.mark("done"), done, len(go), T.c("meta", "   undo puts them back.")))
+
+    def _mtime_follow(self, p):
+        """A file's date changed through dsize: the lists and the scan know it, so delete/move don't refuse it."""
+        mt = hist_mtime(p)
+        if mt is None:
+            return
+        k = os.path.normcase(p)
+        desc, rows = self.last_rows
+        if rows:
+            self.last_rows = (desc, [(t, sz, mt if os.path.normcase(q) == k else m, q) for t, sz, m, q in rows])
+        if getattr(self.sc, "big", None):
+            self.sc.big = [(b[0], mt) + tuple(b[2:]) if os.path.normcase(b[2]) == k else b for b in self.sc.big]
+
+    # --- safepoint ---
+    def do_safepoint(self, arg):
+        r"""safepoint [note]        make a Windows restore point now (needs admin: type  admin  first)
+                 safepoint list | safepoint auto on|off | safepoint open | safepoint settings
+                 A restore point covers Windows itself: system files, settings, programs and drivers. It does NOT
+                 bring back your documents or photos, or anything on other drives - for those dsize has the Recycle
+                 Bin, the holding folder and undo.
+                 auto on (off by default): one is made before a delete, move or rename that touches system or program
+                 files (the ones that need the word  system). Windows makes at most one restore point a day: when it
+                 reuses a recent one, dsize says so. dsize never turns System Restore on and never changes its
+                 settings; safepoint settings opens System Protection, safepoint open Windows' restore wizard.
+                 dsize never restores by itself."""
+        a = arg.strip()
+        low = a.lower()
+        if low in ("list", "ls"):
+            if not IS_WIN:
+                print("Restore points are a Windows feature.")
+                return
+            got = sr_list()
+            if got is None or (not got and not is_elevated()):
+                print("Windows shows the list of restore points to administrators only: type  admin, then"
+                      " safepoint list there (or  safepoint open).")
+                return
+            if not got:
+                print("No restore points on this PC.  safepoint  makes one; if System Restore is off, safepoint settings.")
+                return
+            for i, (seq, desc, when) in enumerate(got, 1):
+                print("%s  %s  %s  %s" % (T.num(i), T.date(time.strftime("%Y-%m-%d %H:%M", time.localtime(when)) if when
+                                                           else "?"), T.c("meta", "#%d" % seq), desc))
+            print(T.hint("safepoint open  starts Windows' own restore wizard"))
+            return
+        if low.startswith("auto"):
+            v = low[4:].strip()
+            if v in ("on", "off"):
+                save_setting("safepoint_auto", v == "on")
+            on = bool(load_settings().get("safepoint_auto"))
+            print("safepoint auto is %s%s" % ("ON" if on else "off", ": a restore point before delete/move/rename of"
+                                              " system or program files" if on else " (the default)"))
+            if on and not is_elevated():
+                print(T.c("warn", "  dsize is not running as Administrator: it will ask before going on without one."))
+            if v not in ("on", "off"):
+                print(T.hint("Use:  safepoint auto on | safepoint auto off"))
+            return
+        if low in ("open", "settings"):
+            if not IS_WIN:
+                print("Restore points are a Windows feature.")
+                return
+            exe = "rstrui.exe" if low == "open" else "SystemPropertiesProtection.exe"
+            try:
+                import subprocess
+                subprocess.Popen([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", exe)])
+                print("%s Opened %s." % (T.mark("done"), "Windows' System Restore wizard" if low == "open" else
+                                         "System Protection (pick C:, then Configure)"))
+            except OSError as ex:
+                print("Could not open %s: %s" % (exe, ex))
+            return
+        ok, lines = safepoint_make("dsize: %s" % (a or "safepoint"))
+        print("%s %s" % (T.mark("done" if ok else "warn"), lines[0]))
+        for line in lines[1:]:
+            print("  " + line)
+        if ok:
+            log_action("safepoint", 0, a or "safepoint", lines[0])
+
+    def _safepoint_before(self, items):
+        """safepoint auto: a restore point before a change that touches system/program files. False = cancel."""
+        if not IS_WIN or not load_settings().get("safepoint_auto"):
+            return True
+        hits = [p for t, sz, mt, p in items if p and system_reason(p, is_file=(t == "file"), deep=False)]
+        if not hits:
+            return True
+        print("safepoint auto: making a restore point first (system or program files are involved) ...")
+        ok, lines = safepoint_make("dsize: before changing %s" % os.path.basename(hits[0].rstrip("\\/")))
+        for line in lines:
+            print("  " + line)
+        if ok:
+            return True
+        try:
+            ans = input("Go on without a restore point? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip().lower() in ("y", "yes"):
+            return True
+        print("Cancelled - nothing was changed.")
+        return False
+
+    # --- lock / unlock ---
+    def _folder_arg(self, text):
+        """'here', '#' from the last list or a path -> a folder path, or None (message printed)."""
+        t = text.strip().strip('"')
+        if not t or t.lower() == "here":
+            return self.cur.path()
+        if t.isdigit():
+            desc, rows = self.last_rows
+            if not rows:
+                print("No list yet - ls first, then  lock 3")
+                return None
+            n = int(t)
+            if not 1 <= n <= len(rows):
+                print("There is no item %d in the last list (1-%d)." % (n, len(rows)))
+                return None
+            p = rows[n - 1][3].rstrip("\\/")
+        else:
+            p = norm_root(t if os.path.isabs(t) or t[1:2] == ":" else os.path.join(self.cur.path(), t))
+        if p.lower().endswith(".dee") and os.path.isfile(lp(p)):
+            p = os.path.dirname(p)
+        if not os.path.isdir(lp(p)):
+            print("%s is not a folder." % p)
+            return None
+        return p
+
+    def do_lock(self, arg):
+        r"""lock <#|folder|here>      lock a folder with a passphrase: it keeps its name, but everything inside is
+                                   sealed into one file (LOCKED by dsize.dee) next to HOW TO UNLOCK.txt (your hint)
+                 unlock <#|folder|here>    put everything back (asks the passphrase)
+                 lock register | lock unregister   "Unlock with dsize" on the right-click menu of every folder
+                                   (your Windows account only, no admin; on a folder that isn't locked it says so)
+                 How it works: the .dee is written and read back in full first; only then are the originals deleted
+                 PERMANENTLY (the Recycle Bin would keep readable copies), after you type LOCK n FILES.
+                 Honest limits: a lost passphrase means the files are gone (no recovery, not even by dsize); the hint
+                 is readable by anyone, so it must not give the passphrase away; on an SSD the deleted originals may
+                 stay recoverable with special tools until the space is reused. It needs free space for one extra
+                 copy while it works. System and program folders, drive roots, dsize's folder and folders with files
+                 in use are refused."""
+        a = arg.strip()
+        low = a.lower()
+        if low in ("register", "unregister"):
+            if not IS_WIN:
+                print("The right-click entry is for Windows.")
+                return
+            err = lock_register(low == "register")
+            if err:
+                print("%s Could not change it: %s" % (T.mark("warn"), err))
+            elif low == "register":
+                save_setting("lock_offer", None)
+                print("%s Right-click any folder: Unlock with dsize (your Windows account only)." % T.mark("done"))
+                print(T.c("meta", "  Runs: %s" % lock_open_command()))
+            else:
+                print("%s Unlock with dsize removed from the right-click menu." % T.mark("done"))
+            return
+        if not a:
+            print(T.hint("Use:  lock <#|folder|here> | unlock <#|folder|here> | lock register   (help lock)"))
+            if IS_WIN:
+                print("Right-click Unlock with dsize: %s" % ("on (lock unregister removes it)" if lock_registered() else
+                                                           "off (lock register)"))
+            return
+        folder = self._folder_arg(a)
+        if folder is None:
+            return
+        why = lock_refusal(folder)
+        if why:
+            print("Refusing to lock %s: %s." % (folder, why))
+            return
+        kids = []
+        for e in sorted(os.listdir(lp(folder)), key=str.lower):
+            fp = os.path.join(folder, e)
+            if is_link(fp):
+                print("Refusing: %s holds a link (%s) - links can't be sealed. Move or remove it first." % (folder, e))
+                return
+            kids.append(("folder" if os.path.isdir(lp(fp)) else "file", fp))
+        if not kids:
+            print("%s is empty - nothing to lock." % folder)
+            return
+        entries, links, unread = seal_plan(kids)
+        if links:
+            print("Refusing: %s holds %d link%s inside - links can't be sealed." % (folder, links, "" if links == 1 else "s"))
+            return
+        if unread:
+            print("Refusing: %d item%s can't be read (first: %s - %s)." % (len(unread), "" if len(unread) == 1 else "s",
+                                                                          unread[0][0], unread[0][1]))
+            return
+        files = [e for e in entries if not e[2]]
+        total = sum(e[3] for e in files)
+        if IS_WIN:
+            busy = find_users([e[1] for e in files][:2000])
+            if busy:
+                print("Refusing: %s %s files in this folder open - close %s first (whouses here shows them)."
+                      % (", ".join(sorted(set(u["name"] for u in busy))[:3]), "has" if len(busy) == 1 else "have",
+                         "it" if len(busy) == 1 else "them"))
+                return
+        free = free_space(folder)
+        need = total * 1.01 + len(files) * 2048 + (1 << 20)
+        if free is not None and need > free:
+            print("%s Not enough free space: locking needs room for one extra copy, up to %s, and %s is free."
+                  % (T.mark("warn"), hs(need), hs(free)))
+            return
+        fs = (fs_name(folder) or "").upper()
+        if fs.startswith("FAT") and total > FAT_MAX:
+            print("%s %s is on a %s drive, which can't hold one file over 4 GB." % (T.mark("warn"), folder, fs))
+            return
+        print("%sLock %s%s" % (C["danger"], folder, C["x"]))
+        print("  %s file%s in %s folder%s, %s  %s" % (
+            T.count(len(files)), "" if len(files) == 1 else "s", T.count(sum(1 for e in entries if e[2])),
+            "" if sum(1 for e in entries if e[2]) == 1 else "s", T.size(hs(total), 0),
+            T.c("meta", "(about %s)" % hms(total * 2 / 80e6)) if total > 4 * 1024 ** 3 else ""))
+        print("  The folder keeps its name. Inside, only %s and %s stay." % (LOCK_NAME, LOCK_TXT))
+        print(T.c("warn", "  ! The originals are deleted PERMANENTLY once the locked file checks out."))
+        print(T.c("warn", "  ! There is NO recovery without the passphrase."))
+        print(T.c("meta", "  (help lock: SSDs, hints, limits)"))
+        phrase = "LOCK %d FILES" % len(files)
+        try:
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip() != phrase:
+            print("Cancelled - nothing was changed.")
+            return
+        pw = self._new_passphrase()
+        if pw is None:
+            return
+        try:
+            hint = input("Hint for HOW TO UNLOCK.txt (anyone can read it; Enter for none): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            hint = ""
+        if hint and (pw.lower() in hint.lower() or hint.lower() == pw.lower()):
+            print("The hint contains the passphrase - left out.")
+            hint = ""
+        out = os.path.join(folder, LOCK_NAME)
+        packed = mostly_packed(entries)
+        job = Stamp("lock", total)
+        job.start()
+        try:
+            shas = seal_write(out, entries, pw, compress=not packed, on_bytes=job.add,
+                              on_file=lambda n: job.item(n.split("/")[-1]))
+            size = os.path.getsize(lp(out))
+            job.phase("check", size)
+            job.item(LOCK_NAME)
+            problem = seal_check(out, pw, shas, on_bytes=job.add)
+        except KeyboardInterrupt:
+            job.close()
+            print("\n(cancelled - the half-written locked file was removed; nothing else changed)")
+            return
+        except (OSError, DeeError) as ex:
+            job.close()
+            print("%s Locking failed: %s. Nothing was deleted." % (T.mark("error"), ex))
+            log_action("lock", total, folder, "FAILED: %s" % ex)
+            return
+        job.close()
+        if problem:
+            _drop_copy(out)
+            print("%s The locked file did not check out (%s). It was removed; nothing was deleted." % (T.mark("error"),
+                                                                                                     problem))
+            log_action("lock", total, folder, "check failed: %s" % problem)
+            return
+        left = []
+        for t, p in kids:
+            err = remove_path(p)
+            if err:
+                left.append((p, err))
+        try:
+            with open(lp(os.path.join(folder, LOCK_TXT)), "w", encoding="utf-8", newline="") as f:
+                f.write(lock_text(folder, hint))
+        except OSError as ex:
+            print("  %s" % T.c("warn", "%s could not be written: %s" % (LOCK_TXT, ex)))
+        log_action("lock", total, folder, "ok -> %s" % out)
+        hist_add("lock", folder, out, "folder", total)
+        self._recount(folder)
+        print("%s locked %s %s (%s file%s, %s)" % (T.mark("done" if not left else "warn"), T.c("error", T.g("locked")),
+                                                   folder, "{:,}".format(len(files)), "" if len(files) == 1 else "s",
+                                                   hs(total)))
+        if left:
+            print(T.c("warn", "  %d item%s could not be deleted (in use?): %s - %s. They are safe in the locked file;"
+                              " delete them yourself." % (len(left), "" if len(left) == 1 else "s", left[0][0], left[0][1])))
+        print(T.hint("Open it again:  unlock \"%s\"%s" % (folder, "   or right-click the folder: Unlock with dsize"
+                                                             if IS_WIN else "")))
+        self.last_rows = (None, [])
+        self.last_list = []
+        self._offer_lock_register()
+
+    def _recount(self, folder):
+        """lock / unlock changed everything inside folder: measure it again and fix the totals above it."""
+        node = find_node(self.top_node, folder)
+        if node is None:
+            return
+        k = os.path.normcase(os.path.normpath(folder))
+        keep = lambda b: not os.path.normcase(b[2]).startswith(k + os.sep)
+        for attr in ("big", "media", "docs"):
+            lst = getattr(self.sc, attr, None)
+            if lst:
+                setattr(self.sc, attr, [b for b in lst if keep(b)])
+        fsc, now = folder_now(folder)
+        dsz, dfiles = now.size - node.size, now.files - node.files
+        for c in now.children.values():
+            c.parent = node
+        node.children, node.own, node.size, node.files = now.children, now.own, now.size, now.files
+        node.newest = max(node.newest or 0, now.newest or 0)
+        n = node.parent
+        while n is not None:
+            n.size += dsz
+            n.files += dfiles
+            n = n.parent
+        self.sc.scanned_bytes += dsz
+        self.sc.scanned_files += dfiles
+        if self.cur is not node and inside(self.cur.path(), folder):
+            self.cur = find_node(self.top_node, self.cur.path()) or node
+        if self.cache_file:
+            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+        self.gen += 1
+        self.set_prompt()
+
+    def _offer_lock_register(self):
+        if not IS_WIN or lock_registered() or load_settings().get("lock_offer") == "no":
+            return
+        try:
+            ans = input("Add 'Unlock with dsize' to the right-click menu of folders? (your Windows account only)"
+                        " [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip().lower() in ("y", "yes"):
+            err = lock_register(True)
+            print("  %s" % ("Done: right-click a locked folder, Unlock with dsize." if not err else
+                            "Could not add it: %s" % err))
+        else:
+            save_setting("lock_offer", "no")
+            print("  " + T.hint("Not asked again. Later:  lock register"))
+
+    def do_unlock(self, arg):
+        """unlock <#|folder|here>   open a folder locked with  lock  (asks the passphrase; help lock)"""
+        a = arg.strip()
+        if not a:
+            print(T.hint("Use:  unlock <#|folder|here>   e.g.  unlock 3   (numbers from the last list)"))
+            return
+        folder = self._folder_arg(a)
+        if folder is None:
+            return
+        if not lock_file(folder):
+            print("Not locked: %s has no %s." % (folder, LOCK_NAME))
+            return
+        res = unlock_flow(folder)
+        if not res:
+            return
+        self._recount(folder)
+        self.last_rows = (None, [])
+        self.last_list = []
+        print(T.hint("ls  shows it | lock \"%s\"  locks it again" % folder))
+
+    # --- longpaths ---
+    def do_longpaths(self, arg):
+        r"""longpaths [here|#|folder]   paths over 260 characters and names other programs trip on (a space or dot at
+                 the end, CON/NUL/COM1..., characters Windows refuses), as a numbered list: rename them from there.
+                 It also says whether Windows' long path support (LongPathsEnabled) is on. dsize itself reads and
+                 changes long paths either way, but many programs (and Explorer in places) can't open them while it is
+                 off. Turning it on is a Windows setting (Group Policy or the registry, as Administrator) - dsize
+                 doesn't change it. With it off, rename refuses new names that would pass 260 characters."""
+        a = arg.strip()
+        folder = self._folder_arg(a) if a else self.cur.path()
+        if folder is None:
+            return
+        on = longpaths_enabled()
+        if IS_WIN:
+            print("Windows long path support: %s" % ("on" if on else "off (many programs can't open paths over 260"
+                                                     " characters)"))
+        print("Looking in %s ..." % folder)
+        rows, why = [], {}
+        job = Job("checking", total=None).start()
+        n = 0
+        try:
+            for d, dirs, files in os.walk(lp(folder)):
+                dd = disp(d)
+                dirs[:] = [x for x in dirs if not is_link(os.path.join(d, x))]
+                for name in list(dirs) + files:
+                    n += 1
+                    if n % 500 == 0:
+                        job.set(n, name, "%d found" % len(rows))
+                    p = os.path.join(dd, name)
+                    w = path_trouble(p, name)
+                    if w:
+                        isdir = name in dirs
+                        try:
+                            st = os.lstat(lp(p))
+                            sz, mt = (0 if isdir else st.st_size), st.st_mtime
+                        except OSError:
+                            sz, mt = 0, None
+                        rows.append(("folder" if isdir else "file", sz, mt, p))
+                        why[p] = w
+                        if isdir and w.startswith("path is"):
+                            dirs.remove(name)          # everything inside is longer still: the folder stands for it
+        except KeyboardInterrupt:
+            print("  (stopped - results are partial)")
+        finally:
+            job.close()
+        if not rows:
+            print("%s Nothing found: no path over 260 characters, no name other programs trip on (%s items checked)."
+                  % (T.mark("done"), "{:,}".format(n)))
+            return
+        rows.sort(key=lambda r: (-len(r[3]), r[3].lower()))
+        self.remember("longpaths %s" % folder, rows)
+        print("%s%d item%s with long paths or awkward names (%s checked):%s" % (
+            C["b"], len(rows), "" if len(rows) == 1 else "s", "{:,}".format(n), C["x"]))
+        for i, (t, sz, mt, p) in enumerate(rows[:self._cap(200)], 1):
+            print("  %s  %s%s  %s" % (self._rn(i, p), p, os.sep if t == "folder" else "", T.c("warn", "- " + why[p])))
+        if len(rows) > 200:
+            print(T.c("meta", "  ... and %d more" % (len(rows) - 200)))
+        print(T.hint("Fix: rename 3 <shorter name> | rename 1-5 tidy | move <#s> to <a shorter folder>"))
+
+
+class Browser(TidyMixin, cmd.Cmd):
     intro = None
 
     def __init__(self, root, sc, cache_file=None, min_mb=None):
@@ -9096,6 +10993,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         before = self.last_rows
         self._view_render = None
         self.pick_mem = False             # 1.13: set by _pick when a command takes mem as its input
+        hist_begin(line)                  # 1.17: every file operation of this line is one history batch
         real, real_input = sys.stdout, builtins.input
         cap = _Capture(real)
 
@@ -9134,7 +11032,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
                     "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
                     "sort", "lookup", "whouses", "whouse", "whousing", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
-                    "cut", "paste")
+                    "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames")
 
     def _cap(self, n):
         """A command's own row count, or all rows while a limit is in force (the limit then picks them)."""
@@ -11555,6 +13453,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return
         for t, sz, mt, p in rows:
             log_action("seal", sz, p, "sealed into %s" % out)
+        hist_add("make", "", out, "file", size, mt=hist_mtime(out), what="sealed file")
         print("%s sealed and checked %s %s (%s, %s file%s)" % (
             T.mark("done"), T.c("error", T.g("seal")), out, hs(size), "{:,}".format(nfiles), "" if nfiles == 1 else "s"))
         print(T.hint("Open it on any computer with dsize:  unseal \"%s\"   (unseal ... list shows what is inside)" % out))
@@ -11952,7 +13851,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if ans.strip() != phrase:
             print("Cancelled - nothing was changed.")
             return False
-        return True
+        return self._safepoint_before(items)      # 1.17: safepoint auto (off unless you turned it on)
 
     def _forget(self, path, action, size):
         """Update the in-memory tree after an item is moved/deleted."""
@@ -12058,6 +13957,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             err = remove_path(p) if perm else recycle(p)
             action = "delete-permanent" if perm else "recycle"
             log_action(action, sz, p, err or "ok")
+            if not err:
+                hist_add("perma" if perm else "recycle", p, "", t, sz)
             if err:
                 print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, str(err) + busy_note(err, p)))
             else:
@@ -12161,6 +14062,8 @@ move <#s|all>    no folder: to a holding folder <drive>\\_dsize_moved\\<date_tim
                 except (OSError, shutil.Error) as ex:
                     err = str(ex)
                 log_action("move", sz, p, err or "-> %s" % target)
+                if not err:
+                    hist_add("move", p, target, t, sz)
                 if err:
                     print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, str(err) + busy_note(err, p)))
                 else:
@@ -12520,6 +14423,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 shutil.move(lp(src), lp(p))
                 self._rv_follow(src, p)
                 log_action("restore", sz, p, "ok")
+                hist_add("move", src, p, t, sz)
                 print("  %sdone%s   %s" % (C["g"], C["x"], p))
             except (OSError, shutil.Error) as ex:
                 log_action("restore", sz, p, str(ex))
@@ -14524,8 +16428,11 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         if "links inside not copied" in note:
             return "copied", note + "; the original was left in place because its links were not copied"
         perm = p in getattr(self, "keep_bin", ())
+        hist_add("copy", p, final, t, sz, mt=hist_mtime(final))
         err = remove_path(p) if perm else recycle(p)
         log_action("keep-delete-permanent" if perm else "keep-recycle", sz, p, err or "ok (kept at %s)" % final)
+        if not err:
+            hist_add("perma" if perm else "recycle", p, "", t, sz)
         if err:
             return "copied", "copied and checked, but the original could not be removed: %s" % err
         self._forget(p, "keep", sz)
@@ -14552,6 +16459,12 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                     if keep and res in ("copied", "renamed", "already there"):
                         res, note = self._keep_original(t, p, sz, final, note)
                     counts[res] += 1
+                    if move and res in ("moved", "renamed"):
+                        hist_add("move", p, final, t, sz)
+                    elif move and res == "copied":
+                        hist_add("copy", p, final, t, sz, mt=hist_mtime(final))
+                    elif not move and not keep and res in ("copied", "renamed"):
+                        hist_add("copy", p, final, t, sz, mt=hist_mtime(final))
                     w.writerow([p, final, sz, digest, res, note])
                     mf.flush()
                     log_action("collect-move" if move else "keep" if keep else "collect", sz, p, "%s -> %s%s" % (res, final,
@@ -14819,6 +16732,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 w.writerow([link, p, kind, fid, sz])
                 counts[kind] += 1
                 log_action("bridge", 0, link, "%s -> %s" % (kind, p))
+                hist_add("link", p, link, "", 0, kind=kind)
         for p, err in failed:
             log_action("bridge", 0, p, "FAILED %s" % err)
             print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, err))
@@ -14890,6 +16804,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         for _, _, _, p in items:
             err = remove_path(p)
             log_action("unbridge", 0, p, err or "ok")
+            if not err:
+                hist_add("unlink", rmap.get(p, {}).get("target", ""), p, "", 0, kind=rmap.get(p, {}).get("type", ""))
             if err:
                 print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, str(err) + busy_note(err, p)))
             else:
@@ -15092,6 +17008,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             except (OSError, shutil.Error) as ex:
                 err = str(ex)
             log_action("bin-restore", it.size, it.orig, err or "-> %s" % target)
+            if not err:
+                hist_add("binrestore", it.orig, target, "folder" if it.is_dir else "file", it.size, mt=hist_mtime(target))
             if err:
                 print("  %sFAILED%s %s - %s" % (C["r"], C["x"], it.orig, err))
                 continue
@@ -15112,6 +17030,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 except OSError:
                     pass
             log_action("bin-delete", it.size, it.orig, err or "ok")
+            if not err:
+                hist_add("binperma", it.orig, "", "folder" if it.is_dir else "file", it.size)
             if err:
                 print("  %sFAILED%s %s - %s" % (C["r"], C["x"], it.orig, err))
             else:
@@ -15171,6 +17091,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 if it.drive == d and not os.path.lexists(lp(it.data)):
                     self._bin_forget(it)
             log_action("bin-flush", sum(it.size for it in items if it.drive == d), d, err or "ok")
+            hist_add("binperma", d, "", "", sum(it.size for it in items if it.drive == d), what="Recycle Bin emptied")
         still = [it for it in items if os.path.lexists(lp(it.data))]
         print("%s Recycle Bin emptied: %s items, %s freed.%s" % (
             T.mark("warn" if still else "done"), "{:,}".format(len(items) - len(still)),
@@ -15200,12 +17121,18 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         if why and why != "drive root":
             print("Refusing to make a folder in a protected place (%s)." % why)
             return
+        made, d = [], p
+        while d and not os.path.lexists(lp(d)) and os.path.dirname(d) != d:
+            made.insert(0, d)
+            d = os.path.dirname(d)
         try:
             os.makedirs(lp(p))
         except OSError as ex:
             print("%s Could not make %s: %s" % (T.mark("error"), p, ex))
             return
         log_action("mkdir", 0, p, "ok")
+        for d in made:
+            hist_add("mkdir", "", d, "folder")
         self._tree_node_for(p)
         print("%s made folder %s" % (T.mark("done"), p))
         here = same_path(os.path.dirname(p), self.cur.path())
@@ -15234,95 +17161,6 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             self.last_rows = (desc, [(t, sz, mt, fix(p)) for t, sz, mt, p in rows])
         self._mem_follow(old, new, quiet=False)
 
-    def do_rename(self, arg):
-        r"""rename <#> <new name>   rename a file or folder from the last list (ls, top, find, mem ...)
-                 rename mem <#> <new name>   rename a remembered file
-                 Shows old -> new and asks first. Refuses names Windows can't use, a name that is already
-                 taken (nothing is overwritten) and protected items. The scan, the list and mem follow."""
-        m = re.match(r"^\s*(mem\s+)?(\d+)\s+(.+?)\s*$", arg, re.I)
-        if not m:
-            print(T.hint("Use:  rename <#> <new name>   e.g.  rename 3 Holiday 2024   (or  rename mem 2 new.jpg)"))
-            return
-        num, new = int(m.group(2)), m.group(3).strip().strip('"')
-        if m.group(1):
-            rows = self._mem_rows(str(num))
-            if rows is None:
-                return
-            row = rows[0]
-        else:
-            desc, rows = self.last_rows
-            if not rows:
-                print("No list yet - list items first (ls, top, find, mem ...), then  rename 3 <new name>")
-                return
-            if not 1 <= num <= len(rows):
-                print("There is no item %d in the last list (1-%d)." % (num, len(rows)))
-                return
-            row = rows[num - 1]
-        p = row[3].rstrip("\\/")
-        if not os.path.lexists(lp(p)):
-            self._gone(num, p)
-            return
-        t = "folder" if os.path.isdir(lp(p)) and not is_link(p) else "file"
-        why = name_problem(new)
-        if why:
-            print("Can't use the name '%s': %s." % (new, why))
-            return
-        why = protected_reason(p)
-        if why:
-            print("Refusing to rename %s (%s)." % (p, why))
-            return
-        if same_path(p, self.top_node.path()):
-            print("That is the folder this scan starts at - rename it in Explorer, then scan it again.")
-            return
-        target = os.path.join(os.path.dirname(p), new)
-        if os.path.basename(p) == new:
-            print("It is already called %s." % new)
-            return
-        if os.path.lexists(lp(target)) and not same_path(target, p):
-            print("Refusing: something called %s is already in %s - nothing is overwritten. Pick another name."
-                  % (new, os.path.dirname(p)))
-            return
-        print("%sRename %s:%s" % (C["b"], t, C["x"]))
-        print("  %s" % p)
-        print("  %s %s" % (T.g("arrow"), target))
-        if t == "file":
-            a, b = os.path.splitext(p)[1].lower(), os.path.splitext(new)[1].lower()
-            if a != b:
-                print("%s  ! The extension changes from %s to %s: Windows may open it with another app, or not at"
-                      " all.%s" % (C["y"], a or "(none)", b or "(none)", C["x"]))
-        else:
-            print("  %s" % T.c("meta", "Shortcuts, playlists and recent-file lists that point inside it will not find"
-                                       " those files any more."))
-        if cloud_service(p):
-            print("  %s" % T.c("meta", "It is in %s: the name changes in the cloud too." % cloud_service(p)))
-        try:
-            ans = input("Rename it? [y/N] ")
-        except (EOFError, KeyboardInterrupt):
-            ans = ""
-        if ans.strip().lower() not in ("y", "yes"):
-            print("Cancelled - nothing was changed.")
-            return
-        try:
-            os.rename(lp(p), lp(target))
-        except OSError as ex:
-            log_action("rename", 0, p, str(ex))
-            print("%s Could not rename it: %s%s" % (T.mark("error"), ex, busy_note(ex, p) or
-                                                   ("  (is it open in a program?  whouses shows which)" if IS_WIN else "")))
-            return
-        log_action("rename", row[1], p, "-> %s" % target)
-        node = find_node(self.top_node, p) if t == "folder" else None
-        if node is not None and node.parent is not None:
-            node.parent.children.pop(node.name, None)
-            node.name = new
-            node.parent.children[new] = node
-        self._repath(p, target)
-        self.gen += 1
-        if self.cache_file:
-            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
-        self.set_prompt()
-        print("%s renamed to %s" % (T.mark("done"), new))
-
-    do_ren = do_rename
 
     # --- metadata ---
     def _split_meta(self, arg):
@@ -16993,7 +18831,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         fam = {"Drives": "look", "Rescan": "look", "Navigate": "look", "Tree": "look", "Analyse": "look",
                "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
                "Meta": "look", "Docs": "look", "Media": "look", "Open": "look", "Hash": "tools", "Disk": "tools",
-               "Change": "change", "Gather": "change", "Snap": "tools", "Review": "tools", "Hunt": "change", "Seal": "change", "Bin": "change", "Limit": "look", "Sort": "look", "In": "tools", "Go": "look", "Colours": "settings", "Settings": "settings"}
+               "Change": "change", "Gather": "change", "Tidy": "change", "Lock": "change", "Restore": "tools", "Snap": "tools", "Review": "tools", "Hunt": "change", "Seal": "change", "Bin": "change", "Limit": "look", "Sort": "look", "In": "tools", "Go": "look", "Colours": "settings", "Settings": "settings"}
 
         def print(line):                   # 1.12.2: numbers in the guide have the list-number colour
             if T.families and C["b"] and line.startswith(C["b"]):     # 1.12.8: command-family colours
@@ -17061,6 +18899,15 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          last | last list | last <batch>  (where the last copy/move/paste/keep put things, numbered)"
               " | move last <folder>")
         print("          mkdir <name> | rename <#> <new name>")
+        print("%sTidy    %s  rename <#s|all|mem> <rules> [dry] [system]   many at once, e.g. rename 1-20 replace \"IMG_\" \"Trip \""
+              " | rename all \"{date} {name}\" | number | upper/lower/title | ext lower | tidy   (help rename)" % (C["b"], C["x"]))
+        print("          undo [#] (take back the last file operation) | history [all|#] | tweak <#s> date from name|taken"
+              " | tweak <#s> readonly on|off | hidden on|off")
+        print("          longpaths [here|#|folder] (paths over 260 characters, names other programs trip on)")
+        print("%sLock    %s  lock <#|folder|here> | unlock <#|folder|here> | lock register (right-click: Unlock with dsize)"
+              "   (help lock)" % (C["b"], C["x"]))
+        print("%sRestore %s  safepoint [note] (Windows restore point, admin) | safepoint list | safepoint auto on|off (off by"
+              " default) | safepoint open | safepoint settings   (help safepoint)" % (C["b"], C["x"]))
         print("%sBin     %s  bin [C:] [words] [n|all] | bin restore <#s|all> [to <folder>] | bin delete <#s> | bin flush [C:]"
               % (C["b"], C["x"]))
         print("%sGather  %s  collect <mem|#s> [to <folder>] [move] [by <rule>|flat|tree] [fast] | bridge <mem|#s> [to <folder>]"
@@ -17099,7 +18946,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sBin     %s  bin (Recycle Bin) | bin restore <#s> | bin flush" % (b, x))
         print("%sChange  %s  copy <#s> <folder> | move <#s> <folder> | cut <#s> / paste | delete <#s> | perma <#s> | restore" % (b, x))
         print("          last  (what the last copy/move put where) | move last <folder>  (finish a move)")
-        print("          rename <#> <new name> | mkdir <name>")
+        print("          rename <#s> <new name|rules> | mkdir <name> | undo  (the last file operation) | history")
+        print("%sLock    %s  lock <#|folder> | unlock <#|folder>   (passphrase; help lock) | safepoint  (restore point)" % (b, x))
         print("%sReports %s  export html (web page with a treemap) | snap save <name> | compare <name>" % (b, x))
         print("%sSeal    %s  seal <#s|mem> to <file> | unseal <file>   (passphrase lock) | hunt <name>" % (b, x))
         print("%sGo back %s  prev | next  (back / forward through what you looked at) | goto <code>   (the code in the prompt)"
@@ -17913,6 +19761,7 @@ def main():
     ap.add_argument("--auto", action="store_true",
                     help="with --hunt: a visible 5-second countdown instead of pressing Enter (any key cancels)")
     ap.add_argument("--unseal", metavar="FILE.dee", help="open a sealed .dee file (what a double-click runs)")
+    ap.add_argument("--unlock", metavar="FOLDER", help="unlock a folder locked by dsize (what 'Unlock with dsize' runs)")
     look.add_argument("--theme-test", action="store_true", help="show colours, glyphs and every Dee state, then exit")
     # DSIZE_OPTIONS keeps look-and-feel flags for double-click starts, e.g.  setx DSIZE_OPTIONS "--plain"
     extra = os.environ.get("DSIZE_OPTIONS", "").split()
@@ -17943,6 +19792,9 @@ def main():
         return
     if a.unseal:
         cli_unseal(a.unseal)
+        return
+    if a.unlock:
+        cli_unlock(a.unlock)
         return
     if a.hunt is not None:
         T.splash = True

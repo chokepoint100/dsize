@@ -4707,3 +4707,261 @@ class TestHuntProfileWord1166(TestHunt115):
         self.assertIn("new ", b.complete_hunt("n", "hunt n", 5, 6))
         self.assertEqual(b.complete_hunt("p", "hunt new p", 9, 10), ["profile "])
         self.assertIn("tax-papers ", b.complete_hunt("", "hunt edit profile ", 18, 18))
+
+
+# ---------- 1.17 tidy: history / undo, rename for many, tweak, safepoint, lock / unlock, longpaths ----------
+class TestTidy117(Base):
+    PW = "correct horse battery staple"
+
+    def setUp(self):
+        Base.setUp(self)
+        self.pics = os.path.join(self.root, "pics")
+        for n in ("IMG_20231225_143000.jpg", "IMG_20240101_090000.jpg", "IMG_20240214_120000.JPG"):
+            age(write(os.path.join(self.pics, n), 100), 3600)
+
+    def secrets(self, *answers):
+        it = iter(answers)
+        return mock.patch.object(dsize, "ask_secret", lambda prompt="": next(it, ""))
+
+    def pics_list(self, b):
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "ls files")
+        return [os.path.basename(r[3]) for r in b.last_rows[1]]
+
+    def names(self):
+        return sorted(os.listdir(self.pics))
+
+    def test_rules(self):
+        rules, err = dsize.parse_rename_rules(dsize.rename_tokens('replace "IMG_" "Trip " number 001 upper'))
+        self.assertIsNone(err)
+        look = lambda f: 0 if f == "mtime" else None
+        new, notes, why = dsize.rename_apply(rules, "file", "IMG_x.jpg", 1, 3, look)
+        self.assertEqual(new, "TRIP X 002.jpg")
+        r, _ = dsize.parse_rename_rules(dsize.rename_tokens("tidy ext lower"))
+        self.assertEqual(dsize.rename_apply(r, "file", "Copy of a  b - Copy (2).JPG", 0, 1, look)[0], "a b.jpg")
+        r, _ = dsize.parse_rename_rules(dsize.rename_tokens('"Trip {n:03}"'))
+        self.assertEqual(dsize.rename_apply(r, "file", "x.png", 4, 9, look)[0], "Trip 005.png")
+        r, _ = dsize.parse_rename_rules(dsize.rename_tokens("{artist} - {title}"))
+        self.assertEqual(dsize.rename_apply(r, "file", "x.mp3", 0, 2, look)[2], "no artist tag")
+        self.assertIn("unknown field", dsize.parse_rename_rules(dsize.rename_tokens("{nope}"))[1])
+        self.assertIn("regex", dsize.parse_rename_rules(dsize.rename_tokens('regex "(" "x"'))[1])
+        r, _ = dsize.parse_rename_rules(dsize.rename_tokens("Holiday"))
+        self.assertEqual(dsize.rename_apply(r, "file", "x.jpg", 1, 12, look)[0], "Holiday 02.jpg")   # many: numbered
+        self.assertEqual(dsize.rename_apply(r, "file", "x.jpg", 0, 1, look)[0], "Holiday.jpg")
+        self.assertIsNotNone(dsize.date_from_name("IMG_20231225_143000.jpg"))
+        self.assertIsNone(dsize.date_from_name("holiday.jpg"))
+
+    def test_rename_many_preview_phrase_and_undo(self):
+        b = self.browser()
+        self.pics_list(b)
+        before = self.names()
+        out = self.run_cmd(b, 'rename all replace "IMG_" "Trip " dry')
+        self.assertIn("Preview only", out)
+        self.assertEqual(self.names(), before)
+        out = self.run_cmd(b, 'rename all replace "IMG_" "Trip " ext lower', "nope")
+        self.assertIn("Cancelled", out)
+        out = self.run_cmd(b, 'rename all replace "IMG_" "Trip " ext lower', "RENAME 3")
+        self.assertIn("3 of 3 renamed", out)
+        self.assertEqual(self.names(), ["Trip 20231225_143000.jpg", "Trip 20240101_090000.jpg",
+                                        "Trip 20240214_120000.jpg"])
+        self.assertTrue(all("Trip" in r[3] for r in b.last_rows[1]))              # the list follows
+        out = self.run_cmd(b, "undo", "UNDO 3")
+        self.assertIn("3 of 3 steps undone", out)
+        self.assertEqual(self.names(), before)
+        self.assertIn("Nothing to undo", self.run_cmd(b, "undo"))
+
+    def test_rename_many_refuses_collisions_and_taken(self):
+        b = self.browser()
+        self.pics_list(b)
+        out = self.run_cmd(b, 'rename all "same"', "RENAME 3")             # literal for many = numbered
+        self.assertIn("3 of 3 renamed", out)
+        self.assertEqual(sorted(n.lower() for n in self.names()), ["same 1.jpg", "same 2.jpg", "same 3.jpg"])
+        self.run_cmd(b, "ls files")
+        out = self.run_cmd(b, 'rename 1-2 regex ".*" "x"', "RENAME 2")
+        self.assertIn("same name as #1", out)
+        self.assertIn("Nothing was renamed", out)
+        write(os.path.join(self.pics, "taken.jpg"), 1)
+        out = self.run_cmd(b, 'rename 2 regex ".*" "taken" ext lower')
+        self.assertIn("already exists", out)
+        out = self.run_cmd(b, 'rename 1 "{nope}"')
+        self.assertIn("unknown field", out)
+
+    def test_swap_two_names(self):
+        a, c = write(os.path.join(self.tmp, "s", "a.txt"), text="A"), write(os.path.join(self.tmp, "s", "b.txt"), text="B")
+        done, failed = dsize.rename_pairs([(a, c), (c, a)])
+        self.assertEqual((len(done), failed), (2, []))
+        self.assertEqual((slurp(a), slurp(c)), ("B", "A"))
+
+    def test_single_rename_still_works_and_undoes(self):
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        n = self.ls_index(b, "b")
+        out = self.run_cmd(b, "rename %d bee" % n, "y")
+        self.assertIn("renamed to bee", out)
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "bee")))
+        self.assertIn("Can't use", self.run_cmd(b, "rename 1 a|b"))
+        out = self.run_cmd(b, "history")
+        self.assertIn("1 renamed", out)
+        out = self.run_cmd(b, "undo", "UNDO 1")
+        self.assertTrue(os.path.isdir(self.folder_b))
+        self.assertIsNotNone(dsize.find_node(b.top_node, self.folder_b))
+        self.assertIn("[undone]", self.run_cmd(b, "history"))
+
+    def test_move_copy_mkdir_undo_and_perma_not(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        n = self.top_index(b, self.big1)
+        dest = os.path.join(self.tmp, "Out")
+        self.run_cmd(b, 'move %d to "%s"' % (n, dest), "MOVE 1")
+        self.assertFalse(os.path.exists(self.big1))
+        self.run_cmd(b, "undo", "UNDO 1")
+        self.assertTrue(os.path.exists(self.big1))
+        self.run_cmd(b, "top")
+        n = self.top_index(b, self.big2)
+        self.run_cmd(b, 'copy %d to "%s"' % (n, dest), "y")
+        copy = os.path.join(dest, "big2.bin")
+        self.assertTrue(os.path.exists(copy))
+        out = self.run_cmd(b, "undo", "UNDO 1 PERMANENTLY")       # Linux: no Recycle Bin
+        self.assertFalse(os.path.exists(copy))
+        self.assertTrue(os.path.exists(self.big2))
+        self.run_cmd(b, "mkdir New/Deeper")
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "New", "Deeper")))
+        out = self.run_cmd(b, "undo", "UNDO 2")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "New")))
+        self.run_cmd(b, "top")
+        n = self.top_index(b, self.big2)
+        self.run_cmd(b, "perma %d" % n, "PERMANENTLY DELETE 1")
+        out = self.run_cmd(b, "undo")
+        self.assertIn("can't be undone", out)
+
+    def test_undo_skips_changed_copy_and_takes_old_entry(self):
+        b = self.browser()
+        dest = os.path.join(self.tmp, "Out")
+        self.run_cmd(b, "top")
+        self.run_cmd(b, 'copy %d to "%s"' % (self.top_index(b, self.big2), dest), "y")
+        copy = os.path.join(dest, "big2.bin")
+        with open(copy, "ab") as f:
+            f.write(b"changed")
+        os.utime(copy, (time.time() + 50, time.time() + 50))
+        out = self.run_cmd(b, "undo")
+        self.assertIn("changed since", out)
+        self.assertTrue(os.path.exists(copy))
+        self.run_cmd(b, "mkdir Later")
+        out = self.run_cmd(b, "history")
+        self.assertIn("1 copied", out)
+        out = self.run_cmd(b, "undo 2", "UNDO 1")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Later")))
+
+    def test_tweak_date_readonly_and_undo(self):
+        b = self.browser()
+        self.pics_list(b)
+        out = self.run_cmd(b, "tweak all date from name", "TWEAK 3")
+        self.assertIn("3 of 3 changed", out)
+        p = os.path.join(self.pics, "IMG_20231225_143000.jpg")
+        self.assertEqual(time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(p))), "2023-12-25 14:30")
+        out = self.run_cmd(b, "undo", "UNDO 3")
+        self.assertGreater(os.path.getmtime(p), time.time() - 7200)
+        i = [os.path.basename(r[3]) for r in b.last_rows[1]].index("IMG_20231225_143000.jpg") + 1
+        self.run_cmd(b, "tweak %d readonly on" % i, "TWEAK 1")
+        self.assertTrue(dsize.get_attrs(p)["ro"])
+        self.run_cmd(b, "undo", "UNDO 1")
+        self.assertFalse(dsize.get_attrs(p)["ro"])
+        self.run_cmd(b, "cd ..")
+        self.run_cmd(b, "top")
+        self.assertIn("no date in the name", self.run_cmd(b, "tweak %d date from name" % self.top_index(b, self.big1)))
+
+    def test_lock_unlock_roundtrip(self):
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        n = self.ls_index(b, "b")
+        with self.secrets(self.PW, self.PW):
+            out = self.run_cmd(b, "lock %d" % n, "LOCK 2 FILES", "my usual words")
+        self.assertIn("locked", out)
+        self.assertEqual(sorted(os.listdir(self.folder_b)), [dsize.LOCK_TXT, dsize.LOCK_NAME])
+        self.assertIn("Hint: my usual words", slurp(os.path.join(self.folder_b, dsize.LOCK_TXT)))
+        node = dsize.find_node(b.top_node, self.folder_b)
+        self.assertEqual(node.files, 2)
+        self.assertIn("already locked", self.run_cmd(b, 'lock "%s"' % self.folder_b))
+        write(os.path.join(self.folder_b, "x.bin"), 3)                    # added while locked: kept, the old one renamed
+        with self.secrets("wrong passphrase!!", self.PW):
+            out = self.run_cmd(b, 'unlock "%s"' % self.folder_b)
+        self.assertIn("Wrong passphrase", out)
+        self.assertIn("unlocked", out)
+        self.assertEqual(sorted(os.listdir(self.folder_b)), ["deep", "x (2).bin", "x.bin"])
+        self.assertEqual(os.path.getsize(os.path.join(self.folder_b, "deep", "y.bin")), 2000)
+        self.assertIn("Not locked", self.run_cmd(b, 'unlock "%s"' % self.folder_b))
+        self.assertIn("1 locked", self.run_cmd(b, "history"))
+        self.assertIn("can't be undone", self.run_cmd(b, "undo"))
+
+    def test_lock_refusals_and_cancel(self):
+        b = self.browser()
+        self.assertIn("empty", self.run_cmd(b, "mkdir Empty") + self.run_cmd(b, "lock Empty"))
+        self.assertIn("Refusing", self.run_cmd(b, "lock /"))
+        out = self.run_cmd(b, 'lock "%s"' % self.folder_b, "no")
+        self.assertIn("Cancelled", out)
+        self.assertTrue(os.path.exists(os.path.join(self.folder_b, "x.bin")))
+        with self.secrets(""):
+            out = self.run_cmd(b, 'lock "%s"' % self.folder_b, "LOCK 2 FILES")
+        self.assertTrue(os.path.exists(os.path.join(self.folder_b, "x.bin")))
+        self.assertFalse(os.path.exists(os.path.join(self.folder_b, dsize.LOCK_NAME)))
+
+    def test_cli_unlock_not_locked(self):
+        out = io.StringIO()
+        with mock.patch("builtins.input", lambda p="": ""), contextlib.redirect_stdout(out):
+            dsize.cli_unlock(self.folder_b)
+        self.assertIn("Not locked", out.getvalue())
+
+    def test_longpaths(self):
+        b = self.browser()
+        deep = os.path.join(self.root, "L", "x" * 120, "y" * 120)
+        write(os.path.join(deep, "f.txt"), 1)
+        write(os.path.join(self.root, "L", "ends with dot."), 1)
+        out = self.run_cmd(b, 'longpaths "%s"' % os.path.join(self.root, "L"))
+        self.assertIn("over 260", out)
+        self.assertIn("space or a dot", out)
+        self.assertEqual(len(b.last_rows[1]), 2)
+        self.assertIn("Nothing found", self.run_cmd(b, 'longpaths "%s"' % self.folder_b))
+
+    def test_safepoint_off_windows_and_auto_setting(self):
+        b = self.browser()
+        self.assertIn("Windows feature", self.run_cmd(b, "safepoint"))
+        self.assertIn("off", self.run_cmd(b, "safepoint auto"))
+        self.assertIn("ON", self.run_cmd(b, "safepoint auto on"))
+        self.assertTrue(dsize.load_settings().get("safepoint_auto"))
+        self.run_cmd(b, "safepoint auto off")
+        self.assertFalse(dsize.load_settings().get("safepoint_auto"))
+
+    def test_safepoint_reuse_is_reported(self):
+        with mock.patch.object(dsize, "IS_WIN", True), mock.patch.object(dsize, "is_elevated", lambda: True), \
+                mock.patch.object(dsize, "sr_list", lambda: [(7, "Windows Update", time.time() - 14 * 3600)]), \
+                mock.patch.object(dsize, "sr_create", lambda d: (True, 0, 7)):
+            ok, lines = dsize.safepoint_make("dsize: test")
+        self.assertTrue(ok)
+        self.assertIn("used the restore point", lines[0])
+        self.assertIn("14", lines[0])
+        with mock.patch.object(dsize, "IS_WIN", True), mock.patch.object(dsize, "is_elevated", lambda: True), \
+                mock.patch.object(dsize, "sr_list", lambda: []), mock.patch.object(dsize, "sr_create", lambda d: (False, 1058, 0)):
+            ok, lines = dsize.safepoint_make("dsize: test")
+        self.assertFalse(ok)
+        self.assertIn("turned off", lines[0])
+        self.assertIn("does not switch it on", lines[1])
+
+    def test_history_trim_and_help_colours(self):
+        for i in range(5):
+            dsize.hist_begin("x %d" % i)
+            dsize.hist_add("mkdir", "", "/tmp/nowhere/%d" % i, "folder")
+        self.assertEqual(len(dsize.hist_load()), 5)
+        dsize.hist_trim(dsize.hist_file())
+        self.assertLessEqual(len(dsize.hist_load()), 3)
+        b = self.browser()
+        old = dsize.T.color
+        try:
+            dsize.T.color = "256"
+            for line in ("help adv", "help", "help rename", "help lock", "help safepoint", "help undo", "history",
+                         "rename", "lock", "tweak", "undo x"):
+                self.assertIsNone(b.onecmd(line))
+        finally:
+            dsize.T.color = old
+        out = self.run_cmd(b, "help adv")
+        for w in ("undo", "history", "tweak", "safepoint", "lock", "unlock", "longpaths"):
+            self.assertIn(w, out)
