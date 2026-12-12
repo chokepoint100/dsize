@@ -1,4 +1,4 @@
-dsize 1.16.4 - portable disk space auditor for Windows
+dsize 1.16.5 - portable disk space auditor for Windows
 ====================================================
 
 NEW IN 1.16.3

@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.16.4"
+VERSION = "1.16.5"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -3900,6 +3900,18 @@ def fs_name(path):
     return None
 
 
+def move_space_note(paths, dest, holding=False):
+    """1.16.5 (Chokepoint Labs: does a restorable move use more space than a copy?): one line on what a move costs in space.
+    A move keeps one copy only; restore needs just the small list of what went where."""
+    same = all(same_volume(p, dest) for p in paths) if paths else True
+    if same:
+        return ("Space: same drive, so each item is just renamed - no extra space is used, and none is freed until"
+                " %s." % ("the holding folder is emptied (delete it, or  move last <folder>  to another drive)"
+                          if holding else "you delete them or move them to another drive"))
+    return ("%sSpace: other drive - each item is copied, checked, then removed here, so it is never kept twice once"
+            " done (slower, and needs free space there).%s" % (C["y"], C["x"]))
+
+
 def same_volume(a, b):
     """True when both paths are on the same drive (hard links only work there)."""
     try:
@@ -5334,6 +5346,9 @@ HUNT_KEYS = ("name", "search", "name_contains", "text_contains", "types", "size"
 HUNT_FORBIDDEN = ("silent", "hidden", "hide", "quiet", "autorun", "auto_run", "autostart", "auto_start", "startup",
                   "schedule", "background", "minimi", "stealth", "on_insert", "usb", "logon", "login", "invisible",
                   "no_report", "noreport", "no_splash", "nosplash", "no_plan", "skip_plan")
+HUNT_ANY_WORDS = ("no", "none", "any", "all", "anything", "nothing", "n", "na", "n/a", "nope", "skip", "every",
+                  "everything", "-")             # 1.16.5: answers meaning "no limit" on a hunt question
+HUNT_YES_WORDS = ("y", "yes", "ok", "okay", "yep", "sure", "default")   # "the suggestion"
 HUNT_TYPE_WORDS = {"pdf": "pdf", "word": "word", "excel": "excel", "ppt": "ppt", "powerpoint": "ppt", "text": "text",
                    "document": "document", "documents": "document", "docs": "document", "image": "image",
                    "images": "image", "photo": "image", "photos": "image", "picture": "image", "pictures": "image",
@@ -5556,7 +5571,12 @@ def hunt_load(path):
             v = [v]
         if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
             raise ValueError("%s must be a list of words, e.g. [\"tax\", \"invoice\"]" % key)
-        return [x.strip() for x in v if x.strip()]
+        v = [x.strip() for x in v if x.strip()]
+        if key in ("name_contains", "text_contains", "types") and v and \
+                all(x.lower().lstrip(".") in HUNT_ANY_WORDS for x in v):
+            notes.append("%s \"%s\" is read as any (an answer, not a word to look for)" % (key, " ".join(v)))
+            return []
+        return v
     prof = {"name": str(raw.get("name") or os.path.splitext(os.path.basename(path))[0]), "path": path}
     prof["search_raw"] = words("search")
     if not prof["search_raw"]:
@@ -5616,17 +5636,26 @@ def hunt_filters_text(prof):
     out = []
     if prof["name_contains"]:
         out.append("name has %s" % " or ".join(prof["name_contains"]))
+    else:
+        out.append("any name")
     if prof["text_contains"]:
         out.append("text has %s" % " and ".join(prof["text_contains"]))
     kinds = sorted(prof["kinds"]) + sorted(prof["exts"])
-    if kinds:
-        out.append(", ".join(kinds))
-    if prof["min"] or prof["max"]:
-        out.append("%s to %s" % (hs(prof["min"]) if prof["min"] else "any size", hs(prof["max"]) if prof["max"] else "any"))
+    out.append(", ".join(kinds) if kinds else "any type")
+    if prof["min"] and prof["max"]:
+        out.append("%s to %s" % (hs(prof["min"]), hs(prof["max"])))
+    elif prof["min"]:
+        out.append("over %s" % hs(prof["min"]))
+    elif prof["max"]:
+        out.append("under %s" % hs(prof["max"]))
+    else:
+        out.append("any size")
     if prof["after"]:
         out.append("changed after %s" % fd(prof["after"]))
     if prof["before"]:
         out.append("changed before %s" % fd(prof["before"]))
+    if not (prof["after"] or prof["before"]):
+        out.append("any date")
     if prof["exclude"]:
         out.append("not in folders named %s" % ", ".join(prof["exclude"]))
     return out
@@ -8193,6 +8222,15 @@ def _rv_split(p):
     p = os.path.normpath(disp(p))
     drive, rest = os.path.splitdrive(p)
     return (drive.rstrip("\\/") + os.sep if drive else os.sep), rest.strip("\\/")
+
+
+RV_BIN_DIRS = ("$recycle.bin", "recycler", "$recycle")
+
+
+def in_recycle_bin(p):
+    """Is p inside a Recycle Bin folder? A rated file there was deleted: it counts as missing, never as found."""
+    parts = os.path.normcase(os.path.normpath(disp(p))).replace("/", "\\").split("\\")
+    return any(x.lower() in RV_BIN_DIRS for x in parts)
 
 
 class ReviewStore(object):
@@ -11112,27 +11150,41 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         old: the current profile dict (hunt edit) - Enter keeps each value, a single - clears it."""
         old = old or {}
         here = self.cur.path() if getattr(self, "cur", None) is not None else os.getcwd()
-        print("%sHunt: %s%s   %s" % (C["b"], name, C["x"], T.c("meta", "Enter = %s, q = stop without saving" % (
-            "keep what is there, - = clear it" if old else "the suggestion in [ ]"))))
+        print("%sHunt: %s%s   %s" % (C["b"], name, C["x"], T.c("meta", "Enter or y = %s, no or any = no limit, q = stop"
+                                                                     " without saving" % (
+            "keep what is there" if old else "the suggestion in [ ]"))))
 
         def show(v):
             if isinstance(v, list):
                 return "; ".join(v) if v else "any"
             return v or "any"
 
-        def ask(question, cur, check, example=""):
+        def ask(question, cur, check, example="", kind="filter"):
+            """kind: filter (no/any = no limit), pick (no/any = the suggestion too: copy or move, Put them in) or
+            folders (needs folders: no/any are asked again)."""
             for _ in range(3):
                 try:
-                    ans = input("  %s %s[%s]%s: " % (question, T.code("meta"), show(cur),
-                                                     C["x"])).strip()
+                    ans = input("  %s%s %s[%s]%s: " % (question, T.c("meta", "  e.g. " + example) if example else "",
+                                                       T.code("meta"), show(cur), C["x"])).strip()
                 except (EOFError, KeyboardInterrupt):
                     print()
                     return None, False
-                if ans.lower() in ("q", "quit", "stop", "cancel"):
+                low = ans.lower().strip(".!")
+                if low in ("q", "quit", "stop", "cancel"):
                     return None, False
-                if not ans:
+                if not ans or low in HUNT_YES_WORDS:
+                    if ans:
+                        print("    %s" % T.c("meta", "= %s" % show(cur)))
                     return cur, True
-                if ans == "-":
+                if low in HUNT_ANY_WORDS or ans == "-":
+                    if kind == "pick":
+                        print("    %s" % T.c("meta", "= %s" % show(cur)))
+                        return cur, True
+                    if kind == "folders":
+                        print("    %s %s is an answer, not a folder: Enter = the suggestion, or type folders"
+                              % (T.mark("warn"), ans))
+                        continue
+                    print("    %s" % T.c("meta", "= any (no limit)"))
                     return ([] if isinstance(cur, list) else ""), True
                 try:
                     return check(ans), True
@@ -11142,7 +11194,12 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return cur, True
 
         def split_words(a):
-            return [w for w in re.split(r"[,;]\s*|\s+", a.strip().strip('"')) if w]
+            ws = [w for w in re.split(r"[,;]\s*|\s+", a.strip().strip('"')) if w]
+            odd = [w for w in ws if w.lower() in HUNT_ANY_WORDS + HUNT_YES_WORDS]
+            if odd:
+                print("    %s" % T.c("warn", "%s will be looked for as %s too (to mean any, answer just  no)"
+                                     % (", ".join(odd), "a word" if len(odd) == 1 else "words")))
+            return ws
 
         def folders(a):
             out = []
@@ -11198,7 +11255,11 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return a
 
         def dest(a):
-            return a.strip().strip('"')
+            a = a.strip().strip('"')
+            full = os.path.normpath(_expand(a) if os.path.isabs(_expand(a)) else os.path.join(app_dir(), _expand(a)))
+            if not os.path.isabs(_expand(a)):
+                print("    %s" % T.c("meta", "= %s (inside the dsize folder)" % full))
+            return a
         default_search = old.get("search") or (["%USERPROFILE%\\Documents", "%USERPROFILE%\\Desktop",
                                                  "%USERPROFILE%\\Downloads"] if IS_WIN else
                                                 ["~/Documents", "~/Desktop", "~/Downloads"])
@@ -11215,19 +11276,18 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         prof = collections.OrderedDict(old)
         prof["name"] = name
         steps = (
-            ("search", "Folders to look in (; between folders, here = this folder)", default_search, folders,
-             "D:\\dsize-test\\Hunt; E:\\Papers"),
+            ("search", "Folders to look in (; between, here = this folder)", default_search, folders,
+             "D:\\Photos; E:\\Papers"),
             ("name_contains", "Name has any of these words (* ? allowed)", aslist(old.get("name_contains")),
-             split_words, "tax invoice"),
-            ("types", "Types (pdf word excel ppt text image video audio archive, or jpg ...)",
-             aslist(old.get("types")), types, "pdf text"),
+             split_words, "iphone invoice"),
+            ("types", "Types (pdf word excel ppt text image video audio archive, or an extension)",
+             aslist(old.get("types")), types, "image video  or  jpg"),
             ("text_contains", "Words inside documents, all must be there (slower)", aslist(old.get("text_contains")),
-             split_words, "2023"),
-            ("size", "Size (1KB-50MB, over 10MB, under 2GB)", size_now, size, "1KB-50MB"),
-            ("after", "Changed after (2023-01-31, or an age like 6m or 2y)", str(mod.get("after") or ""),
-             date("changed after"), "2023-01-01"),
-            ("before", "Changed before", str(mod.get("before") or ""), date("changed before"), "2024-01-01"),
-            ("action", "copy or move", str(old.get("action") or "copy"), action, "copy"),
+             split_words, "receipt 2023"),
+            ("size", "Size", size_now, size, "over 10MB  or  1KB-50MB  or  under 2GB"),
+            ("after", "Changed after", str(mod.get("after") or ""), date("changed after"), "2023-01-31  or  6m  or  2y"),
+            ("before", "Changed before", str(mod.get("before") or ""), date("changed before"), "2024-01-01  or  1m"),
+            ("action", "copy or move", str(old.get("action") or "copy"), action, ""),
             ("destination", "Put them in", str(old.get("destination") or ("hunts\\results" if IS_WIN else
                                                                          "hunts/results")), dest, "D:\\Found"),
         )
@@ -11236,6 +11296,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 v, go = ask(q, cur, lambda a: size(a), ex)
                 if go:
                     prof["size"] = v if isinstance(v, dict) else (size(v) if v else {"min": "", "max": ""})
+            elif key in ("search", "action", "destination"):
+                v, go = ask(q, cur, check, ex, "folders" if key == "search" else "pick")
+                if go:
+                    prof[key] = v
             elif key in ("after", "before"):
                 v, go = ask(q, cur, check, ex)
                 if go:
@@ -12045,8 +12109,7 @@ move <#s|all>    no folder: to a holding folder <drive>\\_dsize_moved\\<date_tim
             plan.append((t, sz, mt, p, os.path.join(dest, rel)))
         notes = ["Destination: %s" % dest]
         drives = set(os.path.splitdrive(os.path.normcase(x[3]))[0] for x in items)
-        if IS_WIN and drives and drives != {os.path.splitdrive(os.path.normcase(dest))[0]}:
-            notes.append("%sOther drive: files are copied then removed - slower, and needs free space there.%s" % (C["y"], C["x"]))
+        notes.append(move_space_note([x[3] for x in items], dest, holding=True))
         notes.append("Undo later with:  restore %s" % stamp)
         notes += self.check_notes
         phrase, warnings = "MOVE %d" % len(items), []
@@ -12411,6 +12474,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             print("       %s" % (sample or T.c("meta", "(empty)")))
             print("       %s" % T.c("meta", "from %s %s %s   batch %s" % (folder("original"), T.g("arrow"),
                                                                          folder("moved_to"), stamp)))
+        print("  " + T.c("meta", "A move keeps no second copy: restore only needs the small list of what went where,"
+                                 " so a restorable move never takes more space than the files themselves."))
         print(T.hint("Use: restore 2   (number from this list) | restore last | restore <batch>"))
 
     def do_restore(self, arg):
@@ -12814,6 +12879,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
     def _rv_live(self, e):
         """A rated entry as a list row (type, size, mtime, path) with today's size and date, or None if it is not
         there any more (or a file is now a folder, or the other way round)."""
+        if in_recycle_bin(e["path"]):
+            return None
         try:
             st = os.stat(lp(e["path"]))
         except OSError:
@@ -13034,7 +13101,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             sizes[e["r"]] += e.get("size") or 0
             if inside(e["path"], self.cur.path()):
                 here += 1
-            if not os.path.exists(lp(e["path"])):
+            if self._rv_live(e) is None:          # the same test as review missing (1.16.4 test: they disagreed)
                 missing += 1
         for r in RATINGS:
             if counts[r]:
@@ -13049,6 +13116,56 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                            % (where, hs(s.size_on_disk()))))
         print(T.hint("Next: review *D | review *D here | review all | rate <#s> <0-5|k|d>"))
 
+    def _rv_bin_map(self, entries):
+        """{_rv_key(path): (where it was deleted from or None, deletion time)} for rated entries that are in the
+        Recycle Bin: either their path points inside the bin (an older dsize relinked them there), or they were
+        deleted from that path (or from a folder above it)."""
+        out = {}
+        if not entries:
+            return out
+        try:
+            items, _ = self._bin_items()
+        except Exception:
+            return out
+        nc = lambda p: os.path.normcase(os.path.normpath(disp(p)))
+        for e in entries:
+            p = nc(e["path"])
+            for it in items:
+                data, orig = nc(it.data), nc(it.orig)
+                if p == data or p.startswith(data.rstrip(os.sep) + os.sep):
+                    rest = os.path.normpath(disp(e["path"]))[len(data):].lstrip("\\/")
+                    out[_rv_key(e["path"])] = (os.path.join(it.orig, rest) if rest else it.orig, it.deleted)
+                    break
+                if p == orig or p.startswith(orig.rstrip(os.sep) + os.sep):
+                    out[_rv_key(e["path"])] = (None, it.deleted)
+                    break
+        return out
+
+    def _rv_unbin(self, quiet=False):
+        """Ratings that point inside the Recycle Bin go back to where the file was deleted from (so a restore in
+        Explorer finds them again); they stay missing until then. Returns how many."""
+        s = review_store()
+        inbin = [e for e in s.items.values() if in_recycle_bin(e["path"])]
+        if not inbin:
+            return 0
+        where = self._rv_bin_map(inbin)
+        n = 0
+        for e in inbin:
+            orig = (where.get(_rv_key(e["path"])) or (None, 0))[0]
+            if not orig or _rv_key(orig) in s.items:
+                continue
+            old = e["path"]
+            s.forget(old)
+            e["path"] = orig
+            s.put(e)
+            n += 1
+            if not quiet:
+                print("  %s %s %s is in the Recycle Bin (deleted); the rating points back to where it was: %s" % (
+                    T.mark("warn"), T.c("rating", "*" + e["r"]), old, orig))
+        if n:
+            s.save()
+        return n
+
     def _rv_missing_entries(self):
         return [e for e in review_store().items.values() if self._rv_live(e) is None]
 
@@ -13061,8 +13178,13 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         print("%s%d rated item%s not found where %s:%s" % (C["b"], len(miss), "" if len(miss) == 1 else "s",
                                                                "it was" if len(miss) == 1 else "they were", C["x"]))
         top = self.top_node.path()
+        inbin = self._rv_bin_map(miss)
         for i, e in enumerate(miss, 1):
             other = "" if inside(e["path"], top) else T.c("meta", "  (not in the open scan: open that drive, then review fix)")
+            b = inbin.get(_rv_key(e["path"]))
+            if b is not None or in_recycle_bin(e["path"]):
+                other = T.c("meta", "  (in the Recycle Bin%s%s)" % (
+                    ", deleted %s" % fd(b[1]) if b and b[1] else "", " from %s" % b[0] if b and b[0] else ""))
             print("%s  %s  %s %s%s%s" % (T.num(i, 4), T.c("rating", "*" + e["r"]), T.size(hs(e.get("size") or 0)),
                                          e["path"], os.sep if e["type"] == "folder" else "", other))
         print(T.hint("Next: review fix (look for them) | review forget missing | review forget 1-3"))
@@ -13154,8 +13276,9 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         Returns None (a do_ command's return value must stay None, or cmd ends the session)."""
         s = review_store()
         top = self.top_node.path()
+        self._rv_unbin(quiet)
         miss = [e for e in s.items.values() if inside(e["path"], top) and self._rv_live(e) is None]
-        other = sum(1 for e in s.items.values() if not inside(e["path"], top) and not os.path.exists(lp(e["path"])))
+        other = sum(1 for e in s.items.values() if not inside(e["path"], top) and self._rv_live(e) is None)
         if not miss:
             if not quiet:
                 print(T.hint("%s Every rated item in %s is where it was.%s" % (
@@ -13223,7 +13346,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
 
         def pick(e, cands):
             """One file for entry e: same name first, then any name (only with a fingerprint)."""
-            cands = sorted(set(p for p in cands if _rv_key(p) not in taken), key=str.lower)
+            cands = sorted(set(p for p in cands if _rv_key(p) not in taken and not in_recycle_bin(p)), key=str.lower)
             name = os.path.basename(e["path"]).lower()
             hits = narrow(e, [p for p in cands if os.path.basename(p).lower() == name and same(e, p)])
             if not hits and e.get("fp"):
@@ -13238,7 +13361,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         # 1) the scan's index (no disk reads except fingerprints)
         index = collections.defaultdict(list)
         for b in list(self.sc.big) + list(getattr(self.sc, "media", [])) + list(getattr(self.sc, "docs", [])):
-            index[os.path.basename(b[2]).lower()].append(b[2])
+            if not in_recycle_bin(b[2]):          # a deleted copy in the Recycle Bin is never "found again"
+                index[os.path.basename(b[2]).lower()].append(b[2])
         files = [e for e in miss if e["type"] == "file"]
         folders = [e for e in miss if e["type"] == "folder"]
         rest = []
@@ -13252,7 +13376,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 byname[n.name.lower()].append(n)
             for e in folders:
                 cands = [n.path() for n in byname.get(os.path.basename(e["path"].rstrip("\\/")).lower(), [])
-                         if n.files == e.get("files", 0) and _rv_key(n.path()) not in taken]
+                         if n.files == e.get("files", 0) and _rv_key(n.path()) not in taken
+                         and not in_recycle_bin(n.path())]
                 if len(cands) == 1:
                     relink(e, cands[0])
                 elif len(cands) > 1:
@@ -14208,6 +14333,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             phrase, warnings = "KEEP %d" % len(plan), []
             notes.append("Then each original whose copy checked out goes to the Recycle Bin (bin restore brings it"
                          " back). A failed copy leaves its original where it is.")
+            notes.append("Space: until the Recycle Bin is emptied the files take space twice (the kept copy and the"
+                         " original in the Bin).")
             if from_mem:
                 notes.append("mem then points at the kept copies (mem trace still shows where they came from).")
             nobin = []
@@ -14239,6 +14366,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                                  notes, source, warnings, tags=tags):
                 return
         elif move:
+            notes.append(move_space_note([x[3] for x in plan], dest))
             notes.append("Undo later with:  restore %s" % stamp)
             phrase, warnings = "MOVE %d" % len(plan), []
             ro = self._readonly_warning(len(plan), "moved")

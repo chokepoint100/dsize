@@ -4512,3 +4512,114 @@ class TestReviewColours(Base):
                         checked += 1
         self.assertGreaterEqual(checked, 4)
         self.assertIn("Not where it was", outs[1])
+
+
+class TestHuntAnswers1165(TestHunt115):
+    """1.16.5 (Chokepoint Labs' 1.16.4 test): no / any / yes were taken literally (name word "no", type ".any", a folder
+    called "yes"). Now they mean no limit / the suggestion, every prompt has an example, odd words are flagged."""
+
+    def test_answer_words(self):
+        b = self.browser()
+        out = self.run_cmd(b, "hunt new Iph", "any", self.home, "iphone", "any", "no", "any", "any", "none",
+                           "yes", "yes")
+        self.assertIn("is an answer, not a folder", out)
+        self.assertIn("e.g.", out)
+        self.assertIn("saved", out)
+        prof, notes = dsize.hunt_load(os.path.join(self.app, "hunts", "iph.json"))
+        self.assertEqual(prof["name_contains"], ["iphone"])
+        self.assertEqual((prof["kinds"], prof["exts"], prof["text_contains"]), (set(), set(), []))
+        self.assertEqual((prof["min"], prof["max"], prof["after"], prof["before"]), (None, None, None, None))
+        self.assertEqual(prof["action"], "copy")
+        self.assertTrue(prof["destination"].endswith(os.path.join("hunts", "results")))
+        self.assertFalse(os.path.exists(os.path.join(self.app, "yes")))
+        self.assertIn("any type", out)
+        self.assertIn("any size", out)
+
+    def test_mixed_answer_word_is_flagged(self):
+        b = self.browser()
+        out = self.run_cmd(b, "hunt new Mix", self.home, "iphone no", "", "", "", "", "", "", "")
+        self.assertIn("will be looked for as a word too", out)
+
+    def test_old_profile_with_answer_words(self):
+        p = os.path.join(self.app, "hunts")
+        os.makedirs(p, exist_ok=True)
+        p = os.path.join(p, "old.json")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write('{"search": ["%s"], "name_contains": ["no"], "types": ["any"], "text_contains": ["no"],'
+                    ' "size": {"min": "12MB", "max": ""}}' % self.home.replace("\\", "/"))
+        prof, notes = dsize.hunt_load(p)
+        self.assertEqual((prof["name_contains"], prof["exts"]), ([], set()))
+        self.assertTrue(any("read as any" in n for n in notes))
+        text = dsize.hunt_filters_text(prof)
+        self.assertIn("over 12.0 MB", text)
+        self.assertIn("any name", text)
+
+
+class TestReviewBin1165(Base):
+    """1.16.5 (Chokepoint Labs' 1.16.4 test): a *4 rating sat on D:\\$RECYCLE.BIN\\...\\$REWLKKJ\\Trip\\b.mp4. A rated
+    file in the Recycle Bin was deleted: missing, never found again there; review status and review missing agree."""
+
+    def setUp(self):
+        Base.setUp(self)
+        self.bin = os.path.join(self.root, "$Recycle.Bin", "S-1-5-21-test")
+        self.blob = os.urandom(300000)
+        self.orig = os.path.join(self.root, "t", "Trip", "b.mp4")
+        os.makedirs(os.path.dirname(self.orig))
+        with open(self.orig, "wb") as f:
+            f.write(self.blob)
+
+    def to_bin(self):
+        """Delete Trip the way Explorer does: the folder becomes $RTAG, the record $ITAG keeps where it was."""
+        os.makedirs(self.bin, exist_ok=True)
+        folder = os.path.dirname(self.orig)
+        data = os.path.join(self.bin, "$RWLKKJ")
+        os.rename(folder, data)
+        with open(os.path.join(self.bin, "$IWLKKJ"), "wb") as f:
+            f.write(dsize.make_bin_info(folder, len(self.blob), time.time() - 60))
+        return os.path.join(data, "b.mp4")
+
+    def test_deleted_copy_in_bin_is_not_found_again(self):
+        b = self.browser()
+        self.run_cmd(b, 'rate "%s" 4' % self.orig)
+        self.to_bin()
+        with contextlib.redirect_stdout(io.StringIO()):
+            b = self.browser()
+        b._bin_folders = lambda: [(self.root, self.bin)]
+        self.assertEqual(dsize.review_store().rating(self.orig), "4")          # not relinked into the bin
+        self.run_cmd(b, "review fix")
+        self.assertEqual(dsize.review_store().rating(self.orig), "4")
+        status = self.run_cmd(b, "review")
+        miss = self.run_cmd(b, "review missing")
+        self.assertIn("Not where it was", status)
+        self.assertIn("1 rated item not found", miss)
+        self.assertIn("in the Recycle Bin", miss)
+
+    def test_rating_inside_bin_counts_missing_and_points_back(self):
+        inbin = self.to_bin()
+        s = dsize.review_store()
+        s.put({"path": inbin, "r": "4", "size": len(self.blob), "mtime": int(os.stat(inbin).st_mtime),
+               "type": "file", "fp": dsize.quick_hash(inbin, len(self.blob))[:16]})
+        s.save()
+        with contextlib.redirect_stdout(io.StringIO()):
+            b = self.browser()
+        b._bin_folders = lambda: [(self.root, self.bin)]
+        self.assertIn("Not where it was", self.run_cmd(b, "review"))
+        out = self.run_cmd(b, "review fix")
+        self.assertIn("is in the Recycle Bin", out)
+        s = dsize.review_store()
+        self.assertEqual(s.rating(self.orig), "4")
+        self.assertIsNone(s.rating(inbin))
+        # restored from the Bin (Explorer): it is where it was again
+        os.rename(os.path.dirname(inbin), os.path.dirname(self.orig))
+        self.assertIn("Every rated item is where it was", self.run_cmd(b, "review missing"))
+
+
+class TestMoveSpace1165(Base):
+    """1.16.5 (Chokepoint Labs: does a restorable move take more space than a copy?): the move screens say what it costs."""
+
+    def test_space_note(self):
+        note = dsize.move_space_note([self.big1], os.path.join(self.root, "_dsize_moved", "x"), holding=True)
+        self.assertIn("no extra space", note)
+        self.assertIn("holding folder is emptied", note)
+        with mock.patch.object(dsize, "same_volume", return_value=False):
+            self.assertIn("never kept twice", dsize.move_space_note([self.big1], "/elsewhere"))

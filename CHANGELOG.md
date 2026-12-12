@@ -4,13 +4,22 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
-## [Unreleased]
+## [1.16.5] - 2026-12-12
 
-For the next release (Chokepoint Labs: no separate small release).
+Fixes from Chokepoint Labs' 1.16.4 sheet (everything else OK), his question about moves and space, and the colour fix held back from 1.16.4.
+
+### Changed
+- **Hunt questions understand plain answers** (Chokepoint Labs: `no`, `any` and `yes` were taken literally: name word "no", type ".any", text "no", a destination folder called `yes` inside the dsize folder, and `any` refused for size and dates). Now on every filter question `no`, `none`, `any`, `all`, `skip` or `-` mean no limit (dsize answers `= any (no limit)`); `y`, `yes`, `ok` or Enter take the suggestion in `[ ]` (on `Put them in` too); on `copy or move` and `Put them in`, `no`/`any` keep the suggestion; for the folders to look in, `no`/`any` are asked again ("is an answer, not a folder"). Every question shows a short example (`e.g. over 10MB  or  1KB-50MB  or  under 2GB`). A name or text word that looks like an answer (`iphone no`) is flagged; a destination without a drive says where it will be (`= ...\dsize\Found (inside the dsize folder)`).
+- The plan box always shows every filter: `any name`, `any type`, `any size`, `any date` when there is no limit, and sizes read `over 12.0 MB` / `under 2.0 GB` (was `12.0 MB to any`). Profiles saved by 1.16.4 with `"no"` / `"any"` as words are read as no limit, with a note.
+- **Moves say what they cost in space** (Chokepoint Labs: "does a restorable move eat up more storage than a copy?"). The move confirmation now says: same drive = each item is renamed, no extra space used, and none freed until the holding folder is emptied (or the items are moved on); other drive = copied, checked, removed here, never kept twice once done. `keep` says the files take space twice until the Recycle Bin is emptied. The `restore` list ends with: a move keeps no second copy; restore only needs the small list of what went where.
 
 ### Fixed
+- **A rating could point into the Recycle Bin** (`*4 D:\$RECYCLE.BIN\S-1-5-...\$REWLKKJ\Trip\b.mp4`). A file deleted in Explorer stays in the scan's file index inside `$RECYCLE.BIN`, and the self-heal took it as the moved file. Files in a Recycle Bin are now never candidates (index, folder and disk passes), a rated path inside the Bin counts as missing, and `review fix` points such a rating back to where the file was deleted from (read from the Bin's own record), so a restore in Explorer finds it again. `review missing` marks items that are in the Recycle Bin: `(in the Recycle Bin, deleted <date> ...)`.
+- **`review` and `review missing` disagreed** (sheet part 1). `review` counted with "does the path exist", `review missing` with the full check (exists, same kind, not in the Bin). Both use the same check now. In the sheet the file (`VC_redist.x64_X.exe`) was there for `review *4` and `review missing` and gone for the next `review`: most likely it was deleted in Explorer between the two commands (the sheet's "delete a rated file" line).
 - **Review lines that name commands now follow the one colour rule** (Chokepoint Labs, 1.16.4 test: "some command triggers still listed in normal colour"). The `review` status line `Not where ...:  review missing lists them | review fix looks for them`, the line under a review list, the line printed when a scan opens (`Review: ... (review missing | review fix)`), `review fix`'s closing lines, the left-out line of `delete review ...` and the `review forget` error now go through `T.hint`, so `review missing` / `review fix` take the Tools colour like every other hint. "Not where they were: 1" now reads "Not where it was: 1".
-- Tested: `TestReviewColours` (colours forced on: every line naming review missing / review fix carries the command colour; fails on 1.16.4). Full suite 303 passed, 4 skipped, colours off and forced on.
+
+### Tested
+- `TestHuntAnswers1165` (3): no/any/none/yes answers give an empty filter, the default destination and no `yes` folder; folders question asks again; a mixed answer word is flagged; a 1.16.4 profile with `"no"`/`"any"` loads as no limit and shows `over 12.0 MB`, `any name`. `TestReviewBin1165` (2): a deleted folder in a fake Recycle Bin is not relinked, status and review missing agree and name the Bin; a rating inside the Bin counts missing, `review fix` points it back, a restore makes it "where it was". `TestMoveSpace1165`. `TestReviewColours` (colours forced on). Full suite: 313 passed, 4 skipped, colours off and forced on (Python 3.13, Linux).
 
 ## [1.16.4] - 2026-12-12
 
