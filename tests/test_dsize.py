@@ -4485,3 +4485,30 @@ class TestReviewCopies(Base):
         with contextlib.redirect_stdout(out):
             self.browser()
         self.assertIn("identical copies in several places; review fix asks which one", out.getvalue())
+
+
+class TestReviewColours(Base):
+    """Chokepoint Labs (1.16.4 test): 'review missing | review fix' in the review status line was in the plain colour.
+    Every review line that names a command goes through the one colour rule (T.hint)."""
+
+    def test_review_lines_colour_their_commands(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        self.run_cmd(b, "rate %d 4" % self.top_index(b, self.big1))
+        os.remove(self.big1)
+        with mock.patch.object(dsize.T, "color", "256"), mock.patch.object(dsize.T, "families", True):
+            fam = dsize.T.code("tools")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                dsize.Browser(b.top_node, b.sc)
+            outs = [out.getvalue(), self.run_cmd(b, "review"), self.run_cmd(b, "review all"),
+                    self.run_cmd(b, "review fix")]
+        checked = 0
+        for o in outs:
+            for line in o.splitlines():
+                for phrase in ("review missing", "review fix"):
+                    if phrase in dsize._ANSI_RE.sub("", line):
+                        self.assertIn(fam + phrase, line, line)
+                        checked += 1
+        self.assertGreaterEqual(checked, 4)
+        self.assertIn("Not where it was", outs[1])

@@ -11718,8 +11718,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 return None
             rows, missing = got
             if missing:
-                print("  %s %d rated item%s left out: not where %s (review missing)" % (
-                    T.mark("warn"), len(missing), "" if len(missing) == 1 else "s", "it was" if len(missing) == 1 else "they were"))
+                print(T.hint("  %s %d rated item%s left out: not where %s (review missing)" % (
+                    T.mark("warn"), len(missing), "" if len(missing) == 1 else "s", "it was" if len(missing) == 1 else "they were")))
             if not rows:
                 print("No rated items match  review %s." % rv.strip())
                 return None
@@ -13007,8 +13007,9 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         print("%s%s item%s, %s%s" % (C["b"], "{:,}".format(len(rows)), "" if len(rows) == 1 else "s",
                                      hs(sum(r[1] or 0 for r in rows)), C["x"]))
         if missing:
-            print("  %s %d more rated item%s not found where %s: review missing | review fix"
-                  % (T.mark("warn"), len(missing), "" if len(missing) == 1 else "s", "it was" if len(missing) == 1 else "they were"))
+            print(T.hint("  %s %d more rated item%s not found where %s:  review missing | review fix"
+                         % (T.mark("warn"), len(missing), "" if len(missing) == 1 else "s",
+                            "it was" if len(missing) == 1 else "they were")))
         self.remember(desc, rows)
         print(T.hint("Next: delete all | move 1-3 D:\\Old | copy all E:\\Best | open 1 | show 1 | rate 2 k | print"))
 
@@ -13042,8 +13043,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                                                      T.size(hs(sizes[r]), 0)))
         print("  In this folder and below (%s): %s" % (self.cur.path(), T.count(here)))
         if missing:
-            print("  %s Not where they were: %s   review missing lists them | review fix looks for them"
-                  % (T.mark("warn"), T.count(missing)))
+            print(T.hint("  %s Not where %s: %s   review missing lists them | review fix looks for them"
+                         % (T.mark("warn"), "it was" if missing == 1 else "they were", T.count(missing))))
         print("  %s" % T.c("meta", "Kept in %s, %s (the files themselves are never changed)"
                            % (where, hs(s.size_on_disk()))))
         print(T.hint("Next: review *D | review *D here | review all | rate <#s> <0-5|k|d>"))
@@ -13082,7 +13083,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             try:
                 paths = [known[i] for i in parse_sel(text, len(known))]
             except ValueError as ex:
-                print("%s (review missing listed %d)." % (str(ex).capitalize(), len(known)))
+                print(T.hint("%s (review missing listed %d)." % (str(ex).capitalize(), len(known))))
                 return
             alive = set(_rv_key(e["path"]) for e in miss)
             paths = [p for p in paths if _rv_key(p) in alive]
@@ -13157,9 +13158,9 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         other = sum(1 for e in s.items.values() if not inside(e["path"], top) and not os.path.exists(lp(e["path"])))
         if not miss:
             if not quiet:
-                print("%s Every rated item in %s is where it was.%s" % (
+                print(T.hint("%s Every rated item in %s is where it was.%s" % (
                     T.mark("done"), top, "" if not other else " %d on other drives are not there either: open that"
-                    " drive, then review fix." % other))
+                    " drive, then  review fix." % other)))
             return None
         fixed, unsure, lines = [], [], []
         taken = set(s.items)
@@ -13305,12 +13306,12 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             if fixed or left:
                 amb = (" - %d of them %s identical copies in several places; review fix asks which one" % (
                     len(unsure), "has" if len(unsure) == 1 else "have")) if unsure else ""
-                print("%s Review: %s%s" % (T.mark("warn" if left else "done"),
+                print(T.hint("%s Review: %s%s" % (T.mark("warn" if left else "done"),
                                           "%d rated item%s moved and %s found again. " % (
                                               len(fixed), "" if len(fixed) == 1 else "s",
                                               "was" if len(fixed) == 1 else "were") if fixed else "",
                                           "%d not found where %s%s (review missing | review fix)." % (
-                                              left, were(left), amb) if left else ""))
+                                              left, were(left), amb) if left else "")))
             return None
         for line in lines:
             print(line)
@@ -13325,7 +13326,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             print(T.hint("Still missing: %d (deleted outside dsize, renamed folders, or changed since rated). review"
                          " missing lists them | review forget missing" % left))
         if other:
-            print(T.c("meta", "  %d more on other drives: open that drive, then review fix." % other))
+            print(T.hint("  %d more on other drives: open that drive, then  review fix." % other))
         return None
 
     def _rv_follow(self, old, new):
