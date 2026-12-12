@@ -6,6 +6,12 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+For the next release (Chokepoint Labs: no separate small release).
+
+### Fixed
+- **Review lines that name commands now follow the one colour rule** (Chokepoint Labs, 1.16.4 test: "some command triggers still listed in normal colour"). The `review` status line `Not where ...:  review missing lists them | review fix looks for them`, the line under a review list, the line printed when a scan opens (`Review: ... (review missing | review fix)`), `review fix`'s closing lines, the left-out line of `delete review ...` and the `review forget` error now go through `T.hint`, so `review missing` / `review fix` take the Tools colour like every other hint. "Not where they were: 1" now reads "Not where it was: 1".
+- Tested: `TestReviewColours` (colours forced on: every line naming review missing / review fix carries the command colour; fails on 1.16.4). Full suite 303 passed, 4 skipped, colours off and forced on.
+
 ## [1.16.4] - 2026-12-12
 
 Fix after Chokepoint Labs' 1.16.3 sheet, part 1: on opening D:\ three rated `b.mp4` files (in folders renamed or removed during earlier tests) were "not found", and `review fix` said "9 possible matches, so dsize did not pick one" for each. The search worked; the test folder holds identical copies of b.mp4 (same size and fingerprint), so the file alone can't say which copy was rated.
