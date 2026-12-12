@@ -1,9 +1,14 @@
-# dsize – project handover (v1.16.4, 2026-12-12)
+# dsize – project handover (v1.16.5, 2026-12-12)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.16.4.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.16.5.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd` and (1.15) `dsize-hunt.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.16.5 (1.16.4 test fixes)
+- Hunt questions: `HUNT_ANY_WORDS` (no/none/any/all/skip/-) = no limit, `HUNT_YES_WORDS` (y/yes/ok/default) = the suggestion; `ask(..., kind)` filter|pick|folders; example shown in every prompt; `hunt_load` reads answer-word lists as empty (note); `hunt_filters_text` always lists name/type/size/date ("any ...", "over X").
+- Review + Recycle Bin: `in_recycle_bin(p)` (RV_BIN_DIRS); `_rv_live` returns None for it; index/folder candidates skip it; `_rv_bin_map` (read_bin records -> deleted-from path) for `review missing` notes; `_rv_unbin` (start of `_rv_fix`) points Bin ratings back to the original path. `_rv_status` counts missing with `_rv_live` (same as review missing).
+- `move_space_note(paths, dest, holding)` on move / one-line move confirmations; keep note on double space until the Bin is emptied; restore list footer.
 
 ## New in 1.16.4 (identical copies in review self-heal)
 - `_rv_walk(top, sizes, names)` (skips RV_SKIP_DIRS: $Recycle.Bin, System Volume Information; real size via os.stat). `_rv_fix`: `same()` size+fp, `narrow()` = unique date match, then unique best path-tail match (>= 2 parts); else unsure -> `review fix` asks (input; Enter = leave missing).
