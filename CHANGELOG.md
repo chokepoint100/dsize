@@ -6,6 +6,17 @@ Each entry lists what changed, why, and how it was tested.
 
 ## [Unreleased]
 
+## [1.16.4] - 2026-12-12
+
+Fix after Chokepoint Labs' 1.16.3 sheet, part 1: on opening D:\ three rated `b.mp4` files (in folders renamed or removed during earlier tests) were "not found", and `review fix` said "9 possible matches, so dsize did not pick one" for each. The search worked; the test folder holds identical copies of b.mp4 (same size and fingerprint), so the file alone can't say which copy was rated.
+
+### Changed
+- **Identical copies:** when several files match, dsize now prefers (1) the only one still carrying the rated file's date, then (2) the only one whose folder names match the old path furthest back (`Copy1x\Trip\b.mp4` for a rated `Copy1\Trip\b.mp4` when no other copy sits in a `Trip` folder). If it still can't tell, `review fix` lists the copies (best folder match first) and asks `Which one gets the rating? number, Enter = leave it missing`. The lines now say why: "identical copies found (duplicates)"; on opening a scan: "... have identical copies in several places; review fix asks which one".
+- The disk search leaves out the Recycle Bin and System Volume Information (deleted copies there are not "moved"), finds files by name as well as size, and checks the real size with `os.stat` (a folder listing can show an older size).
+
+### Tested
+- `TestReviewCopies` (3): four identical b.mp4 copies; a tie between two `Trip` folders is asked and answered, Enter leaves the other missing; a unique folder match relinks by itself on opening; the opening line names the duplicates. Full suite: 302 passed, 4 skipped, colours off and forced on (Python 3.13, Linux).
+
 ## [1.16.3] - 2026-12-11
 
 Fixes and small requests from Chokepoint Labs' 1.16.2 Windows test (everything OK except two review self-heal lines), plus two things he asked for during the test. Bench results from that test: scan 1.10x and 0.95x against 1.15.5 (no clear gain on his drives), and the bulk folder read was 0.76x the speed of `os.scandir`, so dsize keeps `os.scandir`.
