@@ -1,9 +1,16 @@
-# dsize – project handover (v1.17, 2026-12-12)
+# dsize – project handover (v1.18.1, 2026-12-13)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.17.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.18.1.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.18.1 (lock fixes + props, Chokepoint Labs' 1.17 test)
+- Lock code is module-level now: `lock_flow(folder, relock)` (shared by `lock`, `relock`, `--relock`), `new_passphrase()`, `unlock_flow` -> `unseal_flow(..., keep_hidden=True)` -> `unseal_read(keep_hidden=True)` leaves the checked files in the hidden `.dee-partial-*` folder; `unlock_into` moves them up all-or-nothing (`_patient` retries PermissionError / winerror 5/32/33 for ~6 s, rollback on failure). No `<stem>_unsealed` folder in unlock any more.
+- .dee keeps pax fields `DSIZE.ctime` (Created) and `DSIZE.attr` (read-only/hidden/system); `dee_fixups` puts back folder dates (deepest first), Created (`set_birth`, SetFileTime via `_usn_api` kernel32) and attributes after the manifest check. Older readers ignore them.
+- Lock log `locks.json` in the data folder (`lock_log_load/save/find/note/drop`, `lock_state` locked/unlocked/missing). Never a passphrase. `lock list`/`locks`, `relock`, `lock remove`, `lock tidy` (`lock_leftovers`: `LOCKED by dsize_unsealed*` / `.dee-partial-*` compared by size+SHA-256; exact copies to the Bin after y).
+- Right-click: `lock_menu_refresh()` writes `Directory\shell\dsize.unlock` and `dsize.relock` with `AppliesTo` = `System.ItemPathDisplay:="<path>" OR ...` from the log (key removed when its list is empty); setting `lock_menu` = on; refreshed after every lock/unlock/remove and at interactive start (fixes the 1.17 entry on every folder).
+- `Stamp.finish()` draws the bar at 100% before close (seal, lock, unseal, unlock). `props` in TidyMixin (`item_birth`, `get_attrs`, `taken_time(_meta_for)`; numbers of the picked list kept).
 
 ## New in 1.18 (export tree + import marks, Chokepoint Labs)
 - `tree_entries(node, files, min_file, file_cap, folder_cap, job, ratings)` -> rows `[parent, name, size, files, date, kind 0 folder/1 file/2 folded, rating]`, parent first (preorder, children by size). Folders from the scan; files listed live with `os.scandir` (no open); a size heap keeps the `file_cap` biggest; the rest fold into one `(N smaller files)` row per folder. `tree_report_html` = `html_page(..., extra_css=TREE_PAGE_CSS)` + `TREE_PAGE_HTML` + JSON blocks `tv-meta`, `tv-data`, `marks` (`{"t": ms, "marks": [row indexes]}`) + `TREE_PAGE_JS` (typed arrays, CSR children, virtual rows 24 px, sticky number columns; Save page = the page's own HTML captured at load with the `marks` block replaced; localStorage key `dsize-marks-<id>`; Export marks = `{"dsize_marks": 1, id, root, made, items: [{kind, path, size, mtime, rating}]}`).

@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.18"
+VERSION = "1.18.1"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -275,10 +275,10 @@ def term_cols():
 CMD_FAMILY = {}
 for _fam, _words in (
         ("look", "prev next back fwd forward last drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
-                 " info diff mem meta media docs play open show limit bin sort lookup"),
+                 " info diff mem meta media docs play open show limit bin sort lookup props"),
         ("clean", "scour inactive empty dupes similar longpaths"),
         ("change", "delete perma move restore mkdir md rename ren renames collect bridge unbridge keep close end hunt seal"
-                   " unseal copy cut paste undo tweak lock unlock"),
+                   " unseal copy cut paste undo tweak lock unlock relock locks"),
         ("tools", "match print ticked import export hash diskinfo bench threads whouses whouse whousing snap compare"
                   " rate review history safepoint"),
         ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout")):
@@ -1697,7 +1697,7 @@ def data_dir():
 
 
 SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
-                 "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer")   # chosen with anim / glyphs / plain / wt / threads
+                 "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu")   # chosen with anim / glyphs / plain / wt / threads
 
 
 def load_settings():
@@ -5452,9 +5452,57 @@ def mostly_packed(entries):
     return raw > 0 and small > raw * 0.9 and (total - packed) > (1 << 20)
 
 
-def _tar_info(name, is_dir, size, mtime, mode=None):
+WIN_KEEP_ATTRS = 0x1 | 0x2 | 0x4          # read-only, hidden, system: put back by unseal / unlock (1.18.1)
+
+
+def item_birth(st):
+    """When a file or folder was made (Windows' Created date), or None where the system doesn't keep it."""
+    t = getattr(st, "st_birthtime", None)
+    if t is None and IS_WIN:
+        t = st.st_ctime                        # Python before 3.12: st_ctime is the creation time on Windows
+    return t
+
+
+def _dee_meta(st):
+    """1.18.1: extra pax fields so unlock gives back the exact files: Created date and the Windows attributes.
+    Older dsize versions skip fields they don't know."""
+    out = {}
+    b = item_birth(st)
+    if b:
+        out["DSIZE.ctime"] = "%.6f" % b
+    fa = getattr(st, "st_file_attributes", None)
+    if fa is not None and fa & WIN_KEEP_ATTRS:
+        out["DSIZE.attr"] = str(fa & WIN_KEEP_ATTRS)
+    return out
+
+
+def set_birth(p, t):
+    """Set Windows' Created date (no-op elsewhere). Returns True when it was set."""
+    if not IS_WIN or not t:
+        return False
+    try:
+        ctypes, wintypes, k = _usn_api()                # a private kernel32 with argtypes set (64-bit handles)
+        if not getattr(k.SetFileTime, "argtypes", None):
+            k.SetFileTime.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            k.SetFileTime.restype = wintypes.BOOL
+        h = k.CreateFileW(lp(p), 0x100, 7, None, 3, 0x02000000, None)   # FILE_WRITE_ATTRIBUTES, backup semantics
+        if h is None or h == wintypes.HANDLE(-1).value:
+            return False
+        try:
+            v = int((float(t) + 11644473600) * 10000000)
+            ft = (wintypes.DWORD * 2)(v & 0xFFFFFFFF, v >> 32)
+            return bool(k.SetFileTime(h, ctypes.byref(ft), None, None))
+        finally:
+            k.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def _tar_info(name, is_dir, size, mtime, mode=None, meta=None):
     import tarfile
     ti = tarfile.TarInfo(name)
+    if meta:
+        ti.pax_headers = dict(meta)
     ti.type = tarfile.DIRTYPE if is_dir else tarfile.REGTYPE
     ti.size = 0 if is_dir else size
     ti.mtime = int(mtime or time.time())
@@ -5490,7 +5538,7 @@ def seal_write(out_path, entries, passphrase, compress=None, on_bytes=None, on_f
                 except OSError as ex:
                     raise DeeError("%s can't be read any more: %s" % (p, ex))
                 if is_dir:
-                    tar.addfile(_tar_info(name, True, 0, st.st_mtime))
+                    tar.addfile(_tar_info(name, True, 0, st.st_mtime, meta=_dee_meta(st)))
                     continue
                 if on_file:
                     on_file(name)
@@ -5498,7 +5546,7 @@ def seal_write(out_path, entries, passphrase, compress=None, on_bytes=None, on_f
                     if st.st_size != size:
                         size = st.st_size
                     hr = _HashRead(f, on_bytes)
-                    tar.addfile(_tar_info(name, False, size, st.st_mtime, st.st_mode), hr)
+                    tar.addfile(_tar_info(name, False, size, st.st_mtime, st.st_mode, meta=_dee_meta(st)), hr)
                     if f.read(1):
                         raise DeeError("%s grew while it was being sealed - close the program using it and try again" % p)
                 shas[name] = hr.h.hexdigest()
@@ -5533,11 +5581,14 @@ def dee_safe_name(name):
     return parts
 
 
-def unseal_read(path, passphrase, dest_parent=None, list_only=False, on_bytes=None, on_file=None, check_space=None):
+def unseal_read(path, passphrase, dest_parent=None, list_only=False, on_bytes=None, on_file=None, check_space=None,
+                keep_hidden=False):
     """Open a .dee. list_only: returns {'files': [(name, size, mtime)], ...} after checking every chunk, nothing
     written. Otherwise unpacks into a hidden partial folder in dest_parent, checks every file against the manifest,
     and only then renames it to <stem>_unsealed (or (2)...). Returns a result dict. Errors: DeeWrongPass,
-    DeeDamaged, DeeError; nothing is left behind on any of them."""
+    DeeDamaged, DeeError; nothing is left behind on any of them.
+    keep_hidden (1.18.1, unlock): the checked files stay in the hidden partial folder (res['dest']) for the caller
+    to move into place; no <stem>_unsealed folder is ever made."""
     import tarfile
     size = os.path.getsize(lp(path))
     res = {"files": [], "folders": 0, "bytes": 0, "refused": [], "renamed": 0, "index": None, "dest": None}
@@ -5556,6 +5607,7 @@ def unseal_read(path, passphrase, dest_parent=None, list_only=False, on_bytes=No
                     except Exception:
                         pass
             got, manifest = {}, None
+            fixups = []                                 # 1.18.1: (path, mtime, meta, is_dir) put back at the end
             tar = tarfile.open(fileobj=rd, mode="r|")
             first = True
             for m in tar:
@@ -5584,6 +5636,7 @@ def unseal_read(path, passphrase, dest_parent=None, list_only=False, on_bytes=No
                     res["folders"] += 1
                     if not list_only:
                         os.makedirs(lp(os.path.join(partial, *parts)), exist_ok=True)
+                        fixups.append((os.path.join(partial, *parts), m.mtime, m.pax_headers, True))
                     continue
                 f = tar.extractfile(m)
                 h = hashlib.sha256()
@@ -5613,6 +5666,7 @@ def unseal_read(path, passphrase, dest_parent=None, list_only=False, on_bytes=No
                         os.utime(lp(target), (m.mtime, m.mtime))
                     except (OSError, OverflowError, ValueError):
                         pass
+                    fixups.append((target, m.mtime, m.pax_headers, False))
                 got[m.name] = h.hexdigest()
                 res["files"].append((m.name, m.size, m.mtime))
                 res["bytes"] += m.size
@@ -5627,6 +5681,10 @@ def unseal_read(path, passphrase, dest_parent=None, list_only=False, on_bytes=No
             raise DeeDamaged("%d file%s inside do not match their fingerprint" % (
                 len(wrong) + len(missing), "" if len(wrong) + len(missing) == 1 else "s"), None)
         if not list_only:
+            dee_fixups(fixups)
+            if keep_hidden:
+                res["dest"], partial = partial, None
+                return res
             final = unique_path(dest_parent, "%s_unsealed" % stem)
             os.rename(lp(partial), lp(final))
             partial = None
@@ -5645,6 +5703,40 @@ def unseal_read(path, passphrase, dest_parent=None, list_only=False, on_bytes=No
     finally:
         if partial:
             shutil.rmtree(lp(partial), onerror=_retry_writable)
+
+
+def dee_fixups(fixups):
+    """1.18.1: after every file is checked, put back what the .dee kept besides the bytes: folder dates (deepest
+    first, so files written inside don't change them), Created dates, then read-only / hidden / system."""
+    for p, mtime, meta, is_dir in sorted(fixups, key=lambda f: -len(f[0])):
+        meta = meta or {}
+        try:
+            if meta.get("DSIZE.ctime"):
+                set_birth(p, float(meta["DSIZE.ctime"]))
+        except ValueError:
+            pass
+        if is_dir:
+            try:
+                os.utime(lp(p), (mtime, mtime))
+            except (OSError, OverflowError, ValueError):
+                pass
+    if not IS_WIN:
+        return
+    for p, mtime, meta, is_dir in fixups:
+        try:
+            a = int((meta or {}).get("DSIZE.attr") or 0) & WIN_KEEP_ATTRS
+        except ValueError:
+            a = 0
+        if a:
+            try:
+                import ctypes
+                k = ctypes.windll.kernel32
+                k.GetFileAttributesW.restype = ctypes.c_uint32
+                now = k.GetFileAttributesW(lp(p))
+                if now != 0xFFFFFFFF:
+                    k.SetFileAttributesW(lp(p), ((now & ~0x80) | a) & 0xFFFFFFFF)
+            except Exception:
+                pass
 
 
 def seal_check(out_path, passphrase, shas, on_bytes=None):
@@ -5738,7 +5830,7 @@ class Stamp(Live):
     """1.15 seal / unseal: wax-seal stamp. Sealing: files drop into a box, Dee holds the stamp over it, eyes fill.
     Checking: the box is shut and Dee reads it back. Unsealing: the seal cracks open (◉ -> ○)."""
     def __init__(self, mode, total_bytes):
-        self.mode, self.total, self.bytes, self.name = mode, max(total_bytes, 1), 0, ""
+        self.stage, self.total, self.bytes, self.name = mode, max(total_bytes, 1), 0, ""
         Live.__init__(self, self._render)
 
     def add(self, k):
@@ -5750,17 +5842,31 @@ class Stamp(Live):
         self.poke(True)
 
     def phase(self, mode, total=None):
-        self.mode, self.bytes = mode, 0
+        self.stage, self.bytes = mode, 0
         if total is not None:
             self.total = max(total, 1)
         self.poke(True)
+
+    def finish(self, hold=0.3):
+        """1.18.1 (Chokepoint Labs: Dee stopped at 43% checking): the screen is redrawn 10 times a second, so a quick last
+        stretch could end between two frames and the bar never showed 100%. Now the bar is drawn full and held
+        for a moment before the done line."""
+        self.bytes = self.total
+        if self.mode == "off":
+            return
+        with self.lock:
+            if self.mode == "anim":
+                self._draw()
+            else:
+                self._poke_line(time.time())
+        time.sleep(hold)
 
     def _render(self, tick):
         frac = max(0.0, min(1.0, self.bytes / float(self.total)))
         dot = " %s " % T.g("dot")
         tm = T.c("meta", clock(self.t0, frac))
         words = {"seal": "sealing", "check": "checking", "unseal": "unsealing", "list": "reading", "lock": "locking",
-                 "unlock": "unlocking"}[self.mode]
+                 "unlock": "unlocking"}[self.stage]
         amount = "%s of %s" % (hs(self.bytes), hs(self.total))
         if not T.animate:
             return ["  " + dot.join(x for x in ("%s %.0f%%" % (words, frac * 100), amount, T.c("meta", self.name), tm) if x)]
@@ -5768,12 +5874,12 @@ class Stamp(Live):
         full = int(round(frac * w))
         box = "[" + T.c("dee", T.g("sealbox") * full) + T.c("dust", T.g("bin") * (w - full)) + "]"
         face = T.face("working", frac, tick)
-        if self.mode in ("seal", "lock"):
+        if self.stage in ("seal", "lock"):
             art = "%s %s %s%s %s" % (T.c("dust", T.g("box") * 3), T.c("meta", T.g("line") + T.g("head")), box,
-                                     T.c("warn", T.g("stamp") if self.mode == "seal" else T.g("locked")), face)
-        elif self.mode in ("check", "list"):
+                                     T.c("warn", T.g("stamp") if self.stage == "seal" else T.g("locked")), face)
+        elif self.stage in ("check", "list"):
             art = "%s %s %s" % (box, T.c("error", T.g("seal")), face)
-        elif self.mode == "unlock":
+        elif self.stage == "unlock":
             mark = T.g("locked") if tick % 6 < 3 else T.g("unlocked")
             art = "%s %s %s %s" % (T.c("error", mark), face, T.c("meta", T.g("line") + T.g("head")), box)
         else:
@@ -6583,7 +6689,7 @@ def hunt_cli(word, auto=False):
     hunt_run(prof, notes, auto=auto)
 
 
-def unseal_flow(path, dest_parent=None, list_only=False, mode=None):
+def unseal_flow(path, dest_parent=None, list_only=False, mode=None, keep_hidden=False):
     """Ask the passphrase (3 tries), then list or unpack with the cracking-seal animation. Returns the result dict
     or None. Used by unseal inside dsize and by a .dee double-click (--unseal)."""
     try:
@@ -6625,7 +6731,8 @@ def unseal_flow(path, dest_parent=None, list_only=False, mode=None):
         job.start()
         try:
             res = unseal_read(path, pw, dest_parent, list_only=list_only, on_bytes=job.add,
-                              on_file=lambda n: job.item(n.split("/")[-1]), check_space=None if list_only else space)
+                              on_file=lambda n: job.item(n.split("/")[-1]), check_space=None if list_only else space,
+                              keep_hidden=keep_hidden)
         except DeeWrongPass:
             job.close()
             print("%s Wrong passphrase, or this file was changed. Nothing was written.%s" % (
@@ -6649,6 +6756,7 @@ def unseal_flow(path, dest_parent=None, list_only=False, mode=None):
             job.close()
             print("%s %s. Nothing was written." % (T.mark("error"), ex))
             return None
+        job.finish()
         job.close()
         n = len(res["files"])
         if list_only:
@@ -7293,47 +7401,342 @@ def lock_hint(folder):
     return None
 
 
-def lock_open_command():
-    """What 'Unlock with dsize' runs: the unlock-only launcher of the portable package when it is there."""
+def lock_open_command(verb="unlock"):
+    """What 'Unlock with dsize' / 'Relock with dsize' runs: the launcher of the portable package when it is there."""
     here = os.path.dirname(os.path.abspath(__file__))
-    launcher = os.path.join(here, "dsize-unlock.cmd")
+    launcher = os.path.join(here, "dsize-%s.cmd" % verb)
     if os.path.isfile(launcher):
         return '"%s" "%%1"' % launcher
-    return '"%s" "%s" --unlock "%%1"' % (sys.executable, os.path.abspath(__file__))
+    return '"%s" "%s" --%s "%%1"' % (sys.executable, os.path.abspath(__file__), verb)
+
+
+# 1.18.1: the right-click entries show only where they fit. Windows can't look inside a folder to see whether it
+# is locked, so dsize gives each entry an AppliesTo list of exact folder paths from its lock log: Unlock on the
+# folders that are locked now, Relock on folders that were unlocked and are still in the log.
+LOCK_VERBS = {"unlock": (LOCK_VERB, "Unlock with dsize"), "relock": ("dsize.relock", "Relock with dsize")}
+
+
+def _verb_key(verb):
+    return r"Software\Classes\Directory\shell\%s" % LOCK_VERBS[verb][0]
 
 
 def lock_registered():
+    """True when the right-click entries are wanted (lock register), None when not or not Windows."""
     if not IS_WIN:
         return None
+    if load_settings().get("lock_menu") == "on":
+        return True
     try:
         import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\Directory\shell\%s\command" % LOCK_VERB) as k:
-            return winreg.QueryValue(k, None) or None
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _verb_key("unlock") + r"\command") as k:
+            made = bool(winreg.QueryValue(k, None))               # made by 1.17 (before the setting)
     except OSError:
         return None
+    if made:
+        save_setting("lock_menu", "on")
+    return made or None
 
 
-def lock_register(on=True):
-    """'Unlock with dsize' on the right-click menu of every folder, for this Windows account (HKCU, no admin)."""
-    if not IS_WIN:
-        return "the right-click entry is for Windows"
+def aqs_paths(paths):
+    """AppliesTo text matching exactly these folders (Explorer's search syntax), or None for none."""
+    ok = [p for p in paths if p and '"' not in p]
+    if not ok:
+        return None
+    return " OR ".join('System.ItemPathDisplay:="%s"' % p.rstrip("\\/") for p in ok)
+
+
+def lock_menu_refresh():
+    """Write both right-click entries again from the lock log (when registered). Returns None or an error text."""
+    if not IS_WIN or not lock_registered():
+        return None
     import winreg
-    base = r"Software\Classes\Directory\shell\%s" % LOCK_VERB
+    want = {"unlock": [], "relock": []}
+    for e in lock_log_load():
+        st = lock_state(e)
+        if st == "locked":
+            want["unlock"].append(e["path"])
+        elif st == "unlocked":
+            want["relock"].append(e["path"])
     try:
-        if on:
+        for verb, paths in want.items():
+            base, label = _verb_key(verb), LOCK_VERBS[verb][1]
+            q = aqs_paths(paths)
+            if q is None:
+                _reg_drop(base)
+                continue
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base) as k:
-                winreg.SetValueEx(k, "MUIVerb", 0, winreg.REG_SZ, "Unlock with dsize")
+                winreg.SetValueEx(k, "MUIVerb", 0, winreg.REG_SZ, label)
+                winreg.SetValueEx(k, "AppliesTo", 0, winreg.REG_SZ, q)
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base + r"\command") as k:
-                winreg.SetValue(k, "", winreg.REG_SZ, lock_open_command())
-        else:
-            for sub in (r"\command", ""):
-                try:
-                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, base + sub)
-                except OSError:
-                    pass
+                winreg.SetValue(k, "", winreg.REG_SZ, lock_open_command(verb))
         return None
     except OSError as ex:
         return str(ex)
+
+
+def _reg_drop(base):
+    import winreg
+    for sub in (r"\command", ""):
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, base + sub)
+        except OSError:
+            pass
+
+
+def lock_register(on=True):
+    """The right-click entries, for this Windows account (HKCU, no admin): Unlock on locked folders, Relock on
+    unlocked ones from the lock log - nowhere else."""
+    if not IS_WIN:
+        return "the right-click entry is for Windows"
+    try:
+        if on:
+            save_setting("lock_menu", "on")
+            return lock_menu_refresh()
+        save_setting("lock_menu", None)
+        for verb in LOCK_VERBS:
+            _reg_drop(_verb_key(verb))
+        return None
+    except OSError as ex:
+        return str(ex)
+
+
+# ---------- 1.18.1: the lock log - every folder locked with dsize on this PC ----------
+def lock_log_file():
+    return os.path.join(data_dir(), "locks.json")
+
+
+def lock_log_load():
+    """[{'path', 'status', 'locked', 'unlocked', 'hint', 'files', 'bytes'}] (no passphrase is ever kept)."""
+    try:
+        with open(lock_log_file(), encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return []
+    out = []
+    for e in d if isinstance(d, list) else []:
+        if isinstance(e, dict) and isinstance(e.get("path"), str) and e["path"]:
+            out.append(e)
+    return out
+
+
+def lock_log_save(items):
+    p = lock_log_file()
+    try:
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(items, f, indent=1, ensure_ascii=False)
+        os.replace(p + ".tmp", p)
+    except OSError:
+        pass
+
+
+def _lkey(p):
+    return os.path.normcase(os.path.normpath(p))
+
+
+def lock_log_find(folder, items=None):
+    items = lock_log_load() if items is None else items
+    k = _lkey(folder)
+    return next((e for e in items if _lkey(e["path"]) == k), None)
+
+
+def lock_log_note(folder, status, **fields):
+    """Add or update the folder's line in the lock log, then fix the right-click entries."""
+    items = lock_log_load()
+    e = lock_log_find(folder, items)
+    if e is None:
+        e = {"path": folder}
+        items.append(e)
+    e["path"] = folder
+    e["status"] = status
+    e[status] = time.time()
+    e.update(dict((k, v) for k, v in fields.items() if v is not None))
+    lock_log_save(items)
+    lock_menu_refresh()
+    return e
+
+
+def lock_log_drop(folder):
+    items = lock_log_load()
+    k = _lkey(folder)
+    keep = [e for e in items if _lkey(e["path"]) != k]
+    lock_log_save(keep)
+    lock_menu_refresh()
+    return len(keep) != len(items)
+
+
+def lock_state(e):
+    """What is on disk now: locked / unlocked / missing (the folder isn't there, e.g. a USB drive is out)."""
+    p = e["path"] if isinstance(e, dict) else e
+    if lock_file(p):
+        return "locked"
+    if not os.path.isdir(lp(p)):
+        return "missing"
+    return "unlocked"
+
+
+# ---------- lock / unlock / relock, shared by the browser and the right-click windows ----------
+LOCK_LEFTOVER = re.compile(r"^(?:LOCKED by dsize_unsealed(?: \(\d+\))?|\.dee-partial-[a-z0-9]+)$", re.I)
+
+
+def new_passphrase(what="sealed"):
+    print("Choose a passphrase: 10 or more characters; 4 or more random words are best. It is hidden while you"
+          " type and never saved.")
+    for _ in range(3):
+        try:
+            a = ask_secret("Passphrase: ")
+            if not a:
+                print("Cancelled - nothing was %s." % what)
+                return None
+            why = pass_problem(a)
+            if why:
+                print("  %s" % why)
+                continue
+            b = ask_secret("Same again: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled - nothing was %s." % what)
+            return None
+        if a != b and unicodedata.normalize("NFC", a) != unicodedata.normalize("NFC", b):
+            print("  The two do not match. Try again.")
+            continue
+        return a
+    print("Cancelled - nothing was %s." % what)
+    return None
+
+
+def lock_flow(folder, relock=False):
+    """Check, show, ask LOCK n FILES, passphrase twice, hint; seal, read back, delete the originals PERMANENTLY.
+    relock: a folder from the lock log that was unlocked - the old hint is offered. Returns
+    {'files', 'bytes', 'hint', 'out', 'left'} or None. Used by lock, relock and 'Relock with dsize'."""
+    why = lock_refusal(folder)
+    if why:
+        print("Refusing to lock %s: %s." % (folder, why))
+        return None
+    kids, leftovers = [], []
+    for e in sorted(os.listdir(lp(folder)), key=str.lower):
+        fp = os.path.join(folder, e)
+        if is_link(fp):
+            print("Refusing: %s holds a link (%s) - links can't be sealed. Move or remove it first." % (folder, e))
+            return None
+        if LOCK_LEFTOVER.match(e) and os.path.isdir(lp(fp)):
+            leftovers.append(e)
+        kids.append(("folder" if os.path.isdir(lp(fp)) else "file", fp))
+    if leftovers:
+        print("%s %s holds %s, left over by an earlier unlock. Check it first:  %s" % (
+            T.mark("warn"), folder, leftovers[0], T.hint('lock tidy "%s"' % folder)))
+        return None
+    if not kids:
+        print("%s is empty - nothing to lock." % folder)
+        return None
+    entries, links, unread = seal_plan(kids)
+    if links:
+        print("Refusing: %s holds %d link%s inside - links can't be sealed." % (folder, links, "" if links == 1 else "s"))
+        return None
+    if unread:
+        print("Refusing: %d item%s can't be read (first: %s - %s)." % (len(unread), "" if len(unread) == 1 else "s",
+                                                                      unread[0][0], unread[0][1]))
+        return None
+    files = [e for e in entries if not e[2]]
+    total = sum(e[3] for e in files)
+    if IS_WIN:
+        busy = find_users([e[1] for e in files][:2000])
+        if busy:
+            print("Refusing: %s %s files in this folder open - close %s first (whouses here shows them)."
+                  % (", ".join(sorted(set(u["name"] for u in busy))[:3]), "has" if len(busy) == 1 else "have",
+                     "it" if len(busy) == 1 else "them"))
+            return None
+    free = free_space(folder)
+    need = total * 1.01 + len(files) * 2048 + (1 << 20)
+    if free is not None and need > free:
+        print("%s Not enough free space: locking needs room for one extra copy, up to %s, and %s is free."
+              % (T.mark("warn"), hs(need), hs(free)))
+        return None
+    fs = (fs_name(folder) or "").upper()
+    if fs.startswith("FAT") and total > FAT_MAX:
+        print("%s %s is on a %s drive, which can't hold one file over 4 GB." % (T.mark("warn"), folder, fs))
+        return None
+    old = lock_log_find(folder) if relock else None
+    nfold = sum(1 for e in entries if e[2])
+    print("%s%s %s%s" % (C["danger"], "Relock" if relock else "Lock", folder, C["x"]))
+    print("  %s file%s in %s folder%s, %s  %s" % (
+        T.count(len(files)), "" if len(files) == 1 else "s", T.count(nfold), "" if nfold == 1 else "s",
+        T.size(hs(total), 0), T.c("meta", "(about %s)" % hms(total * 2 / 80e6)) if total > 4 * 1024 ** 3 else ""))
+    print("  The folder keeps its name. Inside, only %s and %s stay." % (LOCK_NAME, LOCK_TXT))
+    print(T.c("warn", "  ! The originals are deleted PERMANENTLY once the locked file checks out."))
+    print(T.c("warn", "  ! There is NO recovery without the passphrase."))
+    print(T.hint("  (help lock: SSDs, hints, limits)"))
+    phrase = "LOCK %d FILES" % len(files)
+    try:
+        ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+    except (EOFError, KeyboardInterrupt):
+        ans = ""
+    if ans.strip() != phrase:
+        print("Cancelled - nothing was changed.")
+        return None
+    pw = new_passphrase("locked")
+    if pw is None:
+        return None
+    old_hint = (old or {}).get("hint") or ""
+    try:
+        if old_hint:
+            hint = input("Hint for HOW TO UNLOCK.txt (anyone can read it; Enter keeps \"%s\", - for none): "
+                         % old_hint).strip()
+            hint = old_hint if not hint else "" if hint == "-" else hint
+        else:
+            hint = input("Hint for HOW TO UNLOCK.txt (anyone can read it; Enter for none): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        hint = old_hint
+    if hint and pw.lower() in hint.lower():
+        print("The hint contains the passphrase - left out.")
+        hint = ""
+    out = os.path.join(folder, LOCK_NAME)
+    packed = mostly_packed(entries)
+    job = Stamp("lock", total)
+    job.start()
+    try:
+        shas = seal_write(out, entries, pw, compress=not packed, on_bytes=job.add,
+                          on_file=lambda n: job.item(n.split("/")[-1]))
+        size = os.path.getsize(lp(out))
+        job.phase("check", size)
+        job.item(LOCK_NAME)
+        problem = seal_check(out, pw, shas, on_bytes=job.add)
+    except KeyboardInterrupt:
+        job.close()
+        print("\n(cancelled - the half-written locked file was removed; nothing else changed)")
+        return None
+    except (OSError, DeeError) as ex:
+        job.close()
+        print("%s Locking failed: %s. Nothing was deleted." % (T.mark("error"), ex))
+        log_action("lock", total, folder, "FAILED: %s" % ex)
+        return None
+    if not problem:
+        job.finish()
+    job.close()
+    if problem:
+        _drop_copy(out)
+        print("%s The locked file did not check out (%s). It was removed; nothing was deleted." % (T.mark("error"),
+                                                                                                 problem))
+        log_action("lock", total, folder, "check failed: %s" % problem)
+        return None
+    left = []
+    for t, p in kids:
+        err = remove_path(p)
+        if err:
+            left.append((p, err))
+    try:
+        with open(lp(os.path.join(folder, LOCK_TXT)), "w", encoding="utf-8", newline="") as f:
+            f.write(lock_text(folder, hint))
+    except OSError as ex:
+        print("  %s" % T.c("warn", "%s could not be written: %s" % (LOCK_TXT, ex)))
+    log_action("lock", total, folder, "ok -> %s" % out)
+    hist_add("lock", folder, out, "folder", total)
+    lock_log_note(folder, "locked", hint=hint, files=len(files), bytes=total)
+    print("%s %s %s %s (%s file%s, %s)" % (T.mark("done" if not left else "warn"), "relocked" if relock else "locked",
+                                            T.c("error", T.g("locked")), folder, "{:,}".format(len(files)),
+                                            "" if len(files) == 1 else "s", hs(total)))
+    if left:
+        print(T.c("warn", "  %d item%s could not be deleted (in use?): %s - %s. They are safe in the locked file;"
+                          " delete them yourself." % (len(left), "" if len(left) == 1 else "s", left[0][0], left[0][1])))
+    return {"files": len(files), "bytes": total, "hint": hint, "out": out, "left": left}
 
 
 def lock_refusal(folder):
@@ -7353,22 +7756,51 @@ def lock_refusal(folder):
     return None
 
 
-def unlock_into(folder, unsealed):
-    """Move what unseal put in `unsealed` (inside folder) up into folder. Returns how many arrived renamed."""
-    renamed = 0
-    for name in sorted(os.listdir(lp(unsealed))):
-        target = os.path.join(folder, name)
-        if os.path.lexists(lp(target)):
-            target = unique_path(folder, name)
-            renamed += 1
-        os.rename(lp(os.path.join(unsealed, name)), lp(target))
-    os.rmdir(lp(unsealed))
+BUSY_ERRS = (5, 32, 33)                       # access denied, sharing violation, lock violation (Windows)
+
+
+def _patient(fn, *args):
+    """1.18.1: run a rename / rmdir, waiting up to ~6 s while Windows has the item busy (Explorer making
+    thumbnails, the indexer or antivirus reading files that were just written)."""
+    delay = 0.05
+    for i in range(12):
+        try:
+            return fn(*args)
+        except OSError as ex:
+            busy = isinstance(ex, PermissionError) or getattr(ex, "winerror", None) in BUSY_ERRS
+            if not busy or i == 11:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.8)
+
+
+def unlock_into(folder, partial):
+    """Move what unseal checked into the hidden partial folder (inside folder) up into folder, all or nothing:
+    if one item can't move, the ones already moved go back and the error goes up (the locked file is still there).
+    Returns how many items arrived renamed (something with that name was added while it was locked)."""
+    moved, renamed = [], 0
+    try:
+        for name in sorted(os.listdir(lp(partial))):
+            target = os.path.join(folder, name)
+            if os.path.lexists(lp(target)):
+                target = unique_path(folder, name)
+                renamed += 1
+            _patient(os.rename, lp(os.path.join(partial, name)), lp(target))
+            moved.append((os.path.join(partial, name), target))
+    except OSError:
+        for src, target in reversed(moved):
+            try:
+                _patient(os.rename, lp(target), lp(src))
+            except OSError:
+                pass
+        raise
     return renamed
 
 
 def unlock_flow(folder):
-    """Ask the passphrase, unpack the folder's locked file back into it, remove the .dee and the note.
-    Returns the result dict of unseal, or None. Used by unlock and by the right-click launcher."""
+    """Ask the passphrase, unpack the folder's locked file back into it - the same files, sub-folders, dates and
+    attributes - then remove the .dee and the note. Nothing else is left: no _unsealed folder, no partial folder.
+    Returns the result dict of unseal, or None. Used by unlock, lock remove and the right-click window."""
     dee = lock_file(folder)
     if not dee:
         print("%s is not locked by dsize - nothing to unlock." % folder)
@@ -7376,15 +7808,23 @@ def unlock_flow(folder):
     hint = lock_hint(folder)
     if hint:
         print("Hint: %s" % hint)
-    res = unseal_flow(dee, folder, mode="unlock")
+    if hint == "(no hint)":
+        hint = ""
+    res = unseal_flow(dee, folder, mode="unlock", keep_hidden=True)
     if not res or not res.get("dest"):
         return None
+    partial = res["dest"]
     try:
-        res["renamed_up"] = unlock_into(folder, res["dest"])
+        res["renamed_up"] = unlock_into(folder, partial)
     except OSError as ex:
-        print("%s The files were unpacked into %s but could not all be moved up into the folder: %s. The locked"
-              " file was kept." % (T.mark("warn"), res["dest"], ex))
+        remove_path(partial)
+        print("%s Windows kept an item busy, so nothing was unlocked: %s. The folder is still locked, exactly as"
+              " before - close Explorer windows or programs showing it and try again." % (T.mark("warn"), ex))
         return None
+    try:
+        _patient(os.rmdir, lp(partial))
+    except OSError:
+        remove_path(partial)                    # empty by now; hidden either way
     left = remove_path(dee)
     for extra in (LOCK_TXT,):
         try:
@@ -7401,27 +7841,131 @@ def unlock_flow(folder):
         print("  %s" % T.c("warn", "The locked file could not be removed (%s) - delete %s yourself." % (left, LOCK_NAME)))
     log_action("unlock", res["bytes"], folder, "ok")
     hist_add("unlock", folder, "", "folder", res["bytes"])
+    e = lock_log_find(folder)
+    lock_log_note(folder, "unlocked", hint=hint if hint is not None else (e or {}).get("hint"),
+                  files=n, bytes=res["bytes"])
     return res
 
 
-def cli_unlock(folder):
-    """'Unlock with dsize' (right-click on a folder): unlock it here, show it, wait for Enter."""
+def lock_leftovers(folder):
+    """1.18.1: folders an earlier unlock left behind (1.17 'LOCKED by dsize_unsealed', a '.dee-partial-...'),
+    each compared file by file with the folder itself. [(path, files, same, differ[], bytes)]"""
+    out = []
+    try:
+        names = os.listdir(lp(folder))
+    except OSError:
+        return out
+    for name in sorted(names):
+        lo = os.path.join(folder, name)
+        if not LOCK_LEFTOVER.match(name) or not os.path.isdir(lp(lo)) or is_link(lo):
+            continue
+        files = same = size = 0
+        differ = []
+        for d, dirs, fs in os.walk(lp(lo)):
+            dirs[:] = [x for x in dirs if not is_link(os.path.join(d, x))]
+            rel = os.path.relpath(d, lp(lo))
+            for x in fs:
+                files += 1
+                a = os.path.join(d, x)
+                b = os.path.join(folder, x) if rel == "." else os.path.join(folder, rel, x)
+                try:
+                    sa = os.stat(a).st_size
+                    size += sa
+                    if os.path.isfile(lp(b)) and os.stat(lp(b)).st_size == sa and \
+                            full_hash(disp(a)) == full_hash(b):
+                        same += 1
+                        continue
+                except OSError:
+                    pass
+                differ.append(disp(a))
+        out.append((lo, files, same, differ, size))
+    return out
+
+
+def lock_tidy(folder, ask=True):
+    """Show leftovers in folder and, after y, send the ones that only hold copies of the folder's own files to
+    the Recycle Bin (undo brings them back). Anything that differs stays. Returns how many went."""
+    los = lock_leftovers(folder)
+    if not los:
+        return 0
+    gone = [x for x in los if x[1] == x[2]]
+    print("%s %d folder%s left over by an earlier unlock in %s:" % (T.mark("warn"), len(los), "" if len(los) == 1 else "s",
+                                                                    folder))
+    for lo, files, same, differ, size in los:
+        print("  %s  %s file%s, %s  %s" % (os.path.basename(lo), T.count(files), "" if files == 1 else "s",
+                                           T.size(hs(size), 0),
+                                           T.c("ok", "all exact copies of the files in the folder") if files == same
+                                           else T.c("warn", "%d differ%s from the folder's own (kept): %s" % (
+                                               len(differ), "s" if len(differ) == 1 else "", differ[0]))))
+    if not gone:
+        print(T.hint("  Nothing was changed: look inside, keep what you need, delete the rest."))
+        return 0
+    if ask:
+        try:
+            ans = input("Send the %d leftover folder%s of copies to the Recycle Bin? [y/N] " % (
+                len(gone), "" if len(gone) == 1 else "s"))
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip().lower() not in ("y", "yes"):
+            print("Nothing was changed.")
+            return 0
+    n = 0
+    for lo, files, same, differ, size in gone:
+        err = recycle(lo) if IS_WIN else remove_path(lo)
+        if err:
+            print("  %sFAILED%s %s - %s" % (C["r"], C["x"], lo, err))
+            continue
+        n += 1
+        log_action("recycle" if IS_WIN else "delete-permanent", size, lo, "lock leftover")
+        hist_add("recycle" if IS_WIN else "perma", lo, "", "folder", size)
+    print("%s %d leftover folder%s removed%s." % (T.mark("done"), n, "" if n == 1 else "s",
+                                                  " (Recycle Bin; undo brings them back)" if IS_WIN else ""))
+    return n
+
+
+def _cli_window(title, folder):
     folder = os.path.abspath(folder.strip().strip('"'))
     if folder.lower().endswith(".dee") and os.path.isfile(lp(folder)):
         folder = os.path.dirname(folder)
-    hist_begin("unlock %s" % folder)
-    print("dsize %s %s unlock" % (VERSION, T.g("dot")))
-    if not os.path.isdir(lp(folder)):
-        print("%s is not there." % folder)
-    elif not lock_file(folder):
-        print("Not locked: %s is not a folder locked by dsize." % folder)
-    else:
-        if unlock_flow(folder):
-            launch(folder)
+    hist_begin("%s %s" % (title, folder))
+    print("dsize %s %s %s" % (VERSION, T.g("dot"), title))
+    return folder
+
+
+def _cli_close():
     try:
         input("\nPress Enter to close. ")
     except (EOFError, KeyboardInterrupt):
         pass
+
+
+def cli_unlock(folder):
+    """'Unlock with dsize' (right-click on a locked folder): unlock it here, show it, wait for Enter."""
+    folder = _cli_window("unlock", folder)
+    if not os.path.isdir(lp(folder)):
+        print("%s is not there." % folder)
+    elif not lock_file(folder):
+        print("Not locked: %s is not a folder locked by dsize." % folder)
+        lock_menu_refresh()                     # the entry was out of date: put it right
+    else:
+        if unlock_flow(folder):
+            lock_tidy(folder)
+            launch(folder)
+    _cli_close()
+
+
+def cli_relock(folder):
+    """'Relock with dsize' (right-click on a folder that was unlocked): the full lock screen, typed LOCK n FILES,
+    a new passphrase twice (never saved), the old hint offered."""
+    folder = _cli_window("relock", folder)
+    if not os.path.isdir(lp(folder)):
+        print("%s is not there." % folder)
+    elif lock_file(folder):
+        print("Already locked: %s." % folder)
+        lock_menu_refresh()
+    else:
+        lock_flow(folder, relock=True)
+    _cli_close()
 
 
 # ---------- interactive browser ----------
@@ -10233,6 +10777,65 @@ class TidyMixin(object):
         self.set_prompt()
 
     # --- tweak: dates and attributes ---
+    def do_props(self, arg):
+        r"""props <#s|all|mem ...|last|review ...>   look at the dates and attributes of items, nothing is changed:
+                 Modified (what Explorer's Date modified shows), Created, Taken (a photo's or video's own date,
+                 from inside the file), read-only and hidden (on in colour, off dimmed).
+                 The numbers stay those of the list you picked from, so  tweak  uses them as they are:
+                 props 1-5   then   tweak 1-5 date from taken | tweak 2 readonly off | tweak 3 hidden on
+                 A taken date in the warning colour differs from the modified date by more than a minute."""
+        a = arg.strip()
+        if not a:
+            print(T.hint("Use:  props <#s|all|mem>   e.g.  ls files  then  props all  (then  tweak  to change)"))
+            return
+        desc_before = self.last_rows[0]
+        try:
+            rows = self._pick(a, "props")
+        except ValueError as ex:
+            print("%s." % str(ex).capitalize())
+            return
+        if not rows:
+            return
+        plain = not self.pick_mem and self.pick_desc == desc_before and a.lower() not in ("last",) and \
+            self._rv_word(a) is None
+        nums = [i + 1 for i in parse_sel(a, len(self.last_rows[1]))] if plain else list(range(1, len(rows) + 1))
+        if not plain:
+            self.remember("props %s" % self.pick_desc, list(rows))
+        fdt = lambda t: fd(t, "-") + (" %s" % time.strftime("%H:%M", time.localtime(t)) if t else "      ")
+        print("%sProperties of %d item%s%s  %s" % (C["b"], len(rows), "" if len(rows) == 1 else "s", C["x"],
+                                                   T.c("meta", "(%s)" % self.pick_desc)))
+        print(T.c("meta", "    #  Modified          Created           Taken             Read-only  Hidden  Name"))
+        onoff = lambda v: T.c("warn", "on ") if v else T.c("meta", "off")
+        differ = 0
+        for n, (t, sz, mt, p) in zip(nums[:self._cap(300)], rows[:self._cap(300)]):
+            p = p.rstrip("\\/")
+            try:
+                st = os.lstat(lp(p))
+                at = get_attrs(p)
+            except OSError:
+                print("  %s  %s  %s" % (T.num(n), T.c("error", "! no longer there"), p))
+                continue
+            taken = None
+            if t == "file" and os.path.splitext(p)[1].lower() in MEDIA_EXT:
+                taken = taken_time(self._meta_for(p).get("date_taken"))
+            tk = T.date(fdt(taken)) if taken else T.c("meta", "-".ljust(16))
+            if taken and abs(taken - st.st_mtime) > 60:
+                tk = T.c("warn", fdt(taken))
+                differ += 1
+            birth = item_birth(st)
+            name = os.path.basename(p) + (os.sep if t == "folder" else "")
+            print("  %s  %s  %s  %s  %s        %s     %s" % (
+                self._rn(n, p), T.date(fdt(st.st_mtime)), T.date(fdt(birth)) if birth else T.c("meta", "-".ljust(16)),
+                tk, onoff(at["ro"]), onoff(at["hidden"]), name))
+        if len(rows) > 300 and not self._limit:
+            print(T.c("meta", "  ... and %d more (props <#s> for the rest)" % (len(rows) - 300)))
+        self._meta_save()
+        if differ:
+            print(T.hint("  %d taken date%s differ%s from modified:  tweak <#s> date from taken  sets modified to it"
+                         % (differ, "" if differ == 1 else "s", "s" if differ == 1 else "")))
+        print(T.hint("Change:  tweak <#s> date from taken|from name|2024-06-01 | tweak <#s> readonly on|off"
+                     " | tweak <#s> hidden on|off   (help props)"))
+
     def do_tweak(self, arg):
         r"""tweak <#s|all|mem ...> date from name | date from taken | date 2024-06-01 [14:30]   set the modified date
                  tweak <#s> readonly on|off | hidden on|off    the Windows attributes
@@ -10479,11 +11082,26 @@ class TidyMixin(object):
     def do_lock(self, arg):
         r"""lock <#|folder|here>      lock a folder with a passphrase: it keeps its name, but everything inside is
                                    sealed into one file (LOCKED by dsize.dee) next to HOW TO UNLOCK.txt (your hint)
-                 unlock <#|folder|here>    put everything back (asks the passphrase)
-                 lock register | lock unregister   "Unlock with dsize" on the right-click menu of every folder
-                                   (your Windows account only, no admin; on a folder that isn't locked it says so)
+                 unlock <#|folder|here>    put everything back (asks the passphrase): the same files, sub-folders,
+                                   dates (modified and created) and read-only / hidden, nothing left over
+                 relock <#|folder|here>    lock a folder from the lock log again (new passphrase, old hint offered)
+                 lock list   (or  locks)   every folder locked with dsize on this PC: path, date, hint, locked or
+                                   unlocked now. The passphrase is never saved anywhere.
+                 lock remove <#|folder>    take the lock away for good: a locked folder is unlocked (passphrase)
+                                   and leaves the log; an unlocked one just leaves the log (no Relock entry)
+                 lock tidy <#|folder|here> folders an older unlock left behind (LOCKED by dsize_unsealed): files that
+                                   are exact copies go to the Recycle Bin after y; anything different stays
+                 lock register | lock unregister   right-click entries for your Windows account (no admin):
+                                   "Unlock with dsize" shows only on folders that are locked now and "Relock with
+                                   dsize" only on folders from the log that are unlocked (Windows 11: Show more
+                                   options). Windows can't see inside a folder, so dsize gives Explorer the exact
+                                   list from the lock log and updates it after every lock, unlock and remove. A
+                                   locked folder that came from another PC isn't in the list: use  unlock  in dsize.
                  How it works: the .dee is written and read back in full first; only then are the originals deleted
-                 PERMANENTLY (the Recycle Bin would keep readable copies), after you type LOCK n FILES.
+                 PERMANENTLY (the Recycle Bin would keep readable copies), after you type LOCK n FILES. Unlock
+                 unpacks into a hidden folder, checks every file, then moves everything into place in one go; if
+                 Windows keeps an item busy (Explorer thumbnails, antivirus) dsize waits a few seconds, and if it
+                 stays busy everything goes back and the folder stays locked as it was.
                  Honest limits: a lost passphrase means the files are gone (no recovery, not even by dsize); the hint
                  is readable by anyone, so it must not give the passphrase away; on an SSD the deleted originals may
                  stay recoverable with special tools until the space is reused. It needs free space for one extra
@@ -10491,148 +11109,149 @@ class TidyMixin(object):
                  in use are refused."""
         a = arg.strip()
         low = a.lower()
+        word, _, rest = a.partition(" ")
+        wl = word.lower()
         if low in ("register", "unregister"):
             if not IS_WIN:
-                print("The right-click entry is for Windows.")
+                print("The right-click entries are for Windows.")
                 return
             err = lock_register(low == "register")
             if err:
                 print("%s Could not change it: %s" % (T.mark("warn"), err))
             elif low == "register":
                 save_setting("lock_offer", None)
-                print("%s Right-click any folder: Unlock with dsize (your Windows account only)." % T.mark("done"))
+                print("%s Right-click a locked folder: Unlock with dsize; an unlocked one from  lock list: Relock with"
+                      " dsize. Other folders show neither." % T.mark("done"))
                 print(T.c("meta", "  Runs: %s" % lock_open_command()))
             else:
-                print("%s Unlock with dsize removed from the right-click menu." % T.mark("done"))
+                print("%s Unlock / Relock with dsize removed from the right-click menu." % T.mark("done"))
+            return
+        if wl in ("list", "log", "ls"):
+            return self.do_locks(rest)
+        if wl in ("remove", "forget", "drop"):
+            return self._lock_remove(rest)
+        if wl in ("tidy", "clean", "leftovers"):
+            folder = self._folder_arg(rest)
+            if folder and not lock_tidy(folder) and not lock_leftovers(folder):
+                print("%s No leftovers in %s." % (T.mark("done"), folder))
+            if folder:
+                self._recount(folder)
             return
         if not a:
-            print(T.hint("Use:  lock <#|folder|here> | unlock <#|folder|here> | lock register   (help lock)"))
+            print(T.hint("Use:  lock <#|folder|here> | unlock <#|folder> | relock <#|folder> | lock list"
+                         " | lock remove <#|folder> | lock register   (help lock)"))
+            n = len(lock_log_load())
+            print("Lock log: %s folder%s (lock list)" % (T.count(n), "" if n == 1 else "s"))
             if IS_WIN:
-                print("Right-click Unlock with dsize: %s" % ("on (lock unregister removes it)" if lock_registered() else
-                                                           "off (lock register)"))
+                print("Right-click entries: %s" % ("on (lock unregister removes them)" if lock_registered() else
+                                                   "off (lock register)"))
             return
         folder = self._folder_arg(a)
         if folder is None:
             return
-        why = lock_refusal(folder)
-        if why:
-            print("Refusing to lock %s: %s." % (folder, why))
+        self._lock_run(folder, relock=False)
+
+    def _lock_run(self, folder, relock):
+        res = lock_flow(folder, relock=relock)
+        if not res:
             return
-        kids = []
-        for e in sorted(os.listdir(lp(folder)), key=str.lower):
-            fp = os.path.join(folder, e)
-            if is_link(fp):
-                print("Refusing: %s holds a link (%s) - links can't be sealed. Move or remove it first." % (folder, e))
-                return
-            kids.append(("folder" if os.path.isdir(lp(fp)) else "file", fp))
-        if not kids:
-            print("%s is empty - nothing to lock." % folder)
-            return
-        entries, links, unread = seal_plan(kids)
-        if links:
-            print("Refusing: %s holds %d link%s inside - links can't be sealed." % (folder, links, "" if links == 1 else "s"))
-            return
-        if unread:
-            print("Refusing: %d item%s can't be read (first: %s - %s)." % (len(unread), "" if len(unread) == 1 else "s",
-                                                                          unread[0][0], unread[0][1]))
-            return
-        files = [e for e in entries if not e[2]]
-        total = sum(e[3] for e in files)
-        if IS_WIN:
-            busy = find_users([e[1] for e in files][:2000])
-            if busy:
-                print("Refusing: %s %s files in this folder open - close %s first (whouses here shows them)."
-                      % (", ".join(sorted(set(u["name"] for u in busy))[:3]), "has" if len(busy) == 1 else "have",
-                         "it" if len(busy) == 1 else "them"))
-                return
-        free = free_space(folder)
-        need = total * 1.01 + len(files) * 2048 + (1 << 20)
-        if free is not None and need > free:
-            print("%s Not enough free space: locking needs room for one extra copy, up to %s, and %s is free."
-                  % (T.mark("warn"), hs(need), hs(free)))
-            return
-        fs = (fs_name(folder) or "").upper()
-        if fs.startswith("FAT") and total > FAT_MAX:
-            print("%s %s is on a %s drive, which can't hold one file over 4 GB." % (T.mark("warn"), folder, fs))
-            return
-        print("%sLock %s%s" % (C["danger"], folder, C["x"]))
-        print("  %s file%s in %s folder%s, %s  %s" % (
-            T.count(len(files)), "" if len(files) == 1 else "s", T.count(sum(1 for e in entries if e[2])),
-            "" if sum(1 for e in entries if e[2]) == 1 else "s", T.size(hs(total), 0),
-            T.c("meta", "(about %s)" % hms(total * 2 / 80e6)) if total > 4 * 1024 ** 3 else ""))
-        print("  The folder keeps its name. Inside, only %s and %s stay." % (LOCK_NAME, LOCK_TXT))
-        print(T.c("warn", "  ! The originals are deleted PERMANENTLY once the locked file checks out."))
-        print(T.c("warn", "  ! There is NO recovery without the passphrase."))
-        print(T.c("meta", "  (help lock: SSDs, hints, limits)"))
-        phrase = "LOCK %d FILES" % len(files)
-        try:
-            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
-        except (EOFError, KeyboardInterrupt):
-            ans = ""
-        if ans.strip() != phrase:
-            print("Cancelled - nothing was changed.")
-            return
-        pw = self._new_passphrase()
-        if pw is None:
-            return
-        try:
-            hint = input("Hint for HOW TO UNLOCK.txt (anyone can read it; Enter for none): ").strip()
-        except (EOFError, KeyboardInterrupt):
-            hint = ""
-        if hint and (pw.lower() in hint.lower() or hint.lower() == pw.lower()):
-            print("The hint contains the passphrase - left out.")
-            hint = ""
-        out = os.path.join(folder, LOCK_NAME)
-        packed = mostly_packed(entries)
-        job = Stamp("lock", total)
-        job.start()
-        try:
-            shas = seal_write(out, entries, pw, compress=not packed, on_bytes=job.add,
-                              on_file=lambda n: job.item(n.split("/")[-1]))
-            size = os.path.getsize(lp(out))
-            job.phase("check", size)
-            job.item(LOCK_NAME)
-            problem = seal_check(out, pw, shas, on_bytes=job.add)
-        except KeyboardInterrupt:
-            job.close()
-            print("\n(cancelled - the half-written locked file was removed; nothing else changed)")
-            return
-        except (OSError, DeeError) as ex:
-            job.close()
-            print("%s Locking failed: %s. Nothing was deleted." % (T.mark("error"), ex))
-            log_action("lock", total, folder, "FAILED: %s" % ex)
-            return
-        job.close()
-        if problem:
-            _drop_copy(out)
-            print("%s The locked file did not check out (%s). It was removed; nothing was deleted." % (T.mark("error"),
-                                                                                                     problem))
-            log_action("lock", total, folder, "check failed: %s" % problem)
-            return
-        left = []
-        for t, p in kids:
-            err = remove_path(p)
-            if err:
-                left.append((p, err))
-        try:
-            with open(lp(os.path.join(folder, LOCK_TXT)), "w", encoding="utf-8", newline="") as f:
-                f.write(lock_text(folder, hint))
-        except OSError as ex:
-            print("  %s" % T.c("warn", "%s could not be written: %s" % (LOCK_TXT, ex)))
-        log_action("lock", total, folder, "ok -> %s" % out)
-        hist_add("lock", folder, out, "folder", total)
         self._recount(folder)
-        print("%s locked %s %s (%s file%s, %s)" % (T.mark("done" if not left else "warn"), T.c("error", T.g("locked")),
-                                                   folder, "{:,}".format(len(files)), "" if len(files) == 1 else "s",
-                                                   hs(total)))
-        if left:
-            print(T.c("warn", "  %d item%s could not be deleted (in use?): %s - %s. They are safe in the locked file;"
-                              " delete them yourself." % (len(left), "" if len(left) == 1 else "s", left[0][0], left[0][1])))
         print(T.hint("Open it again:  unlock \"%s\"%s" % (folder, "   or right-click the folder: Unlock with dsize"
-                                                             if IS_WIN else "")))
+                                                             if IS_WIN and lock_registered() else "")))
         self.last_rows = (None, [])
         self.last_list = []
         self._offer_lock_register()
+
+    def do_relock(self, arg):
+        """relock <#|folder|here>   lock a folder from  lock list  again: LOCK n FILES, a new passphrase (never
+                 saved), the old hint offered (help lock)"""
+        a = arg.strip()
+        if not a:
+            print(T.hint("Use:  relock <#|folder|here>   e.g.  lock list  then  relock 2"))
+            return
+        folder = self._folder_arg(a)
+        if folder is None:
+            return
+        if lock_file(folder):
+            print("Already locked: %s." % folder)
+            return
+        if not lock_log_find(folder):
+            print("%s isn't in the lock log - use  lock \"%s\"  to lock it." % (folder, folder))
+            return
+        self._lock_run(folder, relock=True)
+
+    def do_locks(self, arg):
+        """locks   (same as  lock list)  every folder locked with dsize on this PC, numbered (help lock)"""
+        items = lock_log_load()
+        if not items:
+            print("The lock log is empty: no folder has been locked with dsize %s on this PC." % VERSION)
+            print(T.hint("lock <#|folder>  locks one"))
+            return
+        rows = []
+        print("%sLock log: %d folder%s%s" % (C["b"], len(items), "" if len(items) == 1 else "s", C["x"]))
+        print(T.c("meta", "    #  Status       Since       Files       Size  Hint / Folder"))
+        for i, e in enumerate(items, 1):
+            st = lock_state(e)
+            when = e.get(st) or e.get("locked") or e.get("unlocked")
+            mark = {"locked": T.c("error", "%s locked  " % T.g("locked")),
+                    "unlocked": T.c("ok", "%s unlocked" % T.g("unlocked")),
+                    "missing": T.c("meta", "? not found")}[st]
+            print("  %s  %s  %s  %s  %s  %s" % (T.num(i), mark, T.date(fd(when, "-"), 10),
+                                                T.count(int(e.get("files") or 0), 6),
+                                                T.size(hs(int(e.get("bytes") or 0)), 9),
+                                                T.c("meta", "hint: %s" % (e.get("hint") or "(none)"))))
+            print("        %s" % e["path"])
+            rows.append(("folder", int(e.get("bytes") or 0), when, e["path"]))
+        self.remember("lock list", rows)
+        print(T.hint("Next:  unlock <#>  |  relock <#>  |  lock remove <#>  |  cd <#>"))
+
+    def _lock_target(self, a):
+        """A lock-log folder by number (from lock list) or path; a folder that isn't there is fine here."""
+        t = a.strip().strip('"')
+        desc, rows = self.last_rows
+        if t.isdigit() and desc == "lock list" and 1 <= int(t) <= len(rows):
+            return rows[int(t) - 1][3]
+        if t.isdigit() or not t:
+            return self._folder_arg(t) if t else None
+        return norm_root(t if os.path.isabs(t) or t[1:2] == ":" else os.path.join(self.cur.path(), t))
+
+    def _lock_remove(self, a):
+        if not a.strip():
+            print(T.hint("Use:  lock remove <#|folder>   e.g.  lock list  then  lock remove 2"))
+            return
+        folder = self._lock_target(a)
+        if folder is None:
+            return
+        e = lock_log_find(folder)
+        st = lock_state(folder)
+        if st == "locked":
+            print("%sRemove the lock from %s for good%s" % (C["danger"], folder, C["x"]))
+            print("  Its files come back as they were (passphrase), and it leaves the lock log: no Relock entry.")
+            res = unlock_flow(folder)
+            if not res:
+                return
+            lock_log_drop(folder)
+            lock_tidy(folder)
+            self._recount(folder)
+            self.last_rows = (None, [])
+            print("%s Lock removed: %s is a normal folder again and no longer in  lock list." % (T.mark("done"), folder))
+            return
+        if e is None:
+            print("%s is not locked and isn't in the lock log - nothing to remove." % folder)
+            return
+        try:
+            ans = input("%s is %s. Take it off the lock log (no Relock entry)? [y/N] " % (
+                folder, "not locked now" if st == "unlocked" else "not found (drive out, moved or deleted)"))
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip().lower() not in ("y", "yes"):
+            print("Nothing was changed.")
+            return
+        lock_log_drop(folder)
+        if st == "unlocked":
+            lock_tidy(folder)
+        self.last_rows = (None, [])
+        print("%s Removed from the lock log: %s" % (T.mark("done"), folder))
 
     def _recount(self, folder):
         """lock / unlock changed everything inside folder: measure it again and fix the totals above it."""
@@ -10669,14 +11288,14 @@ class TidyMixin(object):
         if not IS_WIN or lock_registered() or load_settings().get("lock_offer") == "no":
             return
         try:
-            ans = input("Add 'Unlock with dsize' to the right-click menu of folders? (your Windows account only)"
-                        " [y/N] ")
+            ans = input("Add 'Unlock with dsize' / 'Relock with dsize' to the right-click menu of your locked folders?"
+                        " (your Windows account only) [y/N] ")
         except (EOFError, KeyboardInterrupt):
             ans = ""
         if ans.strip().lower() in ("y", "yes"):
             err = lock_register(True)
-            print("  %s" % ("Done: right-click a locked folder, Unlock with dsize." if not err else
-                            "Could not add it: %s" % err))
+            print("  %s" % ("Done: right-click this folder, Unlock with dsize. Other folders don't show it." if not err
+                            else "Could not add it: %s" % err))
         else:
             save_setting("lock_offer", "no")
             print("  " + T.hint("Not asked again. Later:  lock register"))
@@ -10687,19 +11306,25 @@ class TidyMixin(object):
         if not a:
             print(T.hint("Use:  unlock <#|folder|here>   e.g.  unlock 3   (numbers from the last list)"))
             return
-        folder = self._folder_arg(a)
+        folder = self._lock_target(a) if a.isdigit() else self._folder_arg(a)
         if folder is None:
+            return
+        if not os.path.isdir(lp(folder)):
+            print("%s is not there (drive out, moved or deleted?)." % folder)
             return
         if not lock_file(folder):
             print("Not locked: %s has no %s." % (folder, LOCK_NAME))
+            lock_tidy(folder)
             return
         res = unlock_flow(folder)
         if not res:
             return
+        lock_tidy(folder)
         self._recount(folder)
         self.last_rows = (None, [])
         self.last_list = []
-        print(T.hint("ls  shows it | lock \"%s\"  locks it again" % folder))
+        print(T.hint("ls  shows it | relock \"%s\"  locks it again | lock remove \"%s\"  takes it off the log"
+                     % (folder, folder)))
 
     # --- longpaths ---
     def do_longpaths(self, arg):
@@ -11481,7 +12106,8 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
                     "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
                     "sort", "lookup", "whouses", "whouse", "whousing", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
-                    "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames", "import")
+                    "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames", "import",
+                    "relock", "props")
 
     def _cap(self, n):
         """A command's own row count, or all rows while a limit is in force (the limit then picks them)."""
@@ -13967,6 +14593,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                   % (T.mark("error"), ex))
             log_action("seal", total, out, "FAILED: %s" % ex)
             return
+        if not problem:
+            job.finish()
         job.close()
         if problem:
             print("%s The new .dee did not check out (%s). It was removed; the originals are untouched. The disk"
@@ -13992,28 +14620,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             self.do_delete("all" if IS_WIN else "all --permanent")
 
     def _new_passphrase(self):
-        print("Choose a passphrase: 10 or more characters; 4 or more random words are best. It is hidden while you"
-              " type and never saved.")
-        for _ in range(3):
-            try:
-                a = ask_secret("Passphrase: ")
-                if not a:
-                    print("Cancelled - nothing was sealed.")
-                    return None
-                why = pass_problem(a)
-                if why:
-                    print("  %s" % why)
-                    continue
-                b = ask_secret("Same again: ")
-            except (EOFError, KeyboardInterrupt):
-                print("\nCancelled - nothing was sealed.")
-                return None
-            if a != b and unicodedata.normalize("NFC", a) != unicodedata.normalize("NFC", b):
-                print("  The two do not match. Try again.")
-                continue
-            return a
-        print("Cancelled - nothing was sealed.")
-        return None
+        return new_passphrase("sealed")
 
     def _offer_dee_register(self):
         if not IS_WIN or dee_registered() or load_settings().get("dee_offer") == "no":
@@ -19562,9 +20169,12 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               " | rename all \"{date} {name}\" | number | upper/lower/title | ext lower | tidy   (help rename)" % (C["b"], C["x"]))
         print("          undo [#] (take back the last file operation) | history [all|#] | tweak <#s> date from name|taken"
               " | tweak <#s> readonly on|off | hidden on|off")
+        print("          props <#s|all|mem> (modified, created and photo taken dates, read-only, hidden: look before tweak)")
         print("          longpaths [here|#|folder] (paths over 260 characters, names other programs trip on)")
-        print("%sLock    %s  lock <#|folder|here> | unlock <#|folder|here> | lock register (right-click: Unlock with dsize)"
-              "   (help lock)" % (C["b"], C["x"]))
+        print("%sLock    %s  lock <#|folder|here> | unlock <#|folder|here> | relock <#|folder> | lock list (or locks)"
+              " | lock remove <#|folder> | lock tidy <folder>" % (C["b"], C["x"]))
+        print("          lock register | lock unregister (right-click Unlock / Relock with dsize, only on your locked"
+              " folders)   (help lock)")
         print("%sRestore %s  safepoint [note] (Windows restore point, admin) | safepoint list | safepoint auto on|off (off by"
               " default) | safepoint open | safepoint settings   (help safepoint)" % (C["b"], C["x"]))
         print("%sBin     %s  bin [C:] [words] [n|all] | bin restore <#s|all> [to <folder>] | bin delete <#s> | bin flush [C:]"
@@ -19606,7 +20216,9 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sChange  %s  copy <#s> <folder> | move <#s> <folder> | cut <#s> / paste | delete <#s> | perma <#s> | restore" % (b, x))
         print("          last  (what the last copy/move put where) | move last <folder>  (finish a move)")
         print("          rename <#s> <new name|rules> | mkdir <name> | undo  (the last file operation) | history")
-        print("%sLock    %s  lock <#|folder> | unlock <#|folder>   (passphrase; help lock) | safepoint  (restore point)" % (b, x))
+        print("          props <#s|all>  (dates, read-only, hidden) | tweak <#s> ...  (change them)")
+        print("%sLock    %s  lock <#|folder> | unlock <#|folder> | relock <#> | lock list   (passphrase; help lock)"
+              " | safepoint  (restore point)" % (b, x))
         print("%sReports %s  export html (web page with a treemap) | export tree (whole tree, tick boxes) | import marks"
               " | snap save <name> | compare <name>" % (b, x))
         print("%sSeal    %s  seal <#s|mem> to <file> | unseal <file>   (passphrase lock) | hunt <name>" % (b, x))
@@ -20422,6 +21034,8 @@ def main():
                     help="with --hunt: a visible 5-second countdown instead of pressing Enter (any key cancels)")
     ap.add_argument("--unseal", metavar="FILE.dee", help="open a sealed .dee file (what a double-click runs)")
     ap.add_argument("--unlock", metavar="FOLDER", help="unlock a folder locked by dsize (what 'Unlock with dsize' runs)")
+    ap.add_argument("--relock", metavar="FOLDER", help="lock an unlocked folder from the lock log again (what 'Relock"
+                    " with dsize' runs)")
     look.add_argument("--theme-test", action="store_true", help="show colours, glyphs and every Dee state, then exit")
     # DSIZE_OPTIONS keeps look-and-feel flags for double-click starts, e.g.  setx DSIZE_OPTIONS "--plain"
     extra = os.environ.get("DSIZE_OPTIONS", "").split()
@@ -20456,6 +21070,9 @@ def main():
     if a.unlock:
         cli_unlock(a.unlock)
         return
+    if a.relock:
+        cli_relock(a.relock)
+        return
     if a.hunt is not None:
         T.splash = True
         T.show_splash()                  # Hunter always shows the splash, its plan and its report (spec 11)
@@ -20468,6 +21085,8 @@ def main():
         return
 
     sys.setrecursionlimit(10000)
+    if IS_WIN and lock_registered():
+        lock_menu_refresh()             # 1.18.1: the 1.17 entry showed on every folder; now only on locked ones
     T.show_splash()
     if IS_WIN:
         try:
