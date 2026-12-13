@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.17"
+VERSION = "1.18"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -279,7 +279,7 @@ for _fam, _words in (
         ("clean", "scour inactive empty dupes similar longpaths"),
         ("change", "delete perma move restore mkdir md rename ren renames collect bridge unbridge keep close end hunt seal"
                    " unseal copy cut paste undo tweak lock unlock"),
-        ("tools", "match print ticked export hash diskinfo bench threads whouses whouse whousing snap compare"
+        ("tools", "match print ticked import export hash diskinfo bench threads whouses whouse whousing snap compare"
                   " rate review history safepoint"),
         ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout")):
     for _w in _words.split():
@@ -294,7 +294,7 @@ HINT_SWITCHES = set((
     " drive by path go folder where adv advanced label source date year day ext reset html csv list info register"
     " unregister remove new edit run prev auto perma fix missing forget everywhere folders profile"
     " dry replace regex prefix suffix number upper lower title tidy readonly hidden taken from step front open"
-    " settings none").split())
+    " settings none marks changed").split())
 CHANGE_WORDS = set("move delete perma paste copy clean restore flush purge keep".split())     # these make a mem/dupes phrase 'change'
 HINT_STARTERS = set("| or then next: use: now: try: e.g. e.g.: type with also basket: example: examples:".split())
 
@@ -4421,17 +4421,17 @@ window.addEventListener('resize',draw);draw();
 """
 
 
-def html_page(title, heading, sub, body, script=""):
+def html_page(title, heading, sub, body, script="", extra_css=""):
     """One self-contained page (inline CSS and script, no internet needed) in dsize's look."""
     dee = "(&#9685;&#8255;&#9685;)&#10003;"
     return ("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            "<meta name=\"generator\" content=\"dsize %s\"><title>%s</title><style>%s</style></head><body>"
+            "<meta name=\"generator\" content=\"dsize %s\"><title>%s</title><style>%s%s</style></head><body>"
             "<header><div><div class=\"logo\">DSIZE</div><div class=\"tag\">disk space auditor &middot; v%s &middot; "
             "Chokepoint Labs</div></div><div class=\"dee\" aria-hidden=\"true\">%s</div></header><main>"
             "<h1>%s</h1><div class=\"sub\">%s</div>%s</main>"
             "<footer>made with dsize %s &middot; Chokepoint Labs &middot; %s</footer>%s</body></html>\n"
-            % (_esc(VERSION), _esc(title), REPORT_CSS, _esc(VERSION), dee, _esc(heading), sub, body, _esc(VERSION),
+            % (_esc(VERSION), _esc(title), REPORT_CSS, extra_css, _esc(VERSION), dee, _esc(heading), sub, body, _esc(VERSION),
                _esc(time.strftime("%Y-%m-%d %H:%M")), script))
 
 
@@ -4539,6 +4539,455 @@ def scan_report_html(node, sc, big, title=None):
     return html_page(title or "dsize report - %s" % path, "Disk report: %s" % path, sub, "".join(body),
                      "<script>%s</script>" % REPORT_TREEMAP_JS)
 
+
+# --- 1.18: export tree - the whole scan as one collapsible tree page with tick boxes (Chokepoint Labs) ---
+TREE_FILE_CAP = 300000        # files in the page at most; smaller ones fold into "(N smaller files)" per folder
+TREE_FOLDER_CAP = 300000      # folders in the page at most; smaller ones fold the same way
+TREE_MARKS_MAX = 500000       # import marks: items read from one file at most
+TREE_KIND_FOLDER, TREE_KIND_FILE, TREE_KIND_REST = 0, 1, 2
+
+
+def downloads_dir():
+    """The Downloads folder (where browsers save the marks file)."""
+    if IS_WIN:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+                d = os.path.expandvars(winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")[0])
+            if os.path.isdir(d):
+                return d
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Downloads")
+
+
+def tree_entries(node, files=True, min_file=0, file_cap=TREE_FILE_CAP, folder_cap=TREE_FOLDER_CAP, job=None,
+                 ratings=None):
+    """The rows of export tree, parent first: [parent index, name, size, files, date, kind, rating].
+    Folders come from the scan; with files=True each folder's files are listed from the disk now (os.scandir,
+    no file is opened). Files under min_file, and the smallest ones past file_cap, fold into one
+    '(N smaller files)' row per folder; folders past folder_cap fold the same way. Returns (rows, stats)."""
+    stats = {"folders": 0, "files": 0, "folded_files": 0, "folded_folders": 0, "unreadable": 0, "min_file": min_file,
+             "listed": 0}
+    order = []                                  # every folder node, parent first
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        order.append(n)
+        stack.extend(n.children.values())
+    keep_folder = None
+    if len(order) > folder_cap:
+        cut = heapq.nlargest(folder_cap, (n.size for n in order))[-1]
+        keep_folder = cut
+    listed = {}                                 # id(node) -> [(size, mtime, name)] kept for now
+    tally = {}                                  # id(node) -> [files listed, bytes listed]
+    heap = []                                   # the file_cap biggest sizes seen so far
+    if files:
+        if job is not None:
+            job.total = len(order)
+        for i, n in enumerate(order):
+            if keep_folder is not None and n.size < keep_folder and n is not node:
+                continue
+            got, cnt, byt = [], 0, 0
+            try:
+                it = os.scandir(lp(n.path()))
+            except OSError:
+                stats["unreadable"] += 1
+                it = None
+            if it is not None:
+                with it:
+                    while True:
+                        try:
+                            e = next(it)
+                        except StopIteration:
+                            break
+                        except OSError:
+                            stats["unreadable"] += 1
+                            break
+                        try:
+                            if e.is_dir(follow_symlinks=False) or e.is_symlink():
+                                continue
+                            st = e.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        sz = st.st_size
+                        cnt += 1
+                        byt += sz
+                        if sz < min_file:
+                            continue
+                        if len(heap) < file_cap:
+                            heapq.heappush(heap, sz)
+                        elif sz > heap[0]:
+                            heapq.heapreplace(heap, sz)
+                        else:
+                            continue
+                        got.append((sz, st.st_mtime, e.name))
+            stats["listed"] += cnt
+            if got:
+                listed[id(n)] = got
+            tally[id(n)] = (cnt, byt)
+            if job is not None and (i & 63) == 0:
+                job.set(i, n.name)
+    floor = heap[0] if len(heap) >= file_cap else min_file
+    rows = []
+    rated = ratings or {}
+
+    def rate(p):
+        return rated.get(_rv_key(p), 0) if rated else 0
+    work = [(node, -1, node.path())]
+    while work:
+        n, parent, path = work.pop()
+        me = len(rows)
+        rows.append([parent, path if parent < 0 else n.name, n.size, n.files, int(n.newest or 0), TREE_KIND_FOLDER,
+                     rate(path)])
+        stats["folders"] += 1
+        kids = []
+        small_dirs = [0, 0, 0]                    # folders, bytes, files
+        for k in n.children.values():
+            if keep_folder is not None and k.size < keep_folder:
+                small_dirs[0] += 1
+                small_dirs[1] += k.size
+                small_dirs[2] += k.files
+                continue
+            kids.append((k.size, 0, k))
+        fl = [f for f in listed.get(id(n), ()) if f[0] >= floor]
+        for f in fl:
+            kids.append((f[0], 1, f))
+        kids.sort(key=lambda x: x[0], reverse=True)
+        sep = "" if path.endswith(("\\", "/")) else os.sep
+        later = []
+        for sz, isfile, x in kids:
+            if isfile:
+                fp = path + sep + x[2]
+                rows.append([me, x[2], sz, 1, int(x[1] or 0), TREE_KIND_FILE, rate(fp)])
+                stats["files"] += 1
+            else:
+                later.append(x)
+        cnt, byt = tally.get(id(n), (0, 0))
+        nf, nb = cnt - len(fl), byt - sum(f[0] for f in fl)
+        if files and nf > 0 or small_dirs[0]:
+            bits = []
+            if small_dirs[0]:
+                bits.append("%s smaller folder%s" % ("{:,}".format(small_dirs[0]), "" if small_dirs[0] == 1 else "s"))
+                stats["folded_folders"] += small_dirs[0]
+            if files and nf > 0:
+                bits.append("%s smaller file%s" % ("{:,}".format(nf), "" if nf == 1 else "s"))
+                stats["folded_files"] += nf
+            rows.append([me, "(%s)" % " and ".join(bits), max(nb, 0) + small_dirs[1], max(nf, 0) + small_dirs[2],
+                         0, TREE_KIND_REST, 0])
+        # children folders are visited next, biggest first (the stack pops the last one first)
+        for k in reversed(later):
+            work.append((k, me, path + sep + k.name))
+    stats["floor"] = floor
+    stats["folded_folders"] = len(order) - stats["folders"]
+    return rows, stats
+
+
+def tree_report_html(node, sc, rows, stats, report_id, title=None):
+    """export tree: the whole tree, expand / collapse, scrolls both ways, tick boxes kept in the page."""
+    path = node.path()
+    when = fd(getattr(sc, "scanned_at", 0)) or "-"
+    rated = sum(1 for r in rows if r[6])
+    cards = [("Size", hs(node.size)), ("Files", "{:,}".format(node.files)), ("Folders", "{:,}".format(stats["folders"]
+             + stats["folded_folders"])), ("Newest file", fd(node.newest) or "-"), ("Scanned", when),
+             ("Free on the drive", free_text(path)), ("Rated items", "{:,}".format(rated))]
+    body = [h_cards(cards)]
+    notes = []
+    if stats.get("files_off"):
+        notes.append("Folders only (made with  export tree folders).")
+    else:
+        notes.append("Files listed from the disk when the page was made; folder totals are from the scan of %s."
+                     % when)
+        if stats["folded_files"]:
+            notes.append("%s files under %s are folded into a \"(smaller files)\" row per folder (page limit %s"
+                         " files; export tree min 0 all for every file)." % ("{:,}".format(stats["folded_files"]),
+                                                                           hs(stats["floor"]), "{:,}".format(TREE_FILE_CAP)))
+    if stats["folded_folders"]:
+        notes.append("%s small folders are folded (page limit %s folders)." % (
+            "{:,}".format(stats["folded_folders"]), "{:,}".format(TREE_FOLDER_CAP)))
+    body.append("<p class=\"meta\">%s</p>" % " ".join(_esc(x) for x in notes))
+    ext = sorted(getattr(sc, "ext", {}).items(), key=lambda kv: kv[1][0], reverse=True)[:12]
+    allb = max(sum(v[0] for v in getattr(sc, "ext", {}).values()), 1)
+    if ext:
+        body.append("<details><summary>Size by file type (whole scan of %s)</summary>%s</details>" % (
+            _esc(sc.root), h_table(["#", "Extension", "Size", "Share", "", "Files"],
+                                   [[i, e or "(none)", hs(v[0]), pct_text(v[0], allb), h_bar(v[0] / float(allb)),
+                                     "{:,}".format(v[1])] for i, (e, v) in enumerate(ext, 1)],
+                                   ["n", "", "sz", "meta", "", "ct"])))
+    body.append(TREE_PAGE_HTML)
+    meta = {"id": report_id, "root": path, "sep": os.sep, "scanned": int(getattr(sc, "scanned_at", 0) or 0),
+            "made": int(time.time()), "version": VERSION}
+    sub = "%s &middot; scanned %s &middot; page made %s" % (_esc(path), _esc(when), _esc(time.strftime("%Y-%m-%d %H:%M")))
+    script = ("<script type=\"application/json\" id=\"tv-meta\">%s</script>"
+              "<script type=\"application/json\" id=\"tv-data\">%s</script>"
+              "<script type=\"application/json\" id=\"marks\">{\"t\":0,\"marks\":[]}</script>"
+              "<script>%s</script>" % (_json_script(meta), _json_script(rows), TREE_PAGE_JS))
+    return html_page(title or "dsize tree - %s" % path, "File system tree: %s" % path, sub, "".join(body), script,
+                     extra_css=TREE_PAGE_CSS)
+
+
+def read_marks_file(fn, limit=TREE_MARKS_MAX):
+    """Read the ticked items from a marks .json (Export marks in the tree page) or from a tree page the person
+    saved with Save page. The file is untrusted: only plain data is taken from it, every field is checked and
+    nothing in it is run. Returns (info dict, items [(kind, path, size, mtime, rating)]) or raises ValueError."""
+    if os.path.getsize(lp(fn)) > 1 << 30:
+        raise ValueError("the file is over 1 GB - not a dsize marks file")
+    with open(lp(fn), "r", encoding="utf-8-sig", errors="replace") as f:
+        text = f.read()
+    info = {"root": "", "made": 0, "id": ""}
+    raw = []
+    if text.lstrip().startswith("{"):
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            raise ValueError("not readable as JSON")
+        if not isinstance(doc, dict) or doc.get("dsize_marks") != 1 or not isinstance(doc.get("items"), list):
+            raise ValueError("not a dsize marks file (Export marks in an export tree page makes one)")
+        for k in ("root", "id"):
+            if isinstance(doc.get(k), str):
+                info[k] = doc[k][:4096]
+        if isinstance(doc.get("made"), (int, float)):
+            info["made"] = doc["made"]
+        for it in doc["items"][:limit + 1]:
+            if not isinstance(it, dict):
+                continue
+            raw.append((it.get("kind"), it.get("path"), it.get("size"), it.get("mtime"), it.get("rating")))
+    else:
+        def block(name):
+            m = re.search(r'<script type="application/json" id="%s">(.*?)</script>' % name, text, re.S)
+            if not m:
+                return None
+            try:
+                return json.loads(m.group(1))
+            except ValueError:
+                return None
+        meta, data, marks = block("tv-meta"), block("tv-data"), block("marks")
+        if not isinstance(meta, dict) or not isinstance(data, list) or not isinstance(marks, dict):
+            raise ValueError("not a dsize tree page (export tree makes one)")
+        idx = marks.get("marks")
+        if not isinstance(idx, list):
+            raise ValueError("the page has no ticks saved in it")
+        sep = meta.get("sep") if meta.get("sep") in ("\\", "/") else os.sep
+        for k in ("root", "id"):
+            if isinstance(meta.get(k), str):
+                info[k] = meta[k][:4096]
+        info["made"] = marks.get("t", 0) / 1000.0 if isinstance(marks.get("t"), (int, float)) else 0
+        cache = {}
+
+        def full(i):
+            """The whole path of row i (parents always come before their children; checked, not trusted)."""
+            chain = []
+            while i not in cache:
+                r = data[i]
+                if not (isinstance(r, list) and len(r) >= 2 and isinstance(r[1], str)):
+                    raise ValueError("damaged tree data")
+                par = r[0]
+                if not isinstance(par, int) or par < 0:
+                    cache[i] = r[1]
+                    break
+                if par >= i or len(chain) > 10000:
+                    raise ValueError("damaged tree data")
+                chain.append(i)
+                i = par
+            head = cache[i]
+            for k in reversed(chain):
+                head = head + ("" if head.endswith(("\\", "/")) else sep) + data[k][1]
+                cache[k] = head
+            return head
+        for i in idx[:limit + 1]:
+            if not isinstance(i, int) or not 0 <= i < len(data):
+                continue
+            r = data[i]
+            if not (isinstance(r, list) and len(r) >= 7 and isinstance(r[1], str) and r[5] in (0, 1)):
+                continue
+            try:
+                p = full(i)
+            except (ValueError, RecursionError, TypeError, IndexError):
+                raise ValueError("damaged tree data")
+            raw.append(("folder" if r[5] == 0 else "file", p, r[2], r[4], r[6] or None))
+    if len(raw) > limit:
+        raise ValueError("more than %s items - too many for one import" % "{:,}".format(limit))
+    items, seen = [], set()
+    for kind, p, sz, mt, rt in raw:
+        if kind not in ("file", "folder") or not isinstance(p, str) or not p or len(p) > 32767:
+            continue
+        if any(ord(ch) < 32 for ch in p) or not os.path.isabs(p):
+            continue
+        if IS_WIN and not (re.match(r"^[A-Za-z]:[\\/]", p) or p.startswith("\\\\")):
+            continue
+        p = os.path.normpath(p)
+        if ".." in p.replace("/", "\\").split("\\"):
+            continue
+        k = os.path.normcase(p)
+        if k in seen:
+            continue
+        seen.add(k)
+        sz = sz if isinstance(sz, int) and not isinstance(sz, bool) and sz >= 0 else None
+        mt = float(mt) if isinstance(mt, (int, float)) and not isinstance(mt, bool) and mt > 0 else None
+        rt = rt if isinstance(rt, str) and rt in RATINGS else None
+        items.append((kind, p, sz, mt, rt))
+    return info, items
+
+
+TREE_PAGE_CSS = """
+:root{--rating:#A3E635}@media (prefers-color-scheme: light){:root{--rating:#4D7C0F}}
+.tvbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+.tvbar button,.tvbar select,.tvbar input{background:var(--panel);color:var(--text);border:1px solid var(--line);
+border-radius:6px;padding:4px 10px;font:inherit;font-size:14px}.tvbar button{cursor:pointer}
+.tvbar button:hover{border-color:var(--b3)}.tvbar button:disabled{opacity:.45;cursor:default}
+.tvbar input{min-width:260px}.tvbar .lbl{color:var(--meta);font-size:13px}
+#tv-sum{color:var(--text);font-weight:600}#tv-sum .sz{color:var(--value)}#tv-sum .ct{color:var(--count)}
+.tv{position:relative;height:70vh;min-height:360px;overflow:auto;background:var(--panel);border:1px solid var(--line);
+border-radius:8px;font:13px/24px "Cascadia Mono",Consolas,monospace}
+.tvh{position:sticky;top:0;z-index:3;height:26px;display:flex;background:var(--panel);border-bottom:1px solid var(--line);
+color:var(--meta);font:600 11px/26px "Segoe UI",system-ui,sans-serif;text-transform:uppercase;letter-spacing:.4px}
+#tv-in{position:relative}
+.tr{position:absolute;left:0;height:24px;display:flex;white-space:pre}
+.tr:hover .lf,.tr:hover{background:rgba(127,127,127,.12)}.tr.flash,.tr.flash .lf{background:rgba(34,211,238,.25)}
+.lf{position:sticky;left:0;z-index:2;display:flex;background:var(--panel);border-right:1px solid var(--line)}
+.lf>span{display:inline-block;overflow:hidden;padding:0 6px}
+.ck{width:30px;text-align:center}.ck input{margin:0;vertical-align:-2px;cursor:pointer}
+.rt{width:38px;color:var(--rating);font-weight:700}.sz{width:86px;text-align:right;color:var(--value)}
+.bar{width:74px}.bar s{display:inline-block;width:62px;height:8px;border-radius:4px;background:var(--line);
+vertical-align:0;text-decoration:none}.bar i{display:block;height:8px;border-radius:4px;
+background:linear-gradient(90deg,var(--b1),var(--b6))}.pc{width:56px;text-align:right;color:var(--meta)}
+.ct{width:86px;text-align:right;color:var(--count)}.dt{width:96px;color:var(--date)}
+.nm{padding:0 10px 0 6px}.nm .tw{display:inline-block;width:16px;color:var(--b1);cursor:pointer;font-weight:400}
+.nm .d{font-weight:600;cursor:pointer}.nm .r{color:var(--meta);font-style:italic}.nm .f{cursor:default}
+.nm .hb{color:var(--warn);font-style:normal;font-size:11px;margin-left:8px}.nm .fl{cursor:pointer;text-decoration:underline dotted}
+.tvh .nm{font-weight:600}
+details{margin:12px 0}summary{cursor:pointer;color:var(--meta)}
+"""
+
+TREE_PAGE_HTML = """
+<h2>Tree</h2>
+<div class="tvbar"><span class="lbl">Open</span>
+<button data-lvl="1">1 level</button><button data-lvl="2">2</button><button data-lvl="3">3</button>
+<button data-lvl="4">4</button><button data-lvl="all">all</button><button id="tv-collapse">Collapse</button>
+<span class="lbl">Show</span><select id="tv-view"><option value="tree">the tree</option>
+<option value="ticked">ticked items</option><option value="rated">all rated items</option>
+<option value="D">rated *D</option><option value="0">rated *0</option><option value="1">rated *1</option>
+<option value="2">rated *2</option><option value="3">rated *3</option><option value="4">rated *4</option>
+<option value="5">rated *5</option><option value="K">rated *K</option></select>
+<span class="lbl">Sort</span><select id="tv-sort"><option value="size">size</option><option value="name">name</option>
+<option value="date">date</option><option value="files">files</option></select>
+<input id="tv-q" type="search" placeholder="Search names, Enter (holiday, *.mp4, IMG_20??)"></div>
+<div class="tvbar"><span id="tv-sum"></span>
+<button id="tv-tickshown" disabled title="Tick every item in the list shown (search, rated or ticked view)">Tick all shown</button>
+<button id="tv-untick">Untick all</button>
+<button id="tv-save" title="Download a copy of this page with your ticks kept in it">Save page with ticks</button>
+<button id="tv-export" title="Download the ticked items as a file for dsize: import marks">Export marks for dsize</button>
+<span id="tv-note" class="meta"></span></div>
+<div id="tv" class="tv" tabindex="0"><div class="tvh"><span class="lf"><span class="ck">&#10003;</span><span class="rt">rate</span>
+<span class="sz">size</span><span class="bar">share</span><span class="pc"></span><span class="ct">files</span>
+<span class="dt">newest</span></span><span class="nm">name</span></div><div id="tv-in"></div></div>
+<p class="meta">Click &#9656; or a folder name to open it. Tick what you want to act on: a ticked folder covers
+everything inside it. Your ticks stay in this browser; <b>Save page with ticks</b> keeps them in a copy of the page.
+<b>Export marks for dsize</b> saves them for dsize: type <b>import marks</b> there, check the list it shows, then
+use the usual commands (delete all, move all &lt;folder&gt;, copy all &lt;folder&gt;, mem add all ...). Nothing is
+changed from this page.</p>
+"""
+
+TREE_PAGE_JS = r"""
+(function(){
+'use strict';
+function el(id){return document.getElementById(id)}
+var SRC=null;try{SRC='<!DOCTYPE html>\n'+document.documentElement.outerHTML}catch(e){}
+var meta=JSON.parse(el('tv-meta').textContent),D=JSON.parse(el('tv-data').textContent),n=D.length;
+var P=new Int32Array(n),S=new Float64Array(n),K=new Uint8Array(n),DEP=new Uint16Array(n),NK=new Int32Array(n+1),CH=new Int32Array(Math.max(n-1,1));
+var i,j;for(i=0;i<n;i++){P[i]=D[i][0];S[i]=D[i][2];K[i]=D[i][5];DEP[i]=P[i]<0?0:DEP[P[i]]+1;if(P[i]>=0)NK[P[i]+1]++}
+for(i=0;i<n;i++)NK[i+1]+=NK[i];var fill=NK.slice(0,n);for(i=0;i<n;i++){if(P[i]>=0)CH[fill[P[i]]++]=i}
+var open=new Uint8Array(n),tick=new Uint8Array(n),below=new Uint8Array(n);if(n)open[0]=1;
+var RH=24,HEAD=26,vis=[],mode='tree',sortBy='size',flash=-1,maxW=900;
+var box=el('tv'),inner=el('tv-in'),headEl=box.querySelector('.tvh'),sumEl=el('tv-sum'),note=el('tv-note');
+var KEY='dsize-marks-'+meta.id,SEP=meta.sep||'\\';
+function hs(x){var u=['B','KB','MB','GB','TB'],k=0;while(Math.abs(x)>=1024&&k<4){x/=1024;k++}return (k?x.toFixed(1):x)+' '+u[k]}
+function day(t){if(!t)return '';var d=new Date(t*1000);return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2)}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
+function path(k){var parts=[];while(k>=0){parts.push(D[k][1]);k=P[k]}parts.reverse();var p=parts[0];
+ for(var q=1;q<parts.length;q++){p+=(/[\\\/]$/.test(p)?'':SEP)+parts[q]}return p}
+function covered(k){k=P[k];while(k>=0){if(tick[k])return true;k=P[k]}return false}
+function cmp(a,b){if(sortBy==='name'){var x=D[a][1].toLowerCase(),y=D[b][1].toLowerCase();return x<y?-1:x>y?1:0}
+ if(sortBy==='date')return D[b][4]-D[a][4];if(sortBy==='files')return D[b][3]-D[a][3];return S[b]-S[a]}
+function resort(){for(var k=0;k<n;k++){var a=NK[k],b=NK[k+1];if(b-a>1){var seg=Array.prototype.slice.call(CH,a,b);
+ seg.sort(function(x,y){if(K[x]===2)return 1;if(K[y]===2)return -1;return cmp(x,y)});for(var q=0;q<seg.length;q++)CH[a+q]=seg[q]}}}
+function rebuild(){if(mode==='tree'){vis=[];if(!n)return;var st=[0];while(st.length){var k=st.pop();vis.push(k);
+  if(open[k]){for(var q=NK[k+1]-1;q>=NK[k];q--)st.push(CH[q])}}}
+ var w=0;for(var q=0;q<vis.length;q++){var k=vis[q],len=(mode==='tree'?D[k][1].length+DEP[k]*2.25:path(k).length);if(len>w)w=len}
+ maxW=Math.max(box.clientWidth-2,Math.round(w*7.9)+560);inner.style.width=maxW+'px';headEl.style.width=maxW+'px';inner.style.height=(vis.length*RH)+'px';draw()}
+function draw(){var top=Math.max(0,box.scrollTop-HEAD),first=Math.max(0,Math.floor(top/RH)-5),last=Math.min(vis.length,first+Math.ceil(box.clientHeight/RH)+12),h=[];
+ for(var q=first;q<last;q++){var k=vis[q],r=D[k],kind=K[k],cov=kind!==2&&covered(k),flat=mode!=='tree';
+  var par=flat?0:P[k],share=par>=0&&S[par]>0?S[k]/S[par]:1;if(flat&&n)share=S[0]>0?S[k]/S[0]:0;
+  var pc=(share*100),pcs=pc>=10?pc.toFixed(0)+'%':pc>=0.1?pc.toFixed(1)+'%':S[k]>0?'<0.1%':'0%';
+  var nm;if(kind===2){nm='<b class="tw"> </b><span class="r">'+esc(r[1])+'</span>'}
+  else if(flat){nm='<b class="tw"> </b><span class="fl" title="show it in the tree">'+esc(path(k))+'</span>'}
+  else if(kind===0){var has=NK[k+1]>NK[k];nm='<b class="tw">'+(has?(open[k]?'▾':'▸'):' ')+'</b><span class="d" title="'+esc(path(k))+'">'+esc(r[1])+'</span>'}
+  else{nm='<b class="tw"> </b><span class="f" title="'+esc(path(k))+'">'+esc(r[1])+'</span>'}
+  if(kind===0&&below[k]&&!tick[k])nm+='<em class="hb">✓ ticked inside</em>';
+  var ck=kind===2?'':'<input type="checkbox"'+(tick[k]||cov?' checked':'')+(cov?' disabled title="inside a ticked folder"':'')+'>';
+  h.push('<div class="tr'+(k===flash?' flash':'')+'" style="top:'+(q*RH)+'px;width:'+maxW+'px" data-i="'+k+'"><span class="lf"><span class="ck">'+ck+
+   '</span><span class="rt">'+(r[6]?'*'+esc(r[6]):'')+'</span><span class="sz">'+hs(S[k])+'</span><span class="bar"><s><i style="width:'+
+   Math.max(1,Math.min(62,share*62)).toFixed(0)+'px"></i></s></span><span class="pc">'+pcs+'</span><span class="ct">'+
+   (kind===1?'':Number(r[3]).toLocaleString())+'</span><span class="dt">'+day(r[4])+'</span></span><span class="nm" style="padding-left:'+
+   (flat?6:6+DEP[k]*18)+'px">'+nm+'</span></div>')}
+ inner.innerHTML=h.join('')}
+function ticked(){var out=[];for(var k=0;k<n;k++){if(tick[k])out.push(k)}return out}
+function changed(save){below.fill(0);var list=ticked(),tot=0,files=0,items=0;
+ for(var q=0;q<list.length;q++){var k=list[q];var j2=P[k];while(j2>=0&&!below[j2]){below[j2]=1;j2=P[j2]}}
+ for(q=0;q<list.length;q++){k=list[q];if(covered(k))continue;items++;tot+=S[k];files+=K[k]===0?D[k][3]:1}
+ sumEl.innerHTML=items?'(◕‿◕) '+items.toLocaleString()+' ticked · <span class="sz">'+hs(tot)+'</span> · <span class="ct">'+files.toLocaleString()+'</span> files':'(◔_◔) nothing ticked yet';
+ if(save){try{localStorage.setItem(KEY,JSON.stringify({t:Date.now(),marks:list}))}catch(e){}}
+ if(mode==='ticked'){vis=list.filter(function(k){return !covered(k)});rebuild()}else draw()}
+function setFlat(list,label){mode='flat';list.sort(cmp);vis=list;el('tv-tickshown').disabled=!list.length;
+ var tot=0;list.forEach(function(k){tot+=S[k]});note.textContent=label+': '+list.length.toLocaleString()+' item'+(list.length===1?'':'s')+' · '+hs(tot);
+ box.scrollTop=0;rebuild()}
+function setTree(){mode='tree';el('tv-view').value='tree';el('tv-tickshown').disabled=true;note.textContent='';rebuild()}
+function reveal(k){var a=P[k];while(a>=0){open[a]=1;a=P[a]}el('tv-q').value='';setTree();flash=k;var q=vis.indexOf(k);
+ if(q>=0)box.scrollTop=Math.max(0,q*RH-box.clientHeight/3);draw();setTimeout(function(){flash=-1;draw()},1800)}
+box.addEventListener('scroll',function(){window.requestAnimationFrame(draw)});window.addEventListener('resize',rebuild);
+inner.addEventListener('click',function(ev){var row=ev.target.closest('.tr');if(!row)return;var k=+row.getAttribute('data-i');var t=ev.target;
+ if(t.tagName==='INPUT'){if(covered(k)){t.checked=true;return}tick[k]=t.checked?1:0;changed(true);return}
+ if(t.classList.contains('fl')){reveal(k);return}
+ if(mode==='tree'&&K[k]===0&&(t.classList.contains('tw')||t.classList.contains('d'))&&NK[k+1]>NK[k]){open[k]=open[k]?0:1;rebuild()}});
+document.querySelectorAll('[data-lvl]').forEach(function(b){b.addEventListener('click',function(){var l=b.getAttribute('data-lvl');
+ for(var k=0;k<n;k++)open[k]=K[k]===0&&(l==='all'||DEP[k]<+l)?1:0;if(n)open[0]=1;setTree()})});
+el('tv-collapse').addEventListener('click',function(){open.fill(0);if(n)open[0]=1;box.scrollTop=0;setTree()});
+el('tv-sort').addEventListener('change',function(){sortBy=this.value;resort();if(mode==='tree')rebuild();else{vis.sort(cmp);rebuild()}});
+el('tv-view').addEventListener('change',function(){var v=this.value;el('tv-q').value='';if(v==='tree'){setTree();return}
+ var list=[];for(var k=0;k<n;k++){if(K[k]===2)continue;if(v==='ticked'?(tick[k]&&!covered(k)):v==='rated'?!!D[k][6]:D[k][6]===v)list.push(k)}
+ setFlat(list,v==='ticked'?'Ticked':v==='rated'?'Rated':'Rated *'+v);if(v==='ticked')mode='ticked'});
+el('tv-q').addEventListener('keydown',function(ev){if(ev.key!=='Enter')return;var q=this.value.trim();if(!q){setTree();return}
+ var re;if(/[*?]/.test(q)){re=new RegExp('^'+q.replace(/[.+^${}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*').replace(/\?/g,'.')+'$','i')}
+ else{var low=q.toLowerCase();re={test:function(s){return s.toLowerCase().indexOf(low)>=0}}}
+ var list=[];for(var k=0;k<n;k++){if(K[k]!==2&&re.test(D[k][1]))list.push(k)}el('tv-view').value='tree';setFlat(list,'Search "'+q+'"')});
+el('tv-q').addEventListener('search',function(){if(!this.value)setTree()});
+el('tv-tickshown').addEventListener('click',function(){vis.forEach(function(k){if(K[k]!==2)tick[k]=1});changed(true)});
+el('tv-untick').addEventListener('click',function(){if(!ticked().length)return;if(!window.confirm('Untick every item?'))return;tick.fill(0);changed(true)});
+function download(text,name,type){var b=new Blob([text],{type:type}),a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=name;
+ document.body.appendChild(a);a.click();setTimeout(function(){URL.revokeObjectURL(a.href);a.remove()},4000)}
+function stamp(){var d=new Date();return d.getFullYear()+('0'+(d.getMonth()+1)).slice(-2)+('0'+d.getDate()).slice(-2)+'_'+('0'+d.getHours()).slice(-2)+('0'+d.getMinutes()).slice(-2)}
+el('tv-save').addEventListener('click',function(){if(!SRC){note.textContent='This browser cannot save the page; use Export marks instead.';return}
+ var tag='<script type="application/json" id="marks">',a=SRC.indexOf(tag),b=a<0?-1:SRC.indexOf('</'+'script>',a);
+ if(b<0){note.textContent='Could not find the ticks block in the page.';return}
+ var html=SRC.slice(0,a+tag.length)+JSON.stringify({t:Date.now(),marks:ticked()})+SRC.slice(b);
+ var name=decodeURIComponent((location.pathname.split('/').pop()||'dsize-tree.html')).replace(/(-ticked)?\.html?$/i,'')+'-ticked.html';
+ download(html,name,'text/html');note.textContent='Saved '+name+' (in your Downloads folder). Open that copy next time: the ticks are in it.'});
+el('tv-export').addEventListener('click',function(){var items=[];ticked().forEach(function(k){if(covered(k))return;
+  items.push({kind:K[k]===0?'folder':'file',path:path(k),size:S[k],mtime:D[k][4],rating:D[k][6]||null})});
+ if(!items.length){note.textContent='Tick something first.';return}
+ var name='dsize-marks-'+stamp()+'.json';
+ download(JSON.stringify({dsize_marks:1,id:meta.id,root:meta.root,made:Math.round(Date.now()/1000),count:items.length,items:items},null,1),name,'application/json');
+ note.textContent='Saved '+name+' with '+items.length.toLocaleString()+' item'+(items.length===1?'':'s')+'. In dsize type:  import marks'});
+(function(){var emb={t:0,marks:[]},loc=null,src='';try{emb=JSON.parse(el('marks').textContent)}catch(e){}
+ try{loc=JSON.parse(localStorage.getItem(KEY)||'null')}catch(e){}
+ var use=emb;src=emb.marks&&emb.marks.length?'ticks saved in this page':'';
+ if(loc&&loc.t>emb.t){use=loc;src=loc.marks&&loc.marks.length?'ticks kept in this browser':''}
+ (use.marks||[]).forEach(function(k){if(k>=0&&k<n&&K[k]!==2)tick[k]=1});
+ if(src)note.textContent='Loaded '+src+'.'})();
+changed(false);rebuild();
+})();
+"""
 
 # --- snapshots (spec 10) ---
 SNAP_EXT = ".dsnap"
@@ -11032,7 +11481,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
                     "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
                     "sort", "lookup", "whouses", "whouse", "whousing", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
-                    "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames")
+                    "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames", "import")
 
     def _cap(self, n):
         """A command's own row count, or all rows while a limit is in force (the limit then picks them)."""
@@ -12589,12 +13038,23 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
 
     # --- 1.15: reports (export html), snapshots and compare ---
     def do_export(self, arg):
-        """export [file.csv] | export csv [file] | export html [file]   save this folder as a report (in dsize_reports)
+        """export [file.csv] | export csv [file] | export html [file] | export tree [here] [...]   save a report (in dsize_reports)
                  export / export csv   folder sizes (from here, 4 levels) + big files as CSV (opens in Excel)
                  export html           one self-contained web page: summary, a treemap you can click into
                                        (colour by type or by age), biggest folders and files, types and ages.
-                                       No internet needed; it opens in your browser."""
+                                       No internet needed; it opens in your browser.
+                 export tree           the WHOLE scan as one web page: a tree you open and close (scrolls both
+                                       ways) with size, share, files, newest date and your review ratings, a
+                                       size summary, search, and a tick box on every file and folder.
+                                       Ticks stay in the browser, or  Save page with ticks  keeps them in a copy;
+                                       Export marks for dsize  saves them for  import marks  (batch actions here).
+                 export tree here      only this folder
+                 export tree folders   folders only (quick: no file listing)
+                 export tree min 1MB   leave out files under 1 MB (they fold into one "(smaller files)" row)
+                 export tree all       every file, even past the page limit of 300,000 files (big page)"""
         words = arg.split()
+        if words and words[0].lower() == "tree":
+            return self._export_tree(words[1:])
         kind = "csv"
         if words and words[0].lower() in ("html", "htm", "csv", "web"):
             kind = "csv" if words[0].lower() == "csv" else "html"
@@ -12631,6 +13091,69 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         p = write_report(page, fn)
         err = open_report(p)
         print("%s report saved %s %s%s" % (T.mark("done"), T.g("dot"), p, "" if err else "  (opened in your browser)"))
+
+    def _export_tree(self, words):
+        """1.18 (Chokepoint Labs): export tree - see help export."""
+        here = files_off = no_cap = False
+        min_file, name, i = 0, "", 0
+        words = list(words)
+        while i < len(words):
+            w = words[i].lower()
+            if w == "here":
+                here = True
+            elif w in ("folders", "dirs", "nofiles"):
+                files_off = True
+            elif w == "all":
+                no_cap = True
+            elif w == "min" and i + 1 < len(words):
+                v = 0 if words[i + 1] == "0" else parse_size(words[i + 1])
+                if v is None:
+                    print(T.hint("A size after min, e.g.  export tree min 1MB  or  min 500k"))
+                    return
+                min_file, i = int(v), i + 1
+            else:
+                name = " ".join(words[i:]).strip().strip('"')
+                break
+            i += 1
+        node = self.cur if here else self.top_node
+        store = review_store()
+        rk = _rv_key(node.path())
+        ratings = dict((k, e["r"]) for k, e in store.items.items()
+                       if k == rk or k.startswith(rk.rstrip("\\/") + os.sep) or rk.endswith(("\\", "/")) and k.startswith(rk))
+        job = None
+        if not files_off:
+            print("  %slisting the files of %s (nothing is opened or changed)" % (
+                T.face("thinking", None, 1) + " " if T.faces else "", node.path()))
+            job = Job("listing files").start()
+        try:
+            rows, stats = tree_entries(node, files=not files_off, min_file=min_file,
+                                       file_cap=10 ** 9 if no_cap else TREE_FILE_CAP, job=job, ratings=ratings)
+        except KeyboardInterrupt:
+            if job is not None:
+                job.close()
+            print("  %s stopped - no page was made" % T.mark("warn"))
+            return
+        finally:
+            if job is not None:
+                job.close()
+        stats["files_off"] = files_off
+        rid = "%x%s" % (int(time.time()), os.urandom(4).hex())
+        with Busy("building the page"):
+            page = tree_report_html(node, self.sc, rows, stats, rid)
+        base = _safe_part(os.path.basename(node.path().rstrip("\\/")) or
+                          os.path.splitdrive(node.path())[0].rstrip(":") or "root")
+        fn = name or "tree_%s_%s.html" % (base, time.strftime("%Y%m%d_%H%M%S"))
+        p = write_report(page, fn)
+        err = open_report(p)
+        print("%s tree page saved %s %s%s" % (T.mark("done"), T.g("dot"), p, "" if err else "  (opened in your browser)"))
+        print("  %s folders, %s files on the page%s %s %s" % (
+            T.count(stats["folders"]), T.count(stats["files"]),
+            (", %s smaller files folded" % "{:,}".format(stats["folded_files"])) if stats["folded_files"] else "",
+            T.g("dot"), T.c("value", hs(len(page.encode("utf-8"))))))
+        if stats["unreadable"]:
+            print(T.hint("  %d folder%s could not be listed (no access) - shown without their files" % (
+                stats["unreadable"], "" if stats["unreadable"] == 1 else "s"), "meta"))
+        print(T.hint("Tick items in the page, click  Export marks for dsize, then here:  import marks"))
 
     def do_snap(self, arg):
         """snap | snap save [name] | snap delete <name|#> | snap auto [on|off]   snapshots of this scan, for compare
@@ -13660,6 +14183,140 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("%s  %s %-6s %s" % (self._rn(i, p), T.size(hs(sz)), t, p))
         self.remember("ticked %s" % os.path.basename(fn), rows)
         print(T.hint("Now: delete all  (Recycle Bin)   or   move all  (holding folder)"))
+
+    def do_import(self, arg):
+        """import marks [file] [changed]   load what you ticked in an export tree page, as a numbered list
+                 import marks            the newest marks file in Downloads (or dsize_reports): the .json that
+                                         Export marks for dsize  saves, or a page saved with its ticks
+                 import marks D:\\x\\dsize-marks-20261213_1030.json   a given file
+                 import marks changed    also load items whose size or date changed since the page was made
+                 Every item is checked on the disk first; changed and missing ones are listed and left out.
+                 Nothing is done to the files: the list then works like any other, e.g.  delete all,
+                 move all D:\\Old, copy 1-5 E:\\Backup, mem add all, collect all, rate all d - each with its
+                 usual confirmation."""
+        words = arg.split()
+        if words and words[0].lower() in ("marks", "mark", "ticks"):
+            words = words[1:]
+        take_changed = False
+        if words and words[-1].lower() == "changed":
+            take_changed, words = True, words[:-1]
+        name = " ".join(words).strip().strip('"')
+        fn = self._marks_file(name)
+        if fn is None:
+            return
+        try:
+            info, items = read_marks_file(fn)
+        except (OSError, ValueError) as e:
+            print("%s %s: %s" % (T.mark("error"), os.path.basename(fn), e))
+            return
+        print("%s%s%s  %s" % (C["b"], os.path.basename(fn), C["x"], T.c("meta", "(%s%s)" % (
+            ("page of " + info["root"]) if info["root"] else "marks",
+            (", saved " + fd(info["made"])) if info["made"] else ""))))
+        if not items:
+            print("  Nothing ticked in it. Tick items in the page, click  Export marks for dsize, then  import marks  again.")
+            return
+        ok, changed, missing = [], [], []
+        job = Job("checking", total=len(items)).start() if len(items) > 2000 else None
+        try:
+            for n, (kind, p, sz, mt, rt) in enumerate(items):
+                if job is not None and n % 500 == 0:
+                    job.set(n)
+                try:
+                    st = os.lstat(lp(p))
+                except OSError:
+                    missing.append(p)
+                    continue
+                isdir = stat.S_ISDIR(st.st_mode)
+                why = None
+                if isdir != (kind == "folder"):
+                    why = "is now a %s" % ("folder" if isdir else "file")
+                elif kind == "file":
+                    if sz is not None and st.st_size != sz:
+                        why = "size %s, was %s" % (hs(st.st_size), hs(sz))
+                    elif mt is not None and abs(st.st_mtime - mt) > 2:
+                        why = "modified %s" % fd(st.st_mtime)
+                if why:
+                    changed.append((p, why))
+                    if not take_changed or isdir != (kind == "folder"):
+                        continue
+                if kind == "file":
+                    ok.append(("file", st.st_size, st.st_mtime if why else (mt if mt is not None else st.st_mtime), p))
+                else:
+                    node = find_node(self.top_node, p)
+                    size = node.size if node is not None else (sz or 0)
+                    newest = mt if mt is not None else (node.newest if node is not None else None)
+                    ok.append(("folder", size, newest, p))
+        finally:
+            if job is not None:
+                job.close()
+        rows, seen = [], []
+        inside_n = 0
+        for r in sorted(ok, key=lambda r: len(r[3])):
+            k = os.path.normcase(r[3]).rstrip("\\/")
+            if any(k.startswith(f + os.sep) for f in seen):
+                inside_n += 1
+                continue
+            rows.append(r)
+            if r[0] == "folder":
+                seen.append(k)
+        order = dict((os.path.normcase(it[1]), i) for i, it in enumerate(items))
+        rows.sort(key=lambda r: order.get(os.path.normcase(r[3]), 0))
+        total = sum(r[1] for r in rows)
+        print("  %s of %s ticked item%s loaded %s %s" % (
+            T.count(len(rows)), "{:,}".format(len(items)), "" if len(items) == 1 else "s", T.g("dot"), T.c("value", hs(total))))
+        show = rows if len(rows) <= 500 else rows[:200]
+        for i, (t, sz, mt, p) in enumerate(show, 1):
+            print("%s  %s %-6s %s" % (self._rn(i, p), T.size("%10s" % hs(sz)), t, p))
+        if len(show) < len(rows):
+            print(T.hint("  ... and %s more (lookup <words>, sort, limit work on this list; print saves it all)"
+                         % "{:,}".format(len(rows) - len(show)), "meta"))
+        if changed:
+            print("  %s %d changed since the page was made%s:" % (
+                T.mark("warn"), len(changed), " (loaded anyway: changed)" if take_changed else " - left out"))
+            for p, why in changed[:15]:
+                print("      %s  %s" % (p, T.c("meta", why)))
+            if len(changed) > 15:
+                print(T.c("meta", "      ... and %d more" % (len(changed) - 15)))
+            if not take_changed:
+                print(T.hint("    To load them too:  import marks %s changed" % (name or "").strip()
+                             if name else "    To load them too:  import marks changed"))
+        if missing:
+            print("  %s %d no longer there - left out:" % (T.mark("warn"), len(missing)))
+            for p in missing[:15]:
+                print("      %s" % p)
+            if len(missing) > 15:
+                print(T.c("meta", "      ... and %d more" % (len(missing) - 15)))
+        if inside_n:
+            print(T.c("meta", "  %d item%s inside a ticked folder left out (the folder covers %s)" % (
+                inside_n, "" if inside_n == 1 else "s", "it" if inside_n == 1 else "them")))
+        if not rows:
+            return
+        self.remember("marks %s" % os.path.basename(fn), rows)
+        print(T.hint("Now: delete all | move all <folder> | copy all <folder> | mem add all | collect all | rate all d"
+                     "   (each shows the list and asks first)"))
+
+    def _marks_file(self, name):
+        """The marks file to import: the given one (also looked for in Downloads and dsize_reports), else the
+        newest dsize-marks-*.json / *-ticked.html there."""
+        places = [downloads_dir(), reports_dir()]
+        if name:
+            cands = [name] if os.path.isabs(name) else [os.path.join(d, name) for d in places] + [os.path.abspath(name)]
+            for c in cands:
+                for x in (c, c + ".json"):
+                    if os.path.isfile(lp(x)):
+                        return x
+            print("No file %s (looked in %s)." % (name, " and ".join(places)))
+            return None
+        found = []
+        for d in places:
+            for pat in ("dsize-marks-*.json", "*-ticked.html", "*-ticked (*).html"):
+                found.extend(glob.glob(os.path.join(d, pat)))
+        if not found:
+            print("No marks file found in %s or %s." % tuple(places))
+            print(T.hint("In an  export tree  page tick items and click  Export marks for dsize, or give the file:"
+                         "  import marks <file>"))
+            return None
+        return max(found, key=os.path.getmtime)
 
     # --- changes (the only commands that touch files) ---
     def _pick(self, arg, verb):
@@ -18875,6 +19532,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
               " | sort rating")
         print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [csv] [file]"
               " | export html (web page with a treemap)" % (C["b"], C["x"]))
+        print("          export tree [here] [folders] [min 1MB] [all] (the whole tree as a web page with tick boxes)"
+              " | import marks [file] [changed] (what you ticked there, as a numbered list)")
         print("%sSnap    %s  snap save [name] | snap [all] | snap delete <name|#> | snap auto on|off | compare <name|#|prev>"
               " [<name|#>] [html]" % (C["b"], C["x"]))
         print("%sHunt    %s  hunt | hunt new profile <name> | hunt edit profile <name> | hunt show profile <name> | hunt <name>   (copies what a"
@@ -18948,7 +19607,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          last  (what the last copy/move put where) | move last <folder>  (finish a move)")
         print("          rename <#s> <new name|rules> | mkdir <name> | undo  (the last file operation) | history")
         print("%sLock    %s  lock <#|folder> | unlock <#|folder>   (passphrase; help lock) | safepoint  (restore point)" % (b, x))
-        print("%sReports %s  export html (web page with a treemap) | snap save <name> | compare <name>" % (b, x))
+        print("%sReports %s  export html (web page with a treemap) | export tree (whole tree, tick boxes) | import marks"
+              " | snap save <name> | compare <name>" % (b, x))
         print("%sSeal    %s  seal <#s|mem> to <file> | unseal <file>   (passphrase lock) | hunt <name>" % (b, x))
         print("%sGo back %s  prev | next  (back / forward through what you looked at) | goto <code>   (the code in the prompt)"
               % (b, x))

@@ -4965,3 +4965,164 @@ class TestTidy117(Base):
         out = self.run_cmd(b, "help adv")
         for w in ("undo", "history", "tweak", "safepoint", "lock", "unlock", "longpaths"):
             self.assertIn(w, out)
+
+
+# ---------------- 1.18: export tree (whole tree page with tick boxes) + import marks (Chokepoint Labs) ----------------
+class TestTree118(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.dl = os.path.join(self.tmp, "Downloads")
+        os.makedirs(self.dl)
+        self.p5 = mock.patch.object(dsize, "downloads_dir", lambda: self.dl)
+        self.p5.start()
+
+    def tearDown(self):
+        self.p5.stop()
+        Base.tearDown(self)
+
+    def page(self):
+        files = sorted(glob.glob(os.path.join(self.docs, "dsize_reports", "tree_*.html")), key=os.path.getmtime)
+        self.assertTrue(files)
+        return files[-1], slurp(files[-1])
+
+    def jdata(self, page, name):
+        return dsize.json.loads(re.search(r'id="%s">(.*?)</script>' % name, page, re.S).group(1))
+
+    def paths(self, rows):
+        out = {}
+        for i, r in enumerate(rows):
+            if r[0] < 0:
+                out[i] = r[1]
+            else:
+                out[i] = os.path.join(out[r[0]], r[1])
+        return out
+
+    def test_export_tree_page(self):
+        evil = write(os.path.join(self.root, "<b>x&y<i>", "<script>alert(1)<img src=x>.bin"), 3000)
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        self.run_cmd(b, "rate 1 d")                       # biggest folder (a) gets *D
+        out = self.run_cmd(b, "export tree")
+        self.assertIn("tree page saved", out)
+        fn, page = self.page()
+        self.assertNotIn("<img src=x>", page)
+        self.assertNotIn("<script>alert", page)
+        self.assertNotIn("http", page.replace("http-equiv", ""))      # nothing from the internet
+        self.assertIn("Chokepoint Labs", page)
+        rows = self.jdata(page, "tv-data")
+        self.assertEqual(rows[0][0], -1)
+        self.assertEqual(rows[0][2], b.top_node.size)
+        p = self.paths(rows)
+        self.assertIn(evil, p.values())
+        self.assertIn(self.big1, p.values())
+        self.assertIn(os.path.join(self.root, "a", "small.txt"), p.values())   # every file, small ones too
+        for i, r in enumerate(rows):
+            if r[0] >= 0:
+                self.assertLess(r[0], i)                  # parents before children
+        rated = [p[i] for i, r in enumerate(rows) if r[6]]
+        self.assertEqual(rated, [os.path.join(self.root, "a")])
+        self.assertEqual(self.jdata(page, "marks"), {"t": 0, "marks": []})
+
+    def test_export_tree_options(self):
+        b = self.browser()
+        self.run_cmd(b, "export tree min 1MB")
+        rows = self.jdata(self.page()[1], "tv-data")
+        names = [r[1] for r in rows]
+        self.assertIn("big1.bin", names)
+        self.assertNotIn("small.txt", names)
+        self.assertTrue(any(r[5] == dsize.TREE_KIND_REST and "smaller file" in r[1] for r in rows))
+        time.sleep(1.1)
+        self.run_cmd(b, "export tree folders")
+        rows = self.jdata(self.page()[1], "tv-data")
+        self.assertTrue(all(r[5] == dsize.TREE_KIND_FOLDER for r in rows))
+        time.sleep(1.1)
+        self.run_cmd(b, "cd b")
+        self.run_cmd(b, "export tree here")
+        rows = self.jdata(self.page()[1], "tv-data")
+        self.assertEqual(os.path.normpath(rows[0][1]), self.folder_b)
+        node = b.top_node
+        rows, st = dsize.tree_entries(node, file_cap=2)
+        self.assertEqual(st["files"], 2)                  # the 2 biggest files stay, the rest fold
+        self.assertEqual(sorted(r[1] for r in rows if r[5] == 1), ["big1.bin", "big2.bin"])
+        self.assertEqual(st["folded_files"], 3)
+
+    def marks(self, items, name="dsize-marks-20261213_1000.json", **extra):
+        doc = {"dsize_marks": 1, "id": "x", "root": self.root, "made": 1, "items": items}
+        doc.update(extra)
+        fn = os.path.join(self.dl, name)
+        with open(fn, "w", encoding="utf-8") as f:
+            dsize.json.dump(doc, f)
+        return fn
+
+    def item(self, p, kind="file"):
+        st = os.stat(p)
+        return {"kind": kind, "path": p, "size": st.st_size, "mtime": st.st_mtime, "rating": None}
+
+    def test_import_marks_checks_everything(self):
+        b = self.browser()
+        changed = os.path.join(self.root, "a", "small.txt")
+        items = [self.item(self.big1), self.item(changed), self.item(self.folder_b, "folder"),
+                 self.item(os.path.join(self.folder_b, "x.bin")),               # inside the ticked folder b
+                 {"kind": "file", "path": os.path.join(self.root, "gone.bin"), "size": 1, "mtime": 1},
+                 {"kind": "file", "path": "relative\\x.bin", "size": 1, "mtime": 1},       # refused
+                 {"kind": "file", "path": "C:\\..\\evil\x07", "size": 1, "mtime": 1},       # refused
+                 {"kind": "weird", "path": self.big2}, "junk", 7]
+        self.marks(items)
+        write(changed, text="changed!")
+        out = self.run_cmd(b, "import marks")
+        self.assertIn("2 of 5 ticked items loaded", out)
+        self.assertIn("1 changed since the page was made - left out", out)
+        self.assertIn("1 no longer there", out)
+        self.assertIn("inside a ticked folder", out)
+        desc, rows = b.last_rows
+        self.assertTrue(desc.startswith("marks "))
+        self.assertEqual(sorted(r[3] for r in rows), sorted([self.big1, self.folder_b]))
+        self.assertTrue(os.path.isfile(self.big1))        # importing never touches a file
+        out = self.run_cmd(b, "import marks changed")
+        self.assertIn("loaded anyway", out)
+        self.assertEqual(len(b.last_rows[1]), 3)
+        # the loaded list works with the usual commands and their confirmations
+        b.last_rows = (b.last_rows[0], [r for r in b.last_rows[1] if r[3] == self.big1])
+        out = self.run_cmd(b, "delete all", "no")
+        self.assertTrue(os.path.isfile(self.big1))
+
+    def test_import_marks_refuses_bad_files(self):
+        b = self.browser()
+        bad = os.path.join(self.dl, "x.json")
+        write(bad, text="{not json")
+        self.assertIn("not readable", self.run_cmd(b, "import marks x.json"))
+        write(bad, text='{"items": []}')
+        self.assertIn("not a dsize marks file", self.run_cmd(b, "import marks " + bad))
+        write(bad, text="<html><script>alert(1)</script></html>")
+        self.assertIn("not a dsize tree page", self.run_cmd(b, "import marks " + bad))
+        h = os.path.join(self.dl, "y-ticked.html")
+        write(h, text="<html>nothing</html>")
+        self.assertIn("not a dsize tree page", self.run_cmd(b, "import marks y-ticked.html"))
+        self.assertIn("No file nope", self.run_cmd(b, "import marks nope"))
+        shutil.rmtree(self.dl)
+        os.makedirs(self.dl)
+        self.assertIn("No marks file found", self.run_cmd(b, "import marks"))
+
+    def test_import_from_saved_page(self):
+        b = self.browser()
+        self.run_cmd(b, "export tree")
+        fn, page = self.page()
+        rows = self.jdata(page, "tv-data")
+        p = self.paths(rows)
+        want = [i for i, x in p.items() if x in (self.big2, self.folder_b)]
+        tag = '<script type="application/json" id="marks">'
+        a = page.index(tag) + len(tag)
+        e = page.index("</script>", a)
+        saved = page[:a] + dsize.json.dumps({"t": int(time.time() * 1000), "marks": want + [10 ** 6, -1, "x"]}) + page[e:]
+        dst = os.path.join(self.dl, os.path.basename(fn)[:-5] + "-ticked.html")
+        write(dst, text=saved)
+        out = self.run_cmd(b, "import marks")
+        self.assertIn(os.path.basename(dst), out)
+        self.assertEqual(sorted(r[3] for r in b.last_rows[1]), sorted([self.big2, self.folder_b]))
+
+    def test_help_and_family(self):
+        b = self.browser()
+        self.assertIn("export tree", self.run_cmd(b, "help adv"))
+        self.assertIn("import marks", self.run_cmd(b, "help"))
+        self.assertIn("changed", self.run_cmd(b, "help import"))
+        self.assertEqual(dsize.CMD_FAMILY["import"], "tools")

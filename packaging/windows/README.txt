@@ -58,6 +58,10 @@ REPORTS AND SNAPSHOTS (1.15)
   export html                      this folder as a web page: summary, a treemap you can click into
                                    (colour by type or by age), biggest folders and files. Opens in your browser.
   snap save before-cleanup         keep the scan as it is now;  snap  lists them;  snap delete 2
+  export tree                      the whole scan as a web page: a tree you open and close, sizes, ratings
+                                   and a tick box on every file and folder (1.18). Ticks stay in the browser;
+                                   "Save page with ticks" keeps a copy; "Export marks for dsize" then
+  import marks                     loads what you ticked as a numbered list:  delete all, move all D:\Old ...
   compare before-cleanup           what grew, shrank, appeared or vanished since then (compare ... html)
                                    One automatic snapshot per drive per day is kept for 10 days (snap auto off).
 
