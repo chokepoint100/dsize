@@ -86,7 +86,10 @@ TIDY (1.17)
   tweak 1-5 date from name         set modified dates from the name (or: from taken, a date); readonly/hidden on|off
   longpaths                        paths over 260 characters and names other programs trip on
   lock 3  |  unlock 3              lock a folder with a passphrase: it keeps its name, the files are sealed inside
-  lock register                    right-click any folder: Unlock with dsize (runs dsize-unlock.cmd)
+  lock register                    right-click: Unlock with dsize on locked folders, Relock with dsize on
+                                   unlocked ones from the lock log (dsize-unlock.cmd / dsize-relock.cmd)
+  lock list | relock 2 | lock remove 2   (1.18.1) your locked folders, lock again, take a lock away for good
+  props 1-5                        (1.18.1) modified, created, taken dates, read-only, hidden (then tweak)
   safepoint                        Windows restore point (run as admin); safepoint auto on = before system changes
 
 

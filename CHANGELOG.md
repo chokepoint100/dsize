@@ -4,6 +4,33 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [1.18.1] - 2026-12-13
+
+Fixes and requests from Chokepoint Labs' 1.17 Windows test (everything else OK), plus the `props` view he asked for. One release on top of 1.18 (Chokepoint Labs goes from 1.17 straight to 1.18.1, so its sheet also covers 1.18's export tree / import marks).
+
+### Added
+- **`props <#s|all|mem ...>`** (name chosen by Chokepoint Labs): a read-only look at each item's Modified, Created and Taken dates (a photo's or video's own date) and Read-only / Hidden (on in colour, off dimmed), to decide before `tweak`. The numbers stay those of the list you picked from, so `props 1-5` then `tweak 1-5 date from taken` act on the same items. A taken date that differs from the modified date shows in the warning colour with a `tweak` hint. Nothing is changed.
+- **Lock log** (`lock list`, also `locks`): every folder locked with dsize on this PC, numbered: locked / unlocked / not found (checked on the disk now), the date, files, size, the hint and the path. Kept in `locks.json` in the data folder. The passphrase is never saved anywhere.
+- **`relock <#|folder>`** and **"Relock with dsize"** on the right-click menu of a folder from the log that is unlocked: the normal lock screen and typed `LOCK n FILES`, a new passphrase twice, the old hint offered (Enter keeps it, `-` for none). New launcher `dsize-relock.cmd` (`--relock`).
+- **`lock remove <#|folder>`**: takes a lock away for good. A locked folder is unlocked with the passphrase (originals back exactly as they were) and leaves the log, so no Relock entry; an unlocked or missing one just leaves the log after y.
+- **`lock tidy <#|folder|here>`**: finds folders an earlier unlock left behind (`LOCKED by dsize_unsealed`, `(2)`..., hidden `.dee-partial-...`), compares every file with the folder's own (size + SHA-256) and, after y, sends the ones that only hold exact copies to the Recycle Bin (`undo` brings them back). Anything that differs stays and is named. `lock` refuses a folder holding such leftovers until they are tidied; `unlock` and the right-click window offer the tidy after unlocking.
+
+### Fixed
+- **Unlock left a `LOCKED by dsize_unsealed` folder with duplicate copies** (sheet part 4). Unlock unpacked into a visible `_unsealed` folder and then moved each item up; when Windows had an item busy for a moment (Explorer making thumbnails of the new photos, the indexer or antivirus reading them) a move failed halfway, the rest stayed in `_unsealed` and the locked file was kept, so a second unlock added `name (2)` copies. Now unlock unpacks into a hidden folder, checks every file, and moves everything into place all or nothing: a busy item is retried for up to about 6 seconds; if it stays busy, whatever moved goes back, the hidden folder is removed and the folder stays locked exactly as before (with a message to close the Explorer window and try again). No `_unsealed` folder is made by unlock any more.
+- **Unlock gives back the exact originals**: the locked file now also keeps each item's Created date and Windows attributes (read-only, hidden, system), and unlock (and unseal) put them back with the sub-folders' own modified dates. Older dsize versions open the new files as before (they skip these fields).
+- **"Unlock with dsize" showed on every folder** (sheet part 4). Windows can't look inside a folder, so dsize now gives Explorer the exact list of folders from the lock log (`AppliesTo`, matched on the folder's path): Unlock shows only on folders that are locked now, Relock only on unlocked ones from the log, other folders show neither. The lists are rewritten after every lock, unlock, relock and remove, and when dsize starts (this also fixes the 1.17 entry on your PC). A locked folder brought from another PC isn't in the list: use `unlock` in dsize. `lock register` / `lock unregister` handle both entries.
+- **Dee's progress stopped at 43% "checking" and then jumped to done** (sheet part 4). The animation's stage name (`lock`, `check`) was stored in the same field as the drawing mode, so in an animated window the "locking" stage never drew at all, and at the end only the second of the two status lines was cleared, leaving the last "checking" frame on screen (and the cursor hidden). They are separate now; the bar runs through locking and checking, is drawn at 100% for a moment, then the done line replaces it. Same fix for seal, unseal and unlock.
+
+### Changed
+- `help lock` explains the log, relock, remove, tidy, the right-click lists and the all-or-nothing unlock; `help` / `help adv` list `props`, `relock`, `lock list`, `lock remove`, `lock tidy`. `props` takes the Look colour, `relock` and `locks` the Change colour; every command word in the new hints goes through `T.hint`.
+- The lock code is shared between the browser and the right-click windows (`lock_flow`, `new_passphrase`).
+
+### Tested
+- `TestLock1181` (8) + `TestProps1181` (1): lock/unlock gives back names, sizes, file and folder dates exactly with nothing left over; a move that keeps failing rolls everything back and leaves the folder locked as before, then a second unlock works; a briefly busy item is waited for; the log after lock / unlock / relock (old hint kept) / remove, passphrase never in the log; removing a missing entry; tidy removes a leftover of exact copies and keeps one that differs, lock refuses until tidied; the right-click path list; `Stamp.finish` and the stage/mode fix; `--relock`; props keeps the list's numbers, shows read-only on, `props all`, help. Full suite: 366 passed, 4 skipped (Python 3.13, Linux).
+- Right-click registry logic run on Linux against a fake `winreg`: the 1.17 key is taken over, Unlock/Relock get `AppliesTo` with only the locked / unlocked folder, keys are removed when their list is empty and on `lock unregister`.
+- In a real terminal (pty, animation on, ASCII glyphs): locking 0 -> 94%, checking 0 -> 100%, then both lines cleared and the cursor shown again.
+- Not testable on Linux: Explorer's right-click menus, Created dates and attributes being put back, Windows keeping files busy.
+
 ## [1.18] - 2026-12-13
 
 Chokepoint Labs asked for a report of the whole file system, end to end, that opens and closes like a tree, scrolls both ways, has a size summary, shows the review ratings and has a tick box on every file and folder, where the ticks can be kept offline or brought back into dsize for batch actions. Built on 1.17 (still waiting for its Windows test, so the 1.18 sheet covers both).

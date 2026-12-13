@@ -5126,3 +5126,184 @@ class TestTree118(Base):
         self.assertIn("import marks", self.run_cmd(b, "help"))
         self.assertIn("changed", self.run_cmd(b, "help import"))
         self.assertEqual(dsize.CMD_FAMILY["import"], "tools")
+
+
+# ---------- 1.18.1: exact unlock, lock log, relock, lock remove / tidy, right-click lists, props ----------
+class TestLock1181(Base):
+    PW = "correct horse battery staple"
+
+    def secrets(self, *answers):
+        it = iter(answers)
+        return mock.patch.object(dsize, "ask_secret", lambda prompt="": next(it, ""))
+
+    def snapshot(self, folder):
+        out = {}
+        for d, dirs, files in os.walk(folder):
+            for x in dirs + files:
+                p = os.path.join(d, x)
+                st = os.stat(p)
+                out[os.path.relpath(p, folder)] = (os.path.isdir(p), 0 if os.path.isdir(p) else st.st_size,
+                                                   int(st.st_mtime))
+        return out
+
+    def lock_b(self, b, hint="blue door"):
+        with self.secrets(self.PW, self.PW):
+            return self.run_cmd(b, 'lock "%s"' % self.folder_b, "LOCK 2 FILES", hint)
+
+    def test_unlock_gives_back_exactly_and_leaves_nothing(self):
+        write(os.path.join(self.folder_b, "deep", "deeper", "z.txt"), text="zzz")
+        old = time.time() - 86400 * 30
+        for d in (os.path.join(self.folder_b, "deep", "deeper"), os.path.join(self.folder_b, "deep")):
+            os.utime(d, (old, old))
+        before = self.snapshot(self.folder_b)
+        b = self.browser()
+        with self.secrets(self.PW, self.PW):
+            out = self.run_cmd(b, 'lock "%s"' % self.folder_b, "LOCK 3 FILES", "blue door")
+        self.assertIn("locked", out)
+        with self.secrets(self.PW):
+            out = self.run_cmd(b, 'unlock "%s"' % self.folder_b)
+        self.assertIn("unlocked", out)
+        self.assertEqual(self.snapshot(self.folder_b), before)          # names, sizes, file and folder dates
+        self.assertEqual(sorted(os.listdir(self.folder_b)), ["deep", "x.bin"])
+
+    def test_unlock_all_or_nothing(self):
+        b = self.browser()
+        self.lock_b(b)
+        real = os.rename
+        calls = []
+
+        def flaky(src, dst, *a, **k):
+            calls.append(src)
+            if ".dee-partial-" in str(src) and str(src).endswith("x.bin"):     # 'deep' moves first, then this fails
+                raise PermissionError(13, "in use by the test")
+            return real(src, dst, *a, **k)
+        with self.secrets(self.PW), mock.patch.object(dsize.os, "rename", flaky), \
+                mock.patch.object(dsize.time, "sleep", lambda s: None):
+            out = self.run_cmd(b, 'unlock "%s"' % self.folder_b)
+        self.assertIn("still locked, exactly as before", out)
+        self.assertEqual(sorted(os.listdir(self.folder_b)), [dsize.LOCK_TXT, dsize.LOCK_NAME])
+        with self.secrets(self.PW):
+            self.run_cmd(b, 'unlock "%s"' % self.folder_b)
+        self.assertEqual(sorted(os.listdir(self.folder_b)), ["deep", "x.bin"])
+
+    def test_busy_item_is_waited_for(self):
+        b = self.browser()
+        self.lock_b(b)
+        real = os.rename
+        n = {"fails": 2}
+
+        def busy(src, dst, *a, **k):
+            if ".dee-partial-" in str(src) and n["fails"]:
+                n["fails"] -= 1
+                raise PermissionError(13, "busy for a moment")
+            return real(src, dst, *a, **k)
+        with self.secrets(self.PW), mock.patch.object(dsize.os, "rename", busy), \
+                mock.patch.object(dsize.time, "sleep", lambda s: None):
+            out = self.run_cmd(b, 'unlock "%s"' % self.folder_b)
+        self.assertIn("unlocked", out)
+        self.assertEqual(sorted(os.listdir(self.folder_b)), ["deep", "x.bin"])
+
+    def test_log_relock_remove(self):
+        b = self.browser()
+        self.lock_b(b)
+        out = self.run_cmd(b, "lock list")
+        self.assertIn("locked", out)
+        self.assertIn("hint: blue door", out)
+        self.assertIn(self.folder_b, out)
+        self.assertNotIn(self.PW, slurp(dsize.lock_log_file()))
+        with self.secrets(self.PW):
+            self.run_cmd(b, "unlock 1")                                  # number from lock list
+        self.assertEqual(dsize.lock_state(self.folder_b), "unlocked")
+        self.assertIn("unlocked", self.run_cmd(b, "locks"))
+        self.assertIn("isn't in the lock log", self.run_cmd(b, 'relock "%s"' % os.path.join(self.root, "a")))
+        new = "another good passphrase here"
+        with self.secrets(new, new):
+            out = self.run_cmd(b, "relock 1", "LOCK 2 FILES", "")           # Enter keeps the old hint
+        self.assertIn("relocked", out)
+        self.assertIn("Hint: blue door", slurp(os.path.join(self.folder_b, dsize.LOCK_TXT)))
+        self.run_cmd(b, "lock list")
+        with self.secrets(new):
+            out = self.run_cmd(b, "lock remove 1")
+        self.assertIn("Lock removed", out)
+        self.assertEqual(sorted(os.listdir(self.folder_b)), ["deep", "x.bin"])
+        self.assertEqual(dsize.lock_log_load(), [])
+        self.assertIn("lock log is empty", self.run_cmd(b, "lock list"))
+
+    def test_remove_missing_entry(self):
+        gone = os.path.join(self.root, "gone")
+        dsize.lock_log_note(gone, "locked", hint="h", files=1, bytes=5)
+        b = self.browser()
+        self.assertIn("not found", self.run_cmd(b, "lock list"))
+        out = self.run_cmd(b, "lock remove 1", "y")
+        self.assertIn("Removed from the lock log", out)
+        self.assertEqual(dsize.lock_log_load(), [])
+
+    def test_leftovers_tidy(self):
+        lo = os.path.join(self.folder_b, "LOCKED by dsize_unsealed")
+        shutil.copytree(self.folder_b, lo + ".tmp")
+        os.rename(lo + ".tmp", lo)
+        lo2 = os.path.join(self.folder_b, "LOCKED by dsize_unsealed (2)")
+        write(os.path.join(lo2, "x.bin"), 999)                          # differs: kept
+        b = self.browser()
+        self.assertIn("left over", self.lock_b(b))                       # lock refuses until it is tidied
+        out = self.run_cmd(b, 'lock tidy "%s"' % self.folder_b, "y")
+        self.assertIn("all exact copies", out)
+        self.assertIn("1 differs", out)
+        self.assertFalse(os.path.exists(lo))
+        self.assertTrue(os.path.exists(lo2))
+
+    def test_aqs_and_finish(self):
+        self.assertEqual(dsize.aqs_paths(["D:\\a b\\Private\\", 'bad"name']),
+                         'System.ItemPathDisplay:="D:\\a b\\Private"')
+        self.assertIsNone(dsize.aqs_paths([]))
+        st = dsize.Stamp("check", 1000)
+        st.add(430)
+        st.finish(hold=0)
+        self.assertEqual(st.bytes, st.total)
+        st.close()
+        # the 43% bug: the stage name overwrote the drawing mode, so 'locking' never drew and close() cleared
+        # only one of the two lines
+        st = dsize.Stamp("lock", 1000)
+        st.mode = "anim"
+        self.assertIn("locking", "".join(st._render(0)))
+        st.phase("check", 500)
+        self.assertEqual(st.mode, "anim")
+        self.assertIn("checking", "".join(st._render(1)))
+
+    def test_cli_relock(self):
+        b = self.browser()
+        self.lock_b(b)
+        with self.secrets(self.PW):
+            self.run_cmd(b, 'unlock "%s"' % self.folder_b)
+        out = io.StringIO()
+        answers = iter(["LOCK 2 FILES", "", ""])
+        with mock.patch("builtins.input", lambda p="": next(answers, "")), contextlib.redirect_stdout(out), \
+                self.secrets(self.PW, self.PW):
+            dsize.cli_relock(self.folder_b)
+        self.assertIn("relocked", out.getvalue())
+        self.assertEqual(dsize.lock_state(self.folder_b), "locked")
+
+
+class TestProps1181(Base):
+    def test_props_keeps_numbers(self):
+        pics = os.path.join(self.root, "pics")
+        for n in ("a.txt", "b.txt", "c.txt"):
+            write(os.path.join(pics, n), 10)
+        os.chmod(os.path.join(pics, "b.txt"), 0o444)
+        b = self.browser()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "ls files")
+        names = [os.path.basename(r[3]) for r in b.last_rows[1]]
+        i = names.index("b.txt") + 1
+        before = b.last_rows
+        out = self.run_cmd(b, "props %d" % i)
+        self.assertIn("Read-only", out)
+        self.assertIn("b.txt", out)
+        self.assertIn("on", out)
+        self.assertIn("tweak", out)
+        self.assertIs(b.last_rows, before)                              # same list: tweak takes the same numbers
+        self.assertIn("Properties of 3 items", self.run_cmd(b, "props all"))
+        self.assertIn("Use:", self.run_cmd(b, "props"))
+        self.assertEqual(dsize.CMD_FAMILY["props"], "look")
+        self.assertIn("props", self.run_cmd(b, "help adv"))
+        self.assertIn("created", self.run_cmd(b, "help props").lower())
