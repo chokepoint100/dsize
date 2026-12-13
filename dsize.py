@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.18.1"
+VERSION = "1.18.2"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -4564,7 +4564,8 @@ def downloads_dir():
 
 def tree_entries(node, files=True, min_file=0, file_cap=TREE_FILE_CAP, folder_cap=TREE_FOLDER_CAP, job=None,
                  ratings=None):
-    """The rows of export tree, parent first: [parent index, name, size, files, date, kind, rating].
+    """The rows of export tree, parent first: [parent index, name, size, files, date, kind, rating, created].
+    created (1.18.2, for the CSV export) is the Created date where the system keeps one, else 0.
     Folders come from the scan; with files=True each folder's files are listed from the disk now (os.scandir,
     no file is opened). Files under min_file, and the smallest ones past file_cap, fold into one
     '(N smaller files)' row per folder; folders past folder_cap fold the same way. Returns (rows, stats)."""
@@ -4580,7 +4581,8 @@ def tree_entries(node, files=True, min_file=0, file_cap=TREE_FILE_CAP, folder_ca
     if len(order) > folder_cap:
         cut = heapq.nlargest(folder_cap, (n.size for n in order))[-1]
         keep_folder = cut
-    listed = {}                                 # id(node) -> [(size, mtime, name)] kept for now
+    listed = {}                                 # id(node) -> [(size, mtime, name, created)] kept for now
+    births = {}                                 # id(node) -> {sub-folder name: created} (free from the listing)
     tally = {}                                  # id(node) -> [files listed, bytes listed]
     heap = []                                   # the file_cap biggest sizes seen so far
     if files:
@@ -4606,7 +4608,12 @@ def tree_entries(node, files=True, min_file=0, file_cap=TREE_FILE_CAP, folder_ca
                             stats["unreadable"] += 1
                             break
                         try:
-                            if e.is_dir(follow_symlinks=False) or e.is_symlink():
+                            if e.is_symlink():
+                                continue
+                            if e.is_dir(follow_symlinks=False):
+                                if IS_WIN:
+                                    births.setdefault(id(n), {})[e.name] = int(
+                                        item_birth(e.stat(follow_symlinks=False)) or 0)
                                 continue
                             st = e.stat(follow_symlinks=False)
                         except OSError:
@@ -4622,7 +4629,7 @@ def tree_entries(node, files=True, min_file=0, file_cap=TREE_FILE_CAP, folder_ca
                             heapq.heapreplace(heap, sz)
                         else:
                             continue
-                        got.append((sz, st.st_mtime, e.name))
+                        got.append((sz, st.st_mtime, e.name, int(item_birth(st) or 0)))
             stats["listed"] += cnt
             if got:
                 listed[id(n)] = got
@@ -4635,12 +4642,17 @@ def tree_entries(node, files=True, min_file=0, file_cap=TREE_FILE_CAP, folder_ca
 
     def rate(p):
         return rated.get(_rv_key(p), 0) if rated else 0
+    try:
+        top_birth = int(item_birth(os.stat(lp(node.path()))) or 0)
+    except OSError:
+        top_birth = 0
     work = [(node, -1, node.path())]
     while work:
         n, parent, path = work.pop()
         me = len(rows)
+        born = top_birth if parent < 0 else births.get(id(n.parent), {}).get(n.name, 0)
         rows.append([parent, path if parent < 0 else n.name, n.size, n.files, int(n.newest or 0), TREE_KIND_FOLDER,
-                     rate(path)])
+                     rate(path), born])
         stats["folders"] += 1
         kids = []
         small_dirs = [0, 0, 0]                    # folders, bytes, files
@@ -4660,7 +4672,7 @@ def tree_entries(node, files=True, min_file=0, file_cap=TREE_FILE_CAP, folder_ca
         for sz, isfile, x in kids:
             if isfile:
                 fp = path + sep + x[2]
-                rows.append([me, x[2], sz, 1, int(x[1] or 0), TREE_KIND_FILE, rate(fp)])
+                rows.append([me, x[2], sz, 1, int(x[1] or 0), TREE_KIND_FILE, rate(fp), x[3]])
                 stats["files"] += 1
             else:
                 later.append(x)
@@ -4675,7 +4687,7 @@ def tree_entries(node, files=True, min_file=0, file_cap=TREE_FILE_CAP, folder_ca
                 bits.append("%s smaller file%s" % ("{:,}".format(nf), "" if nf == 1 else "s"))
                 stats["folded_files"] += nf
             rows.append([me, "(%s)" % " and ".join(bits), max(nb, 0) + small_dirs[1], max(nf, 0) + small_dirs[2],
-                         0, TREE_KIND_REST, 0])
+                         0, TREE_KIND_REST, 0, 0])
         # children folders are visited next, biggest first (the stack pops the last one first)
         for k in reversed(later):
             work.append((k, me, path + sep + k.name))
@@ -4737,7 +4749,11 @@ def read_marks_file(fn, limit=TREE_MARKS_MAX):
         text = f.read()
     info = {"root": "", "made": 0, "id": ""}
     raw = []
-    if text.lstrip().startswith("{"):
+    head = text.lstrip("\ufeff").split("\n", 1)[0].lower()
+    if fn.lower().endswith(".csv") or ("path" in head and "ticked" in head and not head.lstrip().startswith(("{", "<"))):
+        raw = marks_from_csv(text.lstrip("\ufeff"), limit)
+        info["made"] = os.path.getmtime(lp(fn))
+    elif text.lstrip().startswith("{"):
         try:
             doc = json.loads(text)
         except ValueError:
@@ -4830,6 +4846,57 @@ def read_marks_file(fn, limit=TREE_MARKS_MAX):
     return info, items
 
 
+MARKS_YES = ("yes", "y", "x", "1", "true", "ticked", "\u2713", "ja", "oui", "si")
+
+
+def marks_from_csv(text, limit=TREE_MARKS_MAX):
+    """1.18.2: the rows marked in a CSV (Save CSV in an export tree page, maybe edited in Excel): a 'ticked' column
+    of yes / y / x / 1 marks a row. Comma, semicolon (Excel in many countries) or tab. Untrusted: plain values
+    only, checked later like every marks file. Returns [(kind, path, size, mtime, rating)]."""
+    first = text.split("\n", 1)[0]
+    delim = ";" if first.count(";") > first.count(",") else "\t" if first.count("\t") > first.count(",") else ","
+    rd = csv.reader(io.StringIO(text), delimiter=delim)
+    try:
+        header = [h.strip().lower() for h in next(rd)]
+    except StopIteration:
+        raise ValueError("the CSV is empty")
+    if "path" not in header or "ticked" not in header:
+        raise ValueError("the CSV needs a path and a ticked column (Save CSV in an export tree page makes one)")
+    col = dict((h, i) for i, h in reversed(list(enumerate(header))))
+    val = lambda row, name: row[col[name]].strip() if name in col and col[name] < len(row) else ""
+    out = []
+    for row in rd:
+        if len(out) > limit:
+            break
+        if val(row, "ticked").lower() not in MARKS_YES:
+            continue
+        p = val(row, "path")
+        if p[:1] == "'" and p[1:2] in "=+-@":
+            p = p[1:]                               # the CSV guards cells Excel would run as formulas
+        kind = val(row, "kind").lower() or None
+        try:
+            sz = int(float(val(row, "size_bytes"))) if val(row, "size_bytes") else None
+        except ValueError:
+            sz = None
+        mt = None
+        try:
+            mt = float(val(row, "modified_ts")) if val(row, "modified_ts") else None
+        except ValueError:
+            mt = None
+        if mt is None and val(row, "modified"):
+            try:
+                mt = time.mktime(time.strptime(val(row, "modified")[:19], "%Y-%m-%d %H:%M:%S"))
+            except (ValueError, OverflowError):
+                mt = None
+        if kind not in ("file", "folder"):
+            try:
+                kind = "folder" if os.path.isdir(lp(p)) else "file"
+            except (OSError, ValueError):
+                kind = "file"
+        out.append((kind, p, sz, mt, val(row, "rating").upper() or None))
+    return out
+
+
 TREE_PAGE_CSS = """
 :root{--rating:#A3E635}@media (prefers-color-scheme: light){:root{--rating:#4D7C0F}}
 .tvbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
@@ -4877,7 +4944,12 @@ TREE_PAGE_HTML = """
 <button id="tv-tickshown" disabled title="Tick every item in the list shown (search, rated or ticked view)">Tick all shown</button>
 <button id="tv-untick">Untick all</button>
 <button id="tv-save" title="Download a copy of this page with your ticks kept in it">Save page with ticks</button>
-<button id="tv-export" title="Download the ticked items as a file for dsize: import marks">Export marks for dsize</button>
+<button id="tv-export" title="Download the ticked items as a file for dsize: import marks">Export marks for dsize</button></div>
+<div class="tvbar"><span class="lbl">CSV</span><select id="tv-csvwhat"><option value="shown">the list shown</option>
+<option value="ticked">ticked items</option><option value="all">everything in the page</option></select>
+<button id="tv-csv" title="Download a CSV (opens in Excel): path, name, type, size, dates, rating, ticked">Save CSV</button>
+<button id="tv-csvload" title="Tick the rows marked yes in the ticked column of a CSV">Load ticks from CSV</button>
+<input type="file" id="tv-csvfile" accept=".csv,text/csv" hidden>
 <span id="tv-note" class="meta"></span></div>
 <div id="tv" class="tv" tabindex="0"><div class="tvh"><span class="lf"><span class="ck">&#10003;</span><span class="rt">rate</span>
 <span class="sz">size</span><span class="bar">share</span><span class="pc"></span><span class="ct">files</span>
@@ -4886,7 +4958,9 @@ TREE_PAGE_HTML = """
 everything inside it. Your ticks stay in this browser; <b>Save page with ticks</b> keeps them in a copy of the page.
 <b>Export marks for dsize</b> saves them for dsize: type <b>import marks</b> there, check the list it shows, then
 use the usual commands (delete all, move all &lt;folder&gt;, copy all &lt;folder&gt;, mem add all ...). Nothing is
-changed from this page.</p>
+changed from this page. <b>Save CSV</b> keeps a record of the list shown, the ticked items or everything
+(path, name, type, size, modified, created, rating, ticked); type <b>yes</b> in its ticked column (Excel is fine)
+and <b>Load ticks from CSV</b> ticks those rows here again, or <b>import marks</b> in dsize reads the CSV.</p>
 """
 
 TREE_PAGE_JS = r"""
@@ -4985,6 +5059,42 @@ el('tv-export').addEventListener('click',function(){var items=[];ticked().forEac
  if(loc&&loc.t>emb.t){use=loc;src=loc.marks&&loc.marks.length?'ticks kept in this browser':''}
  (use.marks||[]).forEach(function(k){if(k>=0&&k<n&&K[k]!==2)tick[k]=1});
  if(src)note.textContent='Loaded '+src+'.'})();
+function two(x){return ('0'+x).slice(-2)}
+function dtm(t){if(!t)return '';var d=new Date(t*1000);return d.getFullYear()+'-'+two(d.getMonth()+1)+'-'+two(d.getDate())+' '+two(d.getHours())+':'+two(d.getMinutes())+':'+two(d.getSeconds())}
+function cell(v){v=v==null?'':String(v);if(/^[=+\-@\t\r]/.test(v))v="'"+v;return /[",;\r\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v}
+function csvText(list){var out=['ticked,kind,path,name,type,size_bytes,size,files,modified,modified_ts,created,rating'];
+ list.forEach(function(k){var nm=D[k][1],p=path(k),dot=nm.lastIndexOf('.'),ty=K[k]===0?'folder':(dot>0?nm.slice(dot+1).toLowerCase():'');
+  out.push([tick[k]?'yes':covered(k)?'inside':'',K[k]===0?'folder':'file',p,P[k]<0?p:nm,ty,S[k],hs(S[k]),K[k]===0?D[k][3]:1,
+   dtm(D[k][4]),D[k][4]||'',dtm(D[k][7]||0),D[k][6]||''].map(cell).join(','))});
+ return '\ufeff'+out.join('\r\n')+'\r\n'}
+el('tv-csv').addEventListener('click',function(){var w=el('tv-csvwhat').value,list=[],k;
+ if(w==='all'){for(k=0;k<n;k++)list.push(k)}else if(w==='ticked'){list=ticked().filter(function(k){return !covered(k)})}else list=vis.slice();
+ list=list.filter(function(k){return K[k]!==2});
+ if(!list.length){note.textContent=w==='ticked'?'Tick something first.':'Nothing in that list.';return}
+ var name='dsize-'+(w==='all'?'all':w==='ticked'?'ticked':'list')+'-'+stamp()+'.csv';download(csvText(list),name,'text/csv');
+ note.textContent='Saved '+name+' ('+list.length.toLocaleString()+' row'+(list.length===1?'':'s')+'). Type yes in its ticked column to mark rows, then Load ticks from CSV or, in dsize,  import marks.'});
+function parseCSV(t){if(t.charCodeAt(0)===0xFEFF)t=t.slice(1);var nl=t.search(/[\r\n]/),head=nl<0?t:t.slice(0,nl);
+ var dl=head.indexOf(',')<0&&head.indexOf(';')>=0?';':head.indexOf(',')<0&&head.indexOf('\t')>=0?'\t':',';
+ var rows=[],row=[],f='',q=false;for(var i=0;i<t.length;i++){var c=t[i];
+  if(q){if(c==='"'){if(t[i+1]==='"'){f+='"';i++}else q=false}else f+=c}
+  else if(c==='"')q=true;else if(c===dl){row.push(f);f=''}
+  else if(c==='\n'||c==='\r'){if(c==='\r'&&t[i+1]==='\n')i++;row.push(f);rows.push(row);row=[];f=''}else f+=c}
+ if(f||row.length){row.push(f);rows.push(row)}return rows}
+var YES={'yes':1,'y':1,'x':1,'1':1,'true':1,'ticked':1,'\u2713':1,'ja':1,'oui':1,'si':1};
+el('tv-csvload').addEventListener('click',function(){el('tv-csvfile').click()});
+el('tv-csvfile').addEventListener('change',function(){var inp=this,f=inp.files&&inp.files[0];if(!f)return;var rd=new FileReader();
+ rd.onload=function(){inp.value='';var rows=parseCSV(String(rd.result||''));if(!rows.length){note.textContent='That CSV is empty.';return}
+  var h=rows[0].map(function(x){return x.trim().toLowerCase()}),ip=h.indexOf('path'),it=h.indexOf('ticked');
+  if(ip<0||it<0){note.textContent='That CSV has no path and ticked columns (Save CSV here makes one).';return}
+  var win=SEP==='\\',key=function(p){p=p.replace(/^'(?=[=+\-@])/,'');return win?p.toLowerCase():p},map={};
+  for(var k=0;k<n;k++){if(K[k]!==2)map[key(path(k))]=k}
+  var hit=[],miss=0;for(var r=1;r<rows.length;r++){var row=rows[r];if(row.length<=Math.max(ip,it))continue;
+   if(!YES[String(row[it]).trim().toLowerCase()])continue;var m=map[key(row[ip].trim())];if(m===undefined)miss++;else hit.push(m)}
+  if(!hit.length){note.textContent='No row of that CSV is marked yes in ticked'+(miss?' and found in this page ('+miss+' not in it)':'')+'.';return}
+  if(ticked().length&&window.confirm('Replace the ticks you have now with the '+hit.length+' from the CSV? (Cancel adds them)'))tick.fill(0);
+  hit.forEach(function(k){tick[k]=1});changed(true);
+  note.textContent='Ticked '+hit.length.toLocaleString()+' from '+f.name+(miss?' · '+miss.toLocaleString()+' not in this page (left out)':'')+'.'};
+ rd.readAsText(f)});
 changed(false);rebuild();
 })();
 """
@@ -7208,6 +7318,54 @@ def path_trouble(path, name):
     return None
 
 
+_TYPE_CACHE = {}
+
+
+def file_type_info(p, is_dir=False):
+    """1.18.2 (props): (type name, opens with) as Explorer shows them, by extension, cached. Windows: the type
+    name from the shell (SHGetFileInfoW, by extension only - the file is not opened) and the default app's
+    name from the file association (AssocQueryStringW). Elsewhere: 'JPG file' and '-'."""
+    if is_dir:
+        return ("File folder", "File Explorer" if IS_WIN else "-")
+    ext = os.path.splitext(p)[1].lower()
+    if ext in _TYPE_CACHE:
+        return _TYPE_CACHE[ext]
+    tname = ("%s file" % ext[1:].upper()) if ext else "File"
+    app = "-"
+    if IS_WIN:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class SHFILEINFOW(ctypes.Structure):
+                _fields_ = [("hIcon", wintypes.HANDLE), ("iIcon", ctypes.c_int), ("dwAttributes", wintypes.DWORD),
+                            ("szDisplayName", wintypes.WCHAR * 260), ("szTypeName", wintypes.WCHAR * 80)]
+            info = SHFILEINFOW()
+            sh = ctypes.windll.shell32
+            sh.SHGetFileInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.UINT,
+                                          wintypes.UINT]
+            sh.SHGetFileInfoW.restype = ctypes.c_size_t
+            # SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES: by name only, the file itself is not touched
+            if sh.SHGetFileInfoW("x" + ext, 0x80, ctypes.byref(info), ctypes.sizeof(info), 0x400 | 0x10):
+                tname = info.szTypeName or tname
+            if ext:
+                aq = ctypes.windll.shlwapi.AssocQueryStringW
+                aq.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPWSTR,
+                               ctypes.POINTER(wintypes.DWORD)]
+                aq.restype = ctypes.c_long
+                buf = ctypes.create_unicode_buffer(512)
+                n = wintypes.DWORD(512)
+                # ASSOCF_NOTRUNCATE | ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME
+                if aq(0x20 | 0x400, 4, ext, None, buf, ctypes.byref(n)) == 0 and buf.value:
+                    app = buf.value
+                else:
+                    app = "(no app set)"
+        except Exception:
+            pass
+    _TYPE_CACHE[ext] = (tname, app)
+    return tname, app
+
+
 # ---------- tweak: dates and attributes ----------
 ATTR_HIDDEN = 0x2
 
@@ -7383,7 +7541,7 @@ def lock_text(folder, hint):
         "Its files are sealed in \"%s\" with a passphrase." % LOCK_NAME,
         "Hint: %s" % (hint or "(no hint)"),
         "",
-        "To unlock: right-click the folder and choose  Unlock with dsize,",
+        "To unlock: right-click the folder and choose  Unlock with DSIZE,",
         "or in dsize type:  unlock \"%s\"" % folder,
         "Without the passphrase the files can't be opened, not even by dsize.",
         "",
@@ -7402,7 +7560,7 @@ def lock_hint(folder):
 
 
 def lock_open_command(verb="unlock"):
-    """What 'Unlock with dsize' / 'Relock with dsize' runs: the launcher of the portable package when it is there."""
+    """What 'Unlock with DSIZE' / 'Relock with DSIZE' runs: the launcher of the portable package when it is there."""
     here = os.path.dirname(os.path.abspath(__file__))
     launcher = os.path.join(here, "dsize-%s.cmd" % verb)
     if os.path.isfile(launcher):
@@ -7413,7 +7571,7 @@ def lock_open_command(verb="unlock"):
 # 1.18.1: the right-click entries show only where they fit. Windows can't look inside a folder to see whether it
 # is locked, so dsize gives each entry an AppliesTo list of exact folder paths from its lock log: Unlock on the
 # folders that are locked now, Relock on folders that were unlocked and are still in the log.
-LOCK_VERBS = {"unlock": (LOCK_VERB, "Unlock with dsize"), "relock": ("dsize.relock", "Relock with dsize")}
+LOCK_VERBS = {"unlock": (LOCK_VERB, "Unlock with DSIZE"), "relock": ("dsize.relock", "Relock with DSIZE")}
 
 
 def _verb_key(verb):
@@ -7451,7 +7609,7 @@ def lock_menu_refresh():
         return None
     import winreg
     want = {"unlock": [], "relock": []}
-    for e in lock_log_load():
+    for e in lock_log_current()[0]:
         st = lock_state(e)
         if st == "locked":
             want["unlock"].append(e["path"])
@@ -7467,6 +7625,9 @@ def lock_menu_refresh():
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base) as k:
                 winreg.SetValueEx(k, "MUIVerb", 0, winreg.REG_SZ, label)
                 winreg.SetValueEx(k, "AppliesTo", 0, winreg.REG_SZ, q)
+                ico = dee_icon_file(verb)
+                if ico:
+                    winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, ico)
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base + r"\command") as k:
                 winreg.SetValue(k, "", winreg.REG_SZ, lock_open_command(verb))
         return None
@@ -7498,6 +7659,87 @@ def lock_register(on=True):
         return None
     except OSError as ex:
         return str(ex)
+
+
+# 1.18.2 (Chokepoint Labs): Dee on the right-click entries so they stand out. Drawn here (no image file to ship): Dee's
+# round face with pie-chart eyes, teal for Unlock, violet for Relock. PNG images inside an .ico (Vista and later).
+DEE_ICON_COLOURS = {"unlock": ((0x2D, 0xD4, 0xBF), (0x25, 0x63, 0xEB)), "relock": ((0xC0, 0x84, 0xFC), (0x7C, 0x3A, 0xED))}
+
+
+def _png(w, h, px):
+    """px: bytes RGBA, row by row -> PNG file bytes (stdlib zlib)."""
+    raw = b"".join(b"\x00" + px[y * w * 4:(y + 1) * w * 4] for y in range(h))
+
+    def chunk(kind, data):
+        c = _st.pack(">I", len(data)) + kind + data
+        return c + _st.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", _st.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def _dee_pixels(size, variant):
+    import math
+    top, bot = DEE_ICON_COLOURS.get(variant, DEE_ICON_COLOURS["unlock"])
+    out = bytearray()
+    ss = 4                                       # 4 x 4 samples per pixel (smooth edges)
+    eyes = ((0.34, 0.46), (0.66, 0.46))
+    for y in range(size):
+        for x in range(size):
+            acc = [0.0, 0.0, 0.0, 0.0]
+            for sy in range(ss):
+                for sx in range(ss):
+                    u = (x + (sx + 0.5) / ss) / size
+                    v = (y + (sy + 0.5) / ss) / size
+                    col = None
+                    if (u - 0.5) ** 2 / 0.47 ** 2 + (v - 0.52) ** 2 / 0.42 ** 2 <= 1:       # the round body
+                        f = min(1.0, max(0.0, (v - 0.1) / 0.85))
+                        col = tuple(int(top[i] + (bot[i] - top[i]) * f) for i in range(3))
+                        for ex, ey in eyes:
+                            d = math.hypot(u - ex, v - ey)
+                            if d <= 0.13:
+                                col = (255, 255, 255)
+                                ang = (math.atan2(u - ex, -(v - ey)) + 2 * math.pi) % (2 * math.pi)
+                                if d <= 0.09 and ang <= 1.5 * math.pi:                       # pie eye, 3/4 full
+                                    col = (0x0F, 0x17, 0x2A)
+                        d = math.hypot(u - 0.5, v - 0.6)                                       # the smile
+                        if 0.17 <= d <= 0.22 and v > 0.66 and abs(u - 0.5) < 0.16:
+                            col = (0x0F, 0x17, 0x2A)
+                    if col:
+                        acc[0] += col[0]
+                        acc[1] += col[1]
+                        acc[2] += col[2]
+                        acc[3] += 1
+            n = acc[3]
+            if n:
+                out += bytes((int(acc[0] / n), int(acc[1] / n), int(acc[2] / n), int(255 * n / (ss * ss))))
+            else:
+                out += b"\x00\x00\x00\x00"
+    return bytes(out)
+
+
+def dee_icon(variant="unlock", sizes=(16, 24, 32, 48)):
+    """An .ico file (bytes) with Dee at each size."""
+    pngs = [(s, _png(s, s, _dee_pixels(s, variant))) for s in sizes]
+    head = _st.pack("<HHH", 0, 1, len(pngs))
+    off = 6 + 16 * len(pngs)
+    ents, data = b"", b""
+    for s, png in pngs:
+        ents += _st.pack("<BBBBHHII", s % 256, s % 256, 0, 0, 1, 32, len(png), off + len(data))
+        data += png
+    return head + ents + data
+
+
+def dee_icon_file(variant):
+    """Write Dee's icon for a right-click entry into the data folder (once) and return its path, or None."""
+    p = os.path.join(data_dir(), "dee-%s.ico" % variant)
+    try:
+        if not os.path.isfile(p):
+            with open(p + ".tmp", "wb") as f:
+                f.write(dee_icon(variant))
+            os.replace(p + ".tmp", p)
+        return p
+    except OSError:
+        return None
 
 
 # ---------- 1.18.1: the lock log - every folder locked with dsize on this PC ----------
@@ -7534,14 +7776,14 @@ def _lkey(p):
 
 
 def lock_log_find(folder, items=None):
-    items = lock_log_load() if items is None else items
+    items = lock_log_current()[0] if items is None else items
     k = _lkey(folder)
     return next((e for e in items if _lkey(e["path"]) == k), None)
 
 
 def lock_log_note(folder, status, **fields):
     """Add or update the folder's line in the lock log, then fix the right-click entries."""
-    items = lock_log_load()
+    items = lock_log_current()[0]
     e = lock_log_find(folder, items)
     if e is None:
         e = {"path": folder}
@@ -7549,6 +7791,9 @@ def lock_log_note(folder, status, **fields):
     e["path"] = folder
     e["status"] = status
     e[status] = time.time()
+    v = vol_id(folder)
+    if v:
+        e["vol"] = v                    # 1.18.2: found again when the drive comes back under another letter
     e.update(dict((k, v) for k, v in fields.items() if v is not None))
     lock_log_save(items)
     lock_menu_refresh()
@@ -7562,6 +7807,99 @@ def lock_log_drop(folder):
     lock_log_save(keep)
     lock_menu_refresh()
     return len(keep) != len(items)
+
+
+# ---------- 1.18.2: a locked folder on a USB drive that comes back under another letter ----------
+def vol_id(path):
+    """Which volume a folder is on: {'guid', 'serial', 'label', 'root', 'rel'} (Windows), or None. The volume GUID
+    stays the same on this PC whatever letter Windows gives the drive; the serial is kept as a second way to
+    match (it is the same on any PC)."""
+    if not IS_WIN:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.windll.kernel32
+        buf = ctypes.create_unicode_buffer(1024)
+        if not k.GetVolumePathNameW(lp(path), buf, 1024):
+            return None
+        root = buf.value
+        if root.startswith("\\\\?\\") and not root.startswith("\\\\?\\Volume"):
+            root = root[4:]
+        g = ctypes.create_unicode_buffer(64)
+        guid = g.value if k.GetVolumeNameForVolumeMountPointW(root, g, 64) else ""
+        name, fs = ctypes.create_unicode_buffer(261), ctypes.create_unicode_buffer(261)
+        serial = wintypes.DWORD(0)
+        ok = k.GetVolumeInformationW(root, name, 261, ctypes.byref(serial), None, None, fs, 261)
+        rel = os.path.relpath(path, root) if os.path.splitdrive(path)[0].lower() == os.path.splitdrive(root)[0].lower() \
+            else None
+        if rel is None or rel.startswith(".."):
+            return None
+        return {"guid": guid, "serial": "%08X" % serial.value if ok else "", "label": name.value if ok else "",
+                "root": root, "rel": rel}
+    except Exception:
+        return None
+
+
+def vol_roots():
+    """The drive roots there are now: ['C:\\\\', 'E:\\\\', ...] (Windows)."""
+    if not IS_WIN:
+        return []
+    try:
+        import ctypes
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+    except Exception:
+        return []
+    return ["%s:\\" % chr(65 + i) for i in range(26) if mask >> i & 1]
+
+
+def vol_find(v):
+    """The root where that volume is mounted now (GUID first, then serial + label), or None."""
+    if not v:
+        return None
+    by_serial = None
+    for root in vol_roots():
+        now = vol_id(root)
+        if not now:
+            continue
+        if v.get("guid") and now["guid"] == v["guid"]:
+            return root
+        if v.get("serial") and now["serial"] == v["serial"] and now.get("label", "") == v.get("label", ""):
+            by_serial = by_serial or root
+    return by_serial
+
+
+def lock_log_relocate(items):
+    """Entries whose folder isn't at its path any more but whose drive is back under another letter: point them at
+    the new place (when the folder is really there). Returns [(old, new)] changed; the caller saves."""
+    moved = []
+    for e in items:
+        v = e.get("vol")
+        if not v or not v.get("rel") or os.path.isdir(lp(e["path"])):
+            continue
+        root = vol_find(v)
+        if not root:
+            continue
+        cand = os.path.join(root, v["rel"])
+        if _lkey(cand) == _lkey(e["path"]) or not os.path.isdir(lp(cand)):
+            continue
+        if any(_lkey(x["path"]) == _lkey(cand) for x in items if x is not e):
+            continue
+        moved.append((e["path"], cand))
+        e.setdefault("was", [])
+        e["was"] = ([e["path"]] + [w for w in e["was"] if isinstance(w, str)])[:5]
+        e["path"] = cand
+        e["vol"] = dict(v, root=root)
+    return moved
+
+
+def lock_log_current():
+    """The lock log with drives that came back under another letter followed. Returns (items, moved)."""
+    items = lock_log_load()
+    moved = lock_log_relocate(items) if IS_WIN else []
+    if moved:
+        lock_log_save(items)
+    return items, moved
 
 
 def lock_state(e):
@@ -7606,7 +7944,7 @@ def new_passphrase(what="sealed"):
 def lock_flow(folder, relock=False):
     """Check, show, ask LOCK n FILES, passphrase twice, hint; seal, read back, delete the originals PERMANENTLY.
     relock: a folder from the lock log that was unlocked - the old hint is offered. Returns
-    {'files', 'bytes', 'hint', 'out', 'left'} or None. Used by lock, relock and 'Relock with dsize'."""
+    {'files', 'bytes', 'hint', 'out', 'left'} or None. Used by lock, relock and 'Relock with DSIZE'."""
     why = lock_refusal(folder)
     if why:
         print("Refusing to lock %s: %s." % (folder, why))
@@ -7940,7 +8278,7 @@ def _cli_close():
 
 
 def cli_unlock(folder):
-    """'Unlock with dsize' (right-click on a locked folder): unlock it here, show it, wait for Enter."""
+    """'Unlock with DSIZE' (right-click on a locked folder): unlock it here, show it, wait for Enter."""
     folder = _cli_window("unlock", folder)
     if not os.path.isdir(lp(folder)):
         print("%s is not there." % folder)
@@ -7955,7 +8293,7 @@ def cli_unlock(folder):
 
 
 def cli_relock(folder):
-    """'Relock with dsize' (right-click on a folder that was unlocked): the full lock screen, typed LOCK n FILES,
+    """'Relock with DSIZE' (right-click on a folder that was unlocked): the full lock screen, typed LOCK n FILES,
     a new passphrase twice (never saved), the old hint offered."""
     folder = _cli_window("relock", folder)
     if not os.path.isdir(lp(folder)):
@@ -9860,7 +10198,7 @@ def meta_matches(meta, filters):
 
 
 # ---------- 1.12.1: view codes (Chokepoint Labs) ----------
-# Every list or view gets a 3-character code for this run, shown in the prompt: goto <code> brings it back.
+# Every list or view gets a 3-character code for this run, shown on its title line (1.18.2; before: in the prompt): goto <code> brings it back.
 CODE_ALPHABET = "0123456789abcdefghjkmnpqrtuvwxy"      # 31 characters: no i l o s z (they look like 1 1 0 5 2)
 CODE_LOOKALIKE = {"o": "0", "i": "1", "l": "1", "s": "5", "z": "2"}
 VIEWS_KEPT = 200                                       # the newest 200 views can be recalled; codes are never reused
@@ -10140,6 +10478,7 @@ class _Capture(object):
         self.parts = []
         self.size = 0
         self.cut = False
+        self.asked = False            # a question went to the console (not copied): line counts are off
 
     def write(self, text):
         if text and "\r" not in text and not _MOTION_RE.search(text) and \
@@ -10780,7 +11119,8 @@ class TidyMixin(object):
     def do_props(self, arg):
         r"""props <#s|all|mem ...|last|review ...>   look at the dates and attributes of items, nothing is changed:
                  Modified (what Explorer's Date modified shows), Created, Taken (a photo's or video's own date,
-                 from inside the file), read-only and hidden (on in colour, off dimmed).
+                 from inside the file), read-only and hidden (on in colour, off dimmed), and under each item its
+                 type and the app it opens with (as Explorer shows them, from the file's extension).
                  The numbers stay those of the list you picked from, so  tweak  uses them as they are:
                  props 1-5   then   tweak 1-5 date from taken | tweak 2 readonly off | tweak 3 hidden on
                  A taken date in the warning colour differs from the modified date by more than a minute."""
@@ -10804,7 +11144,8 @@ class TidyMixin(object):
         fdt = lambda t: fd(t, "-") + (" %s" % time.strftime("%H:%M", time.localtime(t)) if t else "      ")
         print("%sProperties of %d item%s%s  %s" % (C["b"], len(rows), "" if len(rows) == 1 else "s", C["x"],
                                                    T.c("meta", "(%s)" % self.pick_desc)))
-        print(T.c("meta", "    #  Modified          Created           Taken             Read-only  Hidden  Name"))
+        print(T.c("meta", "    #  Modified          Created           Taken             Read-only  Hidden  Name"
+                          "   (type %s opens with, below)" % T.g("dot")))
         onoff = lambda v: T.c("warn", "on ") if v else T.c("meta", "off")
         differ = 0
         for n, (t, sz, mt, p) in zip(nums[:self._cap(300)], rows[:self._cap(300)]):
@@ -10827,6 +11168,10 @@ class TidyMixin(object):
             print("  %s  %s  %s  %s  %s        %s     %s" % (
                 self._rn(n, p), T.date(fdt(st.st_mtime)), T.date(fdt(birth)) if birth else T.c("meta", "-".ljust(16)),
                 tk, onoff(at["ro"]), onoff(at["hidden"]), name))
+            tname, app = file_type_info(p, t == "folder")       # 1.18.2 (Chokepoint Labs): type and opens with
+            print("  %s  %s %s %s" % (" " * vis_len(self._rn(n, p)), T.c("explain", tname), T.c("meta", T.g("dot") +
+                                                                                            " opens with"),
+                                      T.c("explain", app) if app not in ("-", "(no app set)") else T.c("meta", app)))
         if len(rows) > 300 and not self._limit:
             print(T.c("meta", "  ... and %d more (props <#s> for the rest)" % (len(rows) - 300)))
         self._meta_save()
@@ -11092,7 +11437,7 @@ class TidyMixin(object):
                  lock tidy <#|folder|here> folders an older unlock left behind (LOCKED by dsize_unsealed): files that
                                    are exact copies go to the Recycle Bin after y; anything different stays
                  lock register | lock unregister   right-click entries for your Windows account (no admin):
-                                   "Unlock with dsize" shows only on folders that are locked now and "Relock with
+                                   "Unlock with DSIZE" shows only on folders that are locked now and "Relock with
                                    dsize" only on folders from the log that are unlocked (Windows 11: Show more
                                    options). Windows can't see inside a folder, so dsize gives Explorer the exact
                                    list from the lock log and updates it after every lock, unlock and remove. A
@@ -11120,11 +11465,11 @@ class TidyMixin(object):
                 print("%s Could not change it: %s" % (T.mark("warn"), err))
             elif low == "register":
                 save_setting("lock_offer", None)
-                print("%s Right-click a locked folder: Unlock with dsize; an unlocked one from  lock list: Relock with"
+                print("%s Right-click a locked folder: Unlock with DSIZE; an unlocked one from  lock list: Relock with"
                       " dsize. Other folders show neither." % T.mark("done"))
                 print(T.c("meta", "  Runs: %s" % lock_open_command()))
             else:
-                print("%s Unlock / Relock with dsize removed from the right-click menu." % T.mark("done"))
+                print("%s Unlock / Relock with DSIZE removed from the right-click menu." % T.mark("done"))
             return
         if wl in ("list", "log", "ls"):
             return self.do_locks(rest)
@@ -11156,7 +11501,7 @@ class TidyMixin(object):
         if not res:
             return
         self._recount(folder)
-        print(T.hint("Open it again:  unlock \"%s\"%s" % (folder, "   or right-click the folder: Unlock with dsize"
+        print(T.hint("Open it again:  unlock \"%s\"%s" % (folder, "   or right-click the folder: Unlock with DSIZE"
                                                              if IS_WIN and lock_registered() else "")))
         self.last_rows = (None, [])
         self.last_list = []
@@ -11182,7 +11527,9 @@ class TidyMixin(object):
 
     def do_locks(self, arg):
         """locks   (same as  lock list)  every folder locked with dsize on this PC, numbered (help lock)"""
-        items = lock_log_load()
+        items, moved = lock_log_current()
+        if moved:
+            lock_menu_refresh()
         if not items:
             print("The lock log is empty: no folder has been locked with dsize %s on this PC." % VERSION)
             print(T.hint("lock <#|folder>  locks one"))
@@ -11201,6 +11548,15 @@ class TidyMixin(object):
                                                 T.size(hs(int(e.get("bytes") or 0)), 9),
                                                 T.c("meta", "hint: %s" % (e.get("hint") or "(none)"))))
             print("        %s" % e["path"])
+            if any(_lkey(new) == _lkey(e["path"]) for _, new in moved):
+                old = next(o for o, new in moved if _lkey(new) == _lkey(e["path"]))
+                print("        %s" % T.c("ok", "found on %s now (was %s): the drive came back under another letter"
+                                         % (os.path.splitdrive(e["path"])[0], os.path.splitdrive(old)[0])))
+            elif st == "missing" and e.get("vol"):
+                v = e["vol"]
+                print("        %s" % T.c("meta", "on the drive %s%s - plug it in (any letter), then  lock list  again"
+                                         % (v.get("label") or "with serial", " " + v["serial"] if not v.get("label")
+                                            else "")))
             rows.append(("folder", int(e.get("bytes") or 0), when, e["path"]))
         self.remember("lock list", rows)
         print(T.hint("Next:  unlock <#>  |  relock <#>  |  lock remove <#>  |  cd <#>"))
@@ -11288,13 +11644,13 @@ class TidyMixin(object):
         if not IS_WIN or lock_registered() or load_settings().get("lock_offer") == "no":
             return
         try:
-            ans = input("Add 'Unlock with dsize' / 'Relock with dsize' to the right-click menu of your locked folders?"
+            ans = input("Add 'Unlock with DSIZE' / 'Relock with DSIZE' to the right-click menu of your locked folders?"
                         " (your Windows account only) [y/N] ")
         except (EOFError, KeyboardInterrupt):
             ans = ""
         if ans.strip().lower() in ("y", "yes"):
             err = lock_register(True)
-            print("  %s" % ("Done: right-click this folder, Unlock with dsize. Other folders don't show it." if not err
+            print("  %s" % ("Done: right-click this folder, Unlock with DSIZE. Other folders don't show it." if not err
                             else "Could not add it: %s" % err))
         else:
             save_setting("lock_offer", "no")
@@ -11684,7 +12040,8 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
             pc, gc = "\033[36m", "\033[32m"           # cc: the badge already uses only basic codes
         mem = " %s[mem %d]%s" % (gc, nmem, xc) if nmem else ""
         code = getattr(self, "view_code", None)
-        mem += " (%s%s%s)" % (cc, code, xc if cc else "") if code else ""
+        if not self._code_on_title():         # 1.18.2: the code sits on the list's title line instead
+            mem += " (%s%s%s)" % (cc, code, xc if cc else "") if code else ""
         self.prompt = "%s%s%s [%s]%s > " % (pc, self.cur.path(), xc, hs(self.cur.size), mem)
         if not IS_WIN and self.completekey and "readline" in sys.modules:
             self.prompt = _ANSI_RE.sub(lambda m: "\001" + m.group(0) + "\002", self.prompt)   # GNU readline widths
@@ -12073,6 +12430,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
 
         def plain_input(prompt=""):       # questions (confirmations...) talk to the real console, not the copy
             prev = sys.stdout
+            cap.asked = True
             sys.stdout = real
             try:
                 return real_input(prompt)
@@ -12553,7 +12911,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
     CHANGE_WORDS = ("delete", "perma", "move", "restore", "keep", "copy", "paste")
 
     def _after_cmd(self, line, before, cap):
-        """A command that put a new list on screen gets a new code for this run (shown in the prompt)."""
+        """A command that put a new list on screen gets a new code for this run (shown on its title line)."""
         if self._in_goto or self.last_rows is before:
             return
         words = line.strip().lower().split()
@@ -12582,6 +12940,43 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         self.view_code = code
         self._hist_push(code)
         self.set_prompt()
+        if self._code_on_title():
+            self._title_badge(cap, code)
+
+    @staticmethod
+    def _code_on_title():
+        """1.18.2 (Chokepoint Labs): the view code goes on the list's title line, not in the prompt (the prompt no longer
+        shifts). Needs a console that moves the cursor (VT) and colours; otherwise it stays in the prompt."""
+        return bool(T.vt and T.color != "none" and not T.reader)
+
+    def _title_badge(self, cap, code):
+        """Write '(f7b)' at the end of the first line the command printed (its title or column header), by moving
+        the cursor up and back. When that line is off screen, the output asked a question, or it doesn't fit,
+        the code goes on a line of its own under the list instead."""
+        badge = "  (%s%s%s)" % (T.code("code"), code, C["x"])
+        blen = len(code) + 4
+        out = sys.stdout
+        lines = cap.lines()
+        text = "".join(cap.parts)
+        cols = max(20, term_cols())
+        rows_of = lambda l: max(1, -(-vis_len(l) // cols))
+        idx = next((i for i, l in enumerate(lines) if _ANSI_RE.sub("", l).strip()), None)
+        ok = idx is not None and not cap.cut and not cap.asked and text.endswith("\n")
+        if ok:
+            k = sum(rows_of(l) for l in lines[idx:])
+            title = lines[idx]
+            up = k - (rows_of(title) - 1)
+            title = _ANSI_RE.sub("", title).rstrip()          # the badge may sit on the line's trailing spaces
+            col = vis_len(title) - (rows_of(title) - 1) * cols
+            ok = 0 < up < shutil.get_terminal_size((100, 24)).lines - 1 and col + blen < cols - 1
+        try:
+            if ok:
+                out.write("\0337\033[%dA\033[%dG%s\0338" % (up, col + 1, badge))
+            else:
+                out.write("%s\n" % badge)
+            out.flush()
+        except Exception:
+            pass
 
     def _new_code(self):
         if len(self.codes_used) >= len(CODE_ALPHABET) ** 3:
@@ -12603,15 +12998,16 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
 
     def do_goto(self, arg):
         """goto <code>   go back to a list or view from earlier in this run: the same folder and the same
-                 numbered list, so  3,  open 3,  delete 3 ... work on it again. The code is in the prompt:
-                 C:\\dsize-test [113.6 MB] (f7b) >      Codes last until dsize closes; the last 200 views are kept.
+                 numbered list, so  3,  open 3,  delete 3 ... work on it again. The code is at the end of the list's
+                 first line, e.g.   #   Size   %  ...  Name  (f7b)   (in the prompt where the console can't
+                 move the cursor). Codes last until dsize closes; the last 200 views are kept.
                  ls and tree views are drawn again from the scan as it is now; other lists are shown as they were.
 goto            the most recent codes, newest first"""
         a = norm_code(arg)
         if not a or a in ("list", "?", "all"):
             return self._goto_list(30 if a == "all" else 12)
         if not re.match(r"^[%s]{3}$" % CODE_ALPHABET, a):
-            print(T.hint("A view code has 3 characters, e.g.  goto f7b  (it is in the prompt in brackets). goto on its"
+            print(T.hint("A view code has 3 characters, e.g.  goto f7b  (it is at the end of the list's first line, in brackets). goto on its"
                          " own lists the recent ones."))
             return
         snap = self.views.get(a)
@@ -12697,7 +13093,7 @@ prev 3 | next 2  several steps at once.   goto <code>  jumps straight to one vie
 
     def _goto_list(self, n):
         if not self.views:
-            print(T.hint("No views yet. Every list (ls, tree, top, scour, dupes ...) gets a code in the prompt, e.g. (f7b)."))
+            print(T.hint("No views yet. Every list (ls, tree, top, scour, dupes ...) gets a code on its first line, e.g. (f7b)."))
             return
         print("%sRecent views (goto <code>):%s" % (C["b"], C["x"]))
         for code, v in list(reversed(self.views.items()))[:n]:
@@ -13122,7 +13518,7 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
     COLOUR_LEGEND = (
         ("row", "  7", "list row numbers", "the numbers you type: 7, open 7, delete 1-5 (also in Next: hints and help)"),
         ("group", "Group 2", "group numbers", "dupes and similar groups: dupes clean 2, dupes keep new 2-4"),
-        ("code", "ngq", "view codes", "in the prompt and the goto list: goto ngq"),
+        ("code", "ngq", "view codes", "on a list's title line and the goto list: goto ngq"),
         ("value", "1.4 GB", "sizes", "every size column"),
         ("count", "7,753", "file and folder counts", "how many files a folder holds"),
         ("date", "2026-12-06", "dates", "newest file / last changed"),
@@ -14794,7 +15190,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
     def do_import(self, arg):
         """import marks [file] [changed]   load what you ticked in an export tree page, as a numbered list
                  import marks            the newest marks file in Downloads (or dsize_reports): the .json that
-                                         Export marks for dsize  saves, or a page saved with its ticks
+                                         Export marks for dsize  saves, a page saved with its ticks, or a
+                                         CSV from  Save CSV  (rows with yes / x / 1 in its ticked column;
+                                         comma or semicolon, edited in Excel is fine)
                  import marks D:\\x\\dsize-marks-20261213_1030.json   a given file
                  import marks changed    also load items whose size or date changed since the page was made
                  Every item is checked on the disk first; changed and missing ones are listed and left out.
@@ -14916,7 +15314,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             return None
         found = []
         for d in places:
-            for pat in ("dsize-marks-*.json", "*-ticked.html", "*-ticked (*).html"):
+            for pat in ("dsize-marks-*.json", "*-ticked.html", "*-ticked (*).html", "dsize-ticked-*.csv", "dsize-list-*.csv",
+                        "dsize-all-*.csv"):
                 found.extend(glob.glob(os.path.join(d, pat)))
         if not found:
             print("No marks file found in %s or %s." % tuple(places))
@@ -20116,7 +20515,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sTree    %s  tree (3 levels, numbered; 3 goes in, .. goes up) | xtree (back to ls) | tree all | tree levels"
               " <1-6> | tree deep"
               % (C["b"], C["x"]))
-        print("%sGo back %s  goto <code> (the code in the prompt, e.g. %s: that list again, numbers working) | goto"
+        print("%sGo back %s  goto <code> (the code on the list's title line, e.g. %s: that list again, numbers working) | goto"
               % (C["b"], C["x"], T.c("code", "(f7b)")))
         print("          prev [n] | next [n]   back / forward through the views of this run, like a browser (also back, fwd)")
         print("%sAnalyse %s  top [n] | old [6m|2y] [n] | find <pattern> | ext | age | hogs | offenders | info | diff [n]"
@@ -20173,7 +20572,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          longpaths [here|#|folder] (paths over 260 characters, names other programs trip on)")
         print("%sLock    %s  lock <#|folder|here> | unlock <#|folder|here> | relock <#|folder> | lock list (or locks)"
               " | lock remove <#|folder> | lock tidy <folder>" % (C["b"], C["x"]))
-        print("          lock register | lock unregister (right-click Unlock / Relock with dsize, only on your locked"
+        print("          lock register | lock unregister (right-click Unlock / Relock with DSIZE, only on your locked"
               " folders)   (help lock)")
         print("%sRestore %s  safepoint [note] (Windows restore point, admin) | safepoint list | safepoint auto on|off (off by"
               " default) | safepoint open | safepoint settings   (help safepoint)" % (C["b"], C["x"]))
@@ -20222,7 +20621,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sReports %s  export html (web page with a treemap) | export tree (whole tree, tick boxes) | import marks"
               " | snap save <name> | compare <name>" % (b, x))
         print("%sSeal    %s  seal <#s|mem> to <file> | unseal <file>   (passphrase lock) | hunt <name>" % (b, x))
-        print("%sGo back %s  prev | next  (back / forward through what you looked at) | goto <code>   (the code in the prompt)"
+        print("%sGo back %s  prev | next  (back / forward through what you looked at) | goto <code>   (the code on the list's title line)"
               % (b, x))
         print("%sSettings%s  anim [on|off] | plain [on|off] | colours | quit" % (b, x))
         print("More: help adv  (every command, with all options) | help <command>  (one command in detail, e.g.  help collect)")
@@ -21033,7 +21432,7 @@ def main():
     ap.add_argument("--auto", action="store_true",
                     help="with --hunt: a visible 5-second countdown instead of pressing Enter (any key cancels)")
     ap.add_argument("--unseal", metavar="FILE.dee", help="open a sealed .dee file (what a double-click runs)")
-    ap.add_argument("--unlock", metavar="FOLDER", help="unlock a folder locked by dsize (what 'Unlock with dsize' runs)")
+    ap.add_argument("--unlock", metavar="FOLDER", help="unlock a folder locked by dsize (what 'Unlock with DSIZE' runs)")
     ap.add_argument("--relock", metavar="FOLDER", help="lock an unlocked folder from the lock log again (what 'Relock"
                     " with dsize' runs)")
     look.add_argument("--theme-test", action="store_true", help="show colours, glyphs and every Dee state, then exit")

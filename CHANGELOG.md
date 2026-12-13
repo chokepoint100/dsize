@@ -4,6 +4,28 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [1.18.2] - 2026-12-13
+
+Chokepoint Labs' 1.18.1 sheet was all OK, including the 1.18 export tree part. This release covers his notes on it, plus the view-code change he asked for the same day.
+
+### Added
+- **Save CSV in the export tree page**: a record of the list shown (the open tree rows, a search, the rated or ticked view), the ticked items, or everything in the page. Columns: `ticked` (yes, or inside for items in a ticked folder), `kind`, `path`, `name`, `type`, `size_bytes`, `size`, `files`, `modified` (folders: the newest file in them), `modified_ts`, `created`, `rating`. UTF-8 with BOM, so Excel opens it correctly. Cells Excel would run as formulas (`=`, `+`, `-`, `@`) get a leading `'`, which is taken off again on import. File names: `dsize-list-`, `dsize-ticked-`, `dsize-all-<stamp>.csv`.
+- **Load ticks from CSV** in the page ticks every row with `yes`, `y`, `x`, `1`, `true` or `✓` in the `ticked` column, matched by path (comma, semicolon or tab separated, so a CSV edited and saved in Excel works). It says how many matched and how many aren't in this page. If items are already ticked it asks whether to replace them or add to them.
+- **`import marks` reads those CSVs** too: either a named file, or the newest `dsize-ticked/list/all-*.csv` in Downloads alongside the marks .json and saved pages. Rows go through the same checks as any marks file.
+- **`props` shows the type and the default app**: a line under each item gives the type name and the app it opens with, as Explorer shows them, from the extension (Windows shell `SHGetFileInfoW` and `AssocQueryStringW`; nothing is opened).
+- **Locked folders on a USB drive are found again under a new drive letter**: the lock log now stores the volume's ID (GUID, and the serial number plus label as a second match) with the folder's path on that drive. `lock list`, every lock / unlock / relock and dsize's start look the drive up under whatever letter it has now, update the path, and move the right-click entries with it. `lock list` says `found on F: now (was E:)`. A missing entry names the drive to plug in.
+
+### Changed
+- **Right-click entries read "Unlock with DSIZE" / "Relock with DSIZE"** and show Dee as their icon (teal for Unlock, violet for Relock), so they stand out among the other entries. dsize draws the icon itself and writes it to the data folder (`dee-unlock.ico`, `dee-relock.ico`, with 16 to 48 px PNG images).
+- **The view code moved from the prompt to the list's title line** (Chokepoint Labs: no more positional shift in the prompt). The code (`(f7b)`) now ends the first line a list prints, either its title or its column header: dsize moves the cursor up to that line and back. If that line has scrolled off the window, or the command asked a question, the code goes on a line of its own under the list instead. On a console that can't move the cursor (plain, no colours, piped, a screen reader) the code stays in the prompt. `goto` is unchanged; help, `help goto` and the colour chart name the new place.
+- Export tree rows carry each item's Created date (an 8th field; on Windows it comes free with the folder listing). Older pages and marks files still import.
+
+### Tested
+- `TestFeedback1182` (6): the lock log follows a drive to a new letter (mocked volume lookup) and keeps the old path in `was`; CSV marks (yes / x, semicolons, a guarded `'=` cell, missing columns refused, `import marks <csv>` as a numbered list, help); tree rows with 8 fields and the page's CSV controls; props type / opens with; the icon (4 sizes) and the DSIZE labels; the code on the title line (cursor up and back), and on its own line under a list taller than the window. Full suite: 372 passed, 4 skipped (Python 3.13, Linux).
+- In Chrome (headless, Playwright): Save CSV for all, ticked and the shown list (guarded and quoted names), then Untick all, then Load ticks from a semicolon CSV marking two rows: `Ticked 2 from mark.csv`, no page errors.
+- In a real terminal (pty, rendered with pyte at 130 columns): `ls`, `cd`, `ls files` each show their code at the end of the first line, and the prompt no longer has one.
+- Not testable on Linux: the Explorer icon and label, finding a drive by volume GUID or serial, the Windows type and app names.
+
 ## [1.18.1] - 2026-12-13
 
 Fixes and requests from Chokepoint Labs' 1.17 Windows test (everything else OK), plus the `props` view he asked for. One release on top of 1.18 (Chokepoint Labs goes from 1.17 straight to 1.18.1, so its sheet also covers 1.18's export tree / import marks).

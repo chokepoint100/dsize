@@ -1777,8 +1777,10 @@ class TestColours1122(Base):
                     self.assertNotIn(s16, ("30", "31", "34", "35", "90"))   # 16-colour forms readable on black
             b = self.browser()
             with mock.patch.dict(dsize.C, {"x": "\033[0m"}):
-                self.run_cmd(b, "ls")
-            self.assertIn("(" + t.code("code") + b.view_code + "\033[0m)", b.prompt)
+                out = self.run_cmd(b, "ls")
+            # 1.18.2: the code goes on the list's first line (cursor up and back), no longer in the prompt
+            self.assertIn("(" + t.code("code") + b.view_code + "\033[0m)", out)
+            self.assertNotIn(b.view_code, b.prompt)
             self.assertEqual(t.code("code"), "\033[1;37;45m")     # 1.12.4: one badge, basic codes only
             out = self.run_cmd(b, "goto")
             self.assertIn(t.code("code") + b.view_code, out)       # the same in the goto list
@@ -5307,3 +5309,98 @@ class TestProps1181(Base):
         self.assertEqual(dsize.CMD_FAMILY["props"], "look")
         self.assertIn("props", self.run_cmd(b, "help adv"))
         self.assertIn("created", self.run_cmd(b, "help props").lower())
+
+
+# ---------- 1.18.2: Chokepoint Labs' 1.18.1 feedback ----------
+class TestFeedback1182(Base):
+    def test_relocate_usb_letter(self):
+        old = os.path.join(self.root, "E_drive", "Private")
+        new_root = os.path.join(self.root, "F_drive")
+        os.makedirs(os.path.join(new_root, "Private"))
+        dsize.lock_log_save([{"path": old, "status": "locked", "hint": "h",
+                              "vol": {"guid": "\\\\?\\Volume{abc}\\", "serial": "1234ABCD", "label": "STICK",
+                                      "rel": "Private"}}])
+        with mock.patch.object(dsize, "vol_find", lambda v: new_root), mock.patch.object(dsize, "IS_WIN", True), \
+                mock.patch.object(dsize, "lp", lambda p: p):
+            items, moved = dsize.lock_log_current()
+        self.assertEqual(moved, [(old, os.path.join(new_root, "Private"))])
+        self.assertEqual(dsize.lock_log_load()[0]["path"], os.path.join(new_root, "Private"))
+        self.assertEqual(dsize.lock_log_load()[0]["was"], [old])
+        with mock.patch.object(dsize, "vol_find", lambda v: None), mock.patch.object(dsize, "IS_WIN", True), \
+                mock.patch.object(dsize, "lp", lambda p: p):
+            self.assertEqual(dsize.lock_log_current()[1], [])          # nothing to follow: left as it is
+
+    def test_csv_marks(self):
+        big = self.big1
+        csvt = ("﻿ticked,kind,path,name,type,size_bytes,size,files,modified,modified_ts,created,rating\r\n"
+                "yes,file,%s,big1.bin,bin,%d,12 MB,1,2020-01-01 00:00:00,%d,,d\r\n"
+                ",file,%s,big2.bin,bin,1,,1,,,,\r\n"
+                "x,folder,%s,b,folder,0,,2,,,,\r\n" % (big, 12 * MB, int(os.path.getmtime(big)), self.big2,
+                                                       self.folder_b))
+        fn = os.path.join(self.tmp, "dsize-ticked-20261213_1000.csv")
+        write(fn, text=csvt)
+        info, items = dsize.read_marks_file(fn)
+        self.assertEqual([(k, p) for k, p, _, _, _ in items], [("file", big), ("folder", self.folder_b)])
+        self.assertEqual(items[0][4], "D")
+        write(fn, text="ticked;path\nja;%s\n" % big)                       # Excel in many countries: semicolons
+        self.assertEqual(dsize.read_marks_file(fn)[1][0][1], big)
+        self.assertEqual(dsize.marks_from_csv("ticked,kind,path\nyes,file,'=x\n")[0][1], "=x")   # guarded cell
+        write(fn, text="name,size\nx,1\n")
+        with self.assertRaises(ValueError):
+            dsize.read_marks_file(fn)
+        b = self.browser()
+        write(fn, text=csvt)
+        out = self.run_cmd(b, 'import marks "%s"' % fn)
+        self.assertEqual(sorted(r[3] for r in b.last_rows[1]), sorted([big, self.folder_b]))
+        self.assertIn("csv", self.run_cmd(b, "help import").lower())
+
+    def test_tree_rows_and_page_csv(self):
+        b = self.browser()
+        rows, stats = dsize.tree_entries(b.top_node)
+        self.assertTrue(all(len(r) == 8 for r in rows))
+        self.run_cmd(b, "export tree")
+        page = slurp(max(glob.glob(os.path.join(self.docs, "dsize_reports", "tree_*.html")), key=os.path.getmtime))
+        for s in ("tv-csv", "Load ticks from CSV", "modified_ts", "parseCSV"):
+            self.assertIn(s, page)
+
+    def test_props_type_and_app(self):
+        b = self.browser()
+        self.run_cmd(b, "cd a")
+        self.run_cmd(b, "ls files")
+        out = self.run_cmd(b, "props all")
+        self.assertIn("TXT file", out)
+        self.assertIn("opens with", out)
+        self.assertEqual(dsize.file_type_info("x", True)[0], "File folder")
+
+    def test_icon_and_labels(self):
+        ico = dsize.dee_icon("relock")
+        self.assertEqual(ico[:4], b"\x00\x00\x01\x00")
+        self.assertEqual(_st_unpack(ico), 4)
+        self.assertTrue(dsize.dee_icon_file("unlock").endswith("dee-unlock.ico"))
+        self.assertEqual(dsize.LOCK_VERBS["unlock"][1], "Unlock with DSIZE")
+        self.assertEqual(dsize.LOCK_VERBS["relock"][1], "Relock with DSIZE")
+
+    def test_code_on_title_line(self):
+        t = dsize.T
+        saved = (t.color, t.vt, t.reader)
+        try:
+            t.color, t.vt, t.reader = "256", True, False
+            b = self.browser()
+            with mock.patch.dict(dsize.C, {"x": "\033[0m"}):
+                out = self.run_cmd(b, "ls")
+            code = b.view_code
+            self.assertIn("\0337\033[", out)                       # up to the first line and back
+            self.assertIn(code, out)
+            self.assertNotIn(code, b.prompt)
+            with mock.patch.dict(dsize.C, {"x": "\033[0m"}), mock.patch.object(dsize.shutil, "get_terminal_size",
+                                                                             lambda *a: os.terminal_size((100, 3))):
+                out = self.run_cmd(b, "ls")                        # the list is taller than the window
+            self.assertNotIn("\0337", out)
+            self.assertIn(b.view_code, out.splitlines()[-1])
+        finally:
+            t.color, t.vt, t.reader = saved
+
+
+def _st_unpack(ico):
+    import struct
+    return struct.unpack("<HHH", ico[:6])[2]
