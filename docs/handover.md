@@ -1,9 +1,15 @@
-# dsize – project handover (v1.18.1, 2026-12-13)
+# dsize – project handover (v1.18.2, 2026-12-13)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
-**Files:** `dsize.py` (source) and `dsize-portable-1.18.1.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+**Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 1.18.2 (1.18.1 feedback)
+- View code: `Browser._code_on_title()` (T.vt, colours, no screen reader) -> `set_prompt` leaves it out and `_after_cmd` calls `_title_badge(cap, code)`: DECSC, CUU n, CHA col, badge, DECRC onto the first non-empty captured line; fallback = its own line under the list (off screen, `cap.asked` set by plain_input, no trailing newline, too wide).
+- Lock: `LOCK_VERBS` labels "... with DSIZE", `Icon` = `dee_icon_file(verb)` (`dee_icon` / `_dee_pixels` / `_png`: stdlib-drawn PNG-in-ICO). `vol_id` (GetVolumePathNameW, GetVolumeNameForVolumeMountPointW, GetVolumeInformationW) stored as `vol` in locks.json; `lock_log_current()` = load + `lock_log_relocate` (vol_find by GUID, then serial+label over `vol_roots`) + save; used by refresh, note, find, `lock list`.
+- `file_type_info(p, is_dir)` (SHGetFileInfoW TYPENAME|USEFILEATTRIBUTES, AssocQueryStringW FRIENDLYAPPNAME), cached per extension; props prints it under each row.
+- Tree rows get field 7 = created (`births` from the listing for folders). Page JS: `csvText`, `parseCSV` (comma/semicolon/tab), Save CSV (shown/ticked/all), Load ticks from CSV. Python `marks_from_csv` used by `read_marks_file` for .csv or a header with path+ticked; `_marks_file` also globs dsize-ticked/list/all-*.csv.
 
 ## New in 1.18.1 (lock fixes + props, Chokepoint Labs' 1.17 test)
 - Lock code is module-level now: `lock_flow(folder, relock)` (shared by `lock`, `relock`, `--relock`), `new_passphrase()`, `unlock_flow` -> `unseal_flow(..., keep_hidden=True)` -> `unseal_read(keep_hidden=True)` leaves the checked files in the hidden `.dee-partial-*` folder; `unlock_into` moves them up all-or-nothing (`_patient` retries PermissionError / winerror 5/32/33 for ~6 s, rollback on failure). No `<stem>_unsealed` folder in unlock any more.

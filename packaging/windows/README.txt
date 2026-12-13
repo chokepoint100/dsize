@@ -62,6 +62,9 @@ REPORTS AND SNAPSHOTS (1.15)
                                    and a tick box on every file and folder (1.18). Ticks stay in the browser;
                                    "Save page with ticks" keeps a copy; "Export marks for dsize" then
   import marks                     loads what you ticked as a numbered list:  delete all, move all D:\Old ...
+                                   (1.18.2) "Save CSV" in the page: the list shown, the ticked items or
+                                   everything, for Excel; type yes in its ticked column, then "Load ticks
+                                   from CSV" in the page or  import marks  here
   compare before-cleanup           what grew, shrank, appeared or vanished since then (compare ... html)
                                    One automatic snapshot per drive per day is kept for 10 days (snap auto off).
 
@@ -86,10 +89,11 @@ TIDY (1.17)
   tweak 1-5 date from name         set modified dates from the name (or: from taken, a date); readonly/hidden on|off
   longpaths                        paths over 260 characters and names other programs trip on
   lock 3  |  unlock 3              lock a folder with a passphrase: it keeps its name, the files are sealed inside
-  lock register                    right-click: Unlock with dsize on locked folders, Relock with dsize on
+  lock register                    right-click: Unlock with DSIZE on locked folders, Relock with DSIZE on
                                    unlocked ones from the lock log (dsize-unlock.cmd / dsize-relock.cmd)
   lock list | relock 2 | lock remove 2   (1.18.1) your locked folders, lock again, take a lock away for good
-  props 1-5                        (1.18.1) modified, created, taken dates, read-only, hidden (then tweak)
+  props 1-5                        (1.18.1) modified, created, taken dates, read-only, hidden, type and
+                                   the app it opens with (then tweak)
   safepoint                        Windows restore point (run as admin); safepoint auto on = before system changes
 
 
@@ -181,7 +185,7 @@ COLOURS FOR NUMBERS (type  colours  inside dsize to see them)
   Each kind of number has one colour, everywhere in dsize:
     list row numbers   sky blue      the numbers you type: 7, open 7, delete 1-5
     group numbers      yellow        dupes/similar groups: dupes clean 2
-    view codes         white on purple badge   prompt and goto list: goto ngq
+    view codes         white on purple badge   list title line and goto list: goto ngq
     sizes              mint          every size column
     file counts        orange        how many files a folder holds
     dates              periwinkle    newest file / last changed
@@ -301,7 +305,7 @@ Inside dsize type  help . Main commands:
                          tree all = every folder, tree deep = the old view
   xtree                  leave the tree view: back to the normal size list
   goto f7b               every list gets a 3-character code for this run, shown
-                         in the prompt:  C:\dsize-test [113.6 MB] (f7b) >
+                         at the end of the list's first line (1.18.2; before: in the prompt)
                          goto f7b brings that list back with its numbers working.
                          goto on its own lists the recent codes. Codes are
                          a white-on-purple badge so they stand out.

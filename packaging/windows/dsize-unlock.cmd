@@ -1,5 +1,5 @@
 @echo off
-rem dsize unlock launcher (1.17). What "Unlock with dsize" on a folder's right-click menu runs (lock register adds it).
+rem dsize unlock launcher (1.17). What "Unlock with DSIZE" on a folder's right-click menu runs (lock register adds it).
 rem Unlock-only: no scan, no drive list. Asks the passphrase, puts the folder's files back, opens the folder.
 rem On a folder that isn't locked by dsize it just says so.   Typed:  dsize-unlock "D:\Private"
 setlocal
