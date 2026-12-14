@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "1.18.2"
+VERSION = "2.0"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -281,7 +281,7 @@ for _fam, _words in (
                    " unseal copy cut paste undo tweak lock unlock relock locks"),
         ("tools", "match print ticked import export hash diskinfo bench threads whouses whouse whousing snap compare"
                   " rate review history safepoint"),
-        ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout")):
+        ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout welcome")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
 HINT_ALIASES = ("same", "big")       # aliases that are everyday words: never coloured as commands in hints
@@ -1697,7 +1697,7 @@ def data_dir():
 
 
 SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
-                 "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu")   # chosen with anim / glyphs / plain / wt / threads
+                 "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu", "welcomed")   # chosen with anim / glyphs / plain / wt / threads
 
 
 def load_settings():
@@ -7810,19 +7810,23 @@ def lock_log_drop(folder):
 
 
 # ---------- 1.18.2: a locked folder on a USB drive that comes back under another letter ----------
-def vol_id(path):
+def vol_id(path, why=None):
     """Which volume a folder is on: {'guid', 'serial', 'label', 'root', 'rel'} (Windows), or None. The volume GUID
     stays the same on this PC whatever letter Windows gives the drive; the serial is kept as a second way to
-    match (it is the same on any PC)."""
-    if not IS_WIN:
+    match (it is the same on any PC). 2.0: pass a list as why to get the reason when it is None."""
+    def no(reason):
+        if why is not None:
+            why.append(reason)
         return None
+    if not IS_WIN:
+        return no("not Windows")
     try:
         import ctypes
         from ctypes import wintypes
         k = ctypes.windll.kernel32
         buf = ctypes.create_unicode_buffer(1024)
         if not k.GetVolumePathNameW(lp(path), buf, 1024):
-            return None
+            return no("Windows gave no volume for this path (error %d)" % ctypes.GetLastError())
         root = buf.value
         if root.startswith("\\\\?\\") and not root.startswith("\\\\?\\Volume"):
             root = root[4:]
@@ -7834,11 +7838,13 @@ def vol_id(path):
         rel = os.path.relpath(path, root) if os.path.splitdrive(path)[0].lower() == os.path.splitdrive(root)[0].lower() \
             else None
         if rel is None or rel.startswith(".."):
-            return None
+            return no("the folder is not on the volume Windows named (%s)" % root)
+        if not guid and not ok:
+            return no("the drive has neither a volume GUID nor a serial number")
         return {"guid": guid, "serial": "%08X" % serial.value if ok else "", "label": name.value if ok else "",
                 "root": root, "rel": rel}
-    except Exception:
-        return None
+    except Exception as ex:
+        return no("%s: %s" % (type(ex).__name__, ex))
 
 
 def vol_roots():
@@ -7893,11 +7899,32 @@ def lock_log_relocate(items):
     return moved
 
 
+def lock_log_backfill(items):
+    """2.0: locks made before 1.18.2 have no drive note ('vol'). Add it whenever the folder is there; when Windows
+    gives no volume ID, keep the reason in 'vol_err' so  lock list  can say why. Returns True if anything changed."""
+    changed = False
+    for e in items:
+        if e.get("vol") or not os.path.isdir(lp(e["path"])):
+            continue
+        why = []
+        v = vol_id(e["path"], why)
+        if v:
+            e["vol"] = v
+            e.pop("vol_err", None)
+            changed = True
+        elif why and e.get("vol_err") != why[0]:
+            e["vol_err"] = why[0]
+            changed = True
+    return changed
+
+
 def lock_log_current():
-    """The lock log with drives that came back under another letter followed. Returns (items, moved)."""
+    """The lock log with drives that came back under another letter followed, and drive notes added to old locks.
+    Returns (items, moved)."""
     items = lock_log_load()
     moved = lock_log_relocate(items) if IS_WIN else []
-    if moved:
+    filled = lock_log_backfill(items) if IS_WIN else False
+    if moved or filled:
         lock_log_save(items)
     return items, moved
 
@@ -11557,6 +11584,12 @@ class TidyMixin(object):
                 print("        %s" % T.c("meta", "on the drive %s%s - plug it in (any letter), then  lock list  again"
                                          % (v.get("label") or "with serial", " " + v["serial"] if not v.get("label")
                                             else "")))
+            elif st == "missing":       # 2.0: a lock from before 1.18.2 that has no drive note yet
+                print("        %s" % T.c("meta", "locked before dsize knew drives by ID: plug the drive in under %s"
+                                         " once, then  lock list  again - after that any letter works"
+                                         % (os.path.splitdrive(e["path"])[0] or "its old letter")))
+            if IS_WIN and not e.get("vol") and e.get("vol_err"):
+                print("        %s" % T.c("meta", "no drive note: %s" % e["vol_err"]))
             rows.append(("folder", int(e.get("bytes") or 0), when, e["path"]))
         self.remember("lock list", rows)
         print(T.hint("Next:  unlock <#>  |  relock <#>  |  lock remove <#>  |  cd <#>"))
@@ -20474,6 +20507,10 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
                 "  delete    to the Recycle Bin: the space comes back only when the Bin is emptied.  perma frees it at once."):
             builtins.print(T.hint(line))
 
+    def do_welcome(self, arg):
+        """welcome      the short welcome shown the first time dsize runs: what it does and what to try first"""
+        welcome_text()
+
     def do_help(self, arg):
         """help | help adv | help <command>   the common commands | every command in detail | one command"""
         adv = arg.strip().lower() in self.HELP_ADV
@@ -20494,7 +20531,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         fam = {"Drives": "look", "Rescan": "look", "Navigate": "look", "Tree": "look", "Analyse": "look",
                "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
                "Meta": "look", "Docs": "look", "Media": "look", "Open": "look", "Hash": "tools", "Disk": "tools",
-               "Change": "change", "Gather": "change", "Tidy": "change", "Lock": "change", "Restore": "tools", "Snap": "tools", "Review": "tools", "Hunt": "change", "Seal": "change", "Bin": "change", "Limit": "look", "Sort": "look", "In": "tools", "Go": "look", "Colours": "settings", "Settings": "settings"}
+               "Change": "change", "Gather": "change", "Tidy": "change", "Lock": "change", "Restore": "tools", "Snap": "tools", "Review": "tools", "Hunt": "change", "Seal": "change", "Bin": "change", "Limit": "look", "Sort": "look", "In": "tools", "Go": "look", "Colours": "settings", "Settings": "settings",
+               "Look": "look", "Basket": "change", "Undo": "tools"}
 
         def print(line):                   # 1.12.2: numbers in the guide have the list-number colour
             if T.families and C["b"] and line.startswith(C["b"]):     # 1.12.8: command-family colours
@@ -20506,6 +20544,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         if not adv:
             return self._help_basic(print)
         builtins.print("dsize %s - disk space auditor - every command (help for the short list)" % VERSION)
+        builtins.print(T.c("meta", "-- Look around --"))
         print("%sDrives  %s  drives | drive <#|letter|path> [--rescan] | or type a path on its own:  f:\\   D:\\Photos"
               % (C["b"], C["x"]))
         print("%sRescan  %s  rescan (this folder and below; same as refresh) | rescan all | rescan drive | rescan changes"
@@ -20518,76 +20557,82 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sGo back %s  goto <code> (the code on the list's title line, e.g. %s: that list again, numbers working) | goto"
               % (C["b"], C["x"], T.c("code", "(f7b)")))
         print("          prev [n] | next [n]   back / forward through the views of this run, like a browser (also back, fwd)")
+        print("%sSort    %s  sort <size|date|age|name|path|ext|type|files|rating> [asc|desc] (re-sort the list on screen)"
+              " | lookup <words|\"part\\of\\path\"> (show matching rows, numbers kept)" % (C["b"], C["x"]))
+        print("%sLimit   %s  add  limit [t|b] [s|a|d|n|f] [n]  to any list: ls limit t s 10 | inactive 2y limit b a 5"
+              " (help limit)" % (C["b"], C["x"]))
+        print("%sOpen    %s  open <#|path> (default app / folder) | show <#|path> (Explorer, item selected)"
+              "   - from any numbered list" % (C["b"], C["x"]))
         print("%sAnalyse %s  top [n] | old [6m|2y] [n] | find <pattern> | ext | age | hogs | offenders | info | diff [n]"
               % (C["b"], C["x"]))
+        builtins.print(T.c("meta", "-- Find clutter --"))
         print("%sFind    %s  scour <name words> [exact] [in here|#|folder] (folders by name) | inactive <12m|2y> [all]"
               % (C["b"], C["x"]))
         print("%sClean   %s  empty [all] [near] [system] | dupes [all] [min 1MB] [system] | dupes keep <#|old|new|in ..> | dupes"
               " clean/move | similar [all]"
               % (C["b"], C["x"]))
         print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
-        print("%sMemory  %s  mem | mem add <#s|path> | mem cd <#> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
-              % (C["b"], C["x"]))
-        print("          basket (kept until cleared): mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s>"
-              " | mem trace   - and  mem  works as input anywhere: hash mem, open mem 2, collect mem")
-        print("          review: mem add <folder> too | mem label <#s> <word> | mem @<word> | mem keep @<word> to <folder>")
-        print("%sReview  %s  rate <#s|mem|here|path> <0-5|k|d|-> (kept outside the files, shown as *3 in every list)"
-              " | review (status) | review *D [here] | review all | review fix | review missing | review forget missing"
-              % (C["b"], C["x"]))
-        print("          act on them: delete review *D here | move review *0 to <folder> | copy review *5 to <folder>"
-              " | sort rating")
-        print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [csv] [file]"
-              " | export html (web page with a treemap)" % (C["b"], C["x"]))
-        print("          export tree [here] [folders] [min 1MB] [all] (the whole tree as a web page with tick boxes)"
-              " | import marks [file] [changed] (what you ticked there, as a numbered list)")
-        print("%sSnap    %s  snap save [name] | snap [all] | snap delete <name|#> | snap auto on|off | compare <name|#|prev>"
-              " [<name|#>] [html]" % (C["b"], C["x"]))
-        print("%sHunt    %s  hunt | hunt new profile <name> | hunt edit profile <name> | hunt show profile <name> | hunt <name>   (copies what a"
-              " saved profile finds; plan first)" % (C["b"], C["x"]))
-        print("%sSeal    %s  seal <mem|#s|path> [to <file>] [remove] | unseal <file|#> [to <folder>] [list] | seal info"
-              " <file> | seal register" % (C["b"], C["x"]))
-        print("%sMeta    %s  meta <#s> | media/docs ... with artist=x camera=y author=z year>=2019 duration>10m | details"
-              % (C["b"], C["x"]))
         print("%sDocs    %s  docs [pdf|word|excel|ppt|text] [n] [size] [name] [Ny] [new|old|name] [all] [contains <keywords>]"
               % (C["b"], C["x"]))
         print("%sMedia   %s  media [video|audio|image] [n] [size] [*name*] [Ny] [new|old|name] [all] | play <#s>"
               % (C["b"], C["x"]))
-        print("%sOpen    %s  open <#|path> (default app / folder) | show <#|path> (Explorer, item selected)"
-              "   - from any numbered list" % (C["b"], C["x"]))
+        print("%sMeta    %s  meta <#s> | media/docs ... with artist=x camera=y author=z year>=2019 duration>10m | details"
+              % (C["b"], C["x"]))
         print("%sHash    %s  hash <#|file> [md5|sha1|sha256|all] | hash <#|file> <expected>   (.sha256 next to it is checked)"
               % (C["b"], C["x"]))
         print("%sDisk    %s  diskinfo [folder] | bench [quick|full] | bench history | threads [n|auto]"
               % (C["b"], C["x"]))
+        builtins.print(T.c("meta", "-- Act on it --"))
         print("%sChange  %s  delete <#s|all> | perma <#s> (no Bin) | move <#s|all|mem> [to] <folder> | copy <#s|all|mem> [to] <folder>"
               " | restore [batch]" % (C["b"], C["x"]))
         print("          cut <#s> | copy <#s>, then  paste [folder]  (in another folder) | move <#s> alone = holding folder")
         print("          last | last list | last <batch>  (where the last copy/move/paste/keep put things, numbered)"
               " | move last <folder>")
         print("          mkdir <name> | rename <#> <new name>")
+        print("%sMemory  %s  mem | mem add <#s|path> | mem cd <#> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
+              % (C["b"], C["x"]))
+        print("          basket (kept until cleared): mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s>"
+              " | mem trace   - and  mem  works as input anywhere: hash mem, open mem 2, collect mem")
+        print("          review: mem add <folder> too | mem label <#s> <word> | mem @<word> | mem keep @<word> to <folder>")
+        print("%sGather  %s  collect <mem|#s> [to <folder>] [move] [by <rule>|flat|tree] [fast] | bridge <mem|#s> [to <folder>]"
+              " [symlink|hardlink|junction|shortcut] | unbridge <batch>" % (C["b"], C["x"]))
+        print("          keep <mem [#s|@word]|#s> [to <folder>] [by <rule>|flat]   (copy, check, originals to the Bin)")
+        print("          layout [source|type|date|year|day|drive|label|ext|flat|{type}/{yyyy}|reset]   (default flat)")
         print("%sTidy    %s  rename <#s|all|mem> <rules> [dry] [system]   many at once, e.g. rename 1-20 replace \"IMG_\" \"Trip \""
               " | rename all \"{date} {name}\" | number | upper/lower/title | ext lower | tidy   (help rename)" % (C["b"], C["x"]))
         print("          undo [#] (take back the last file operation) | history [all|#] | tweak <#s> date from name|taken"
               " | tweak <#s> readonly on|off | hidden on|off")
         print("          props <#s|all|mem> (modified, created and photo taken dates, read-only, hidden: look before tweak)")
         print("          longpaths [here|#|folder] (paths over 260 characters, names other programs trip on)")
+        print("%sIn use  %s  whouses <#|path|here|mem #> (programs using a file or folder) | close <#> (ask it to close)"
+              " | end <#> (force; typed END phrase)" % (C["b"], C["x"]))
+        builtins.print(T.c("meta", "-- Undo and safety --"))
+        print("%sBin     %s  bin [C:] [words] [n|all] | bin restore <#s|all> [to <folder>] | bin delete <#s> | bin flush [C:]"
+              % (C["b"], C["x"]))
+        print("%sRestore %s  safepoint [note] (Windows restore point, admin) | safepoint list | safepoint auto on|off (off by"
+              " default) | safepoint open | safepoint settings   (help safepoint)" % (C["b"], C["x"]))
+        print("%sReview  %s  rate <#s|mem|here|path> <0-5|k|d|-> (kept outside the files, shown as *3 in every list)"
+              " | review (status) | review *D [here] | review all | review fix | review missing | review forget missing"
+              % (C["b"], C["x"]))
+        print("          act on them: delete review *D here | move review *0 to <folder> | copy review *5 to <folder>"
+              " | sort rating")
+        builtins.print(T.c("meta", "-- Reports --"))
+        print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [csv] [file]"
+              " | export html (web page with a treemap)" % (C["b"], C["x"]))
+        print("          export tree [here] [folders] [min 1MB] [all] (the whole tree as a web page with tick boxes)"
+              " | import marks [file] [changed] (what you ticked there, as a numbered list)")
+        print("%sSnap    %s  snap save [name] | snap [all] | snap delete <name|#> | snap auto on|off | compare <name|#|prev>"
+              " [<name|#>] [html]" % (C["b"], C["x"]))
+        builtins.print(T.c("meta", "-- Protect and hunt --"))
         print("%sLock    %s  lock <#|folder|here> | unlock <#|folder|here> | relock <#|folder> | lock list (or locks)"
               " | lock remove <#|folder> | lock tidy <folder>" % (C["b"], C["x"]))
         print("          lock register | lock unregister (right-click Unlock / Relock with DSIZE, only on your locked"
               " folders)   (help lock)")
-        print("%sRestore %s  safepoint [note] (Windows restore point, admin) | safepoint list | safepoint auto on|off (off by"
-              " default) | safepoint open | safepoint settings   (help safepoint)" % (C["b"], C["x"]))
-        print("%sBin     %s  bin [C:] [words] [n|all] | bin restore <#s|all> [to <folder>] | bin delete <#s> | bin flush [C:]"
-              % (C["b"], C["x"]))
-        print("%sGather  %s  collect <mem|#s> [to <folder>] [move] [by <rule>|flat|tree] [fast] | bridge <mem|#s> [to <folder>]"
-              " [symlink|hardlink|junction|shortcut] | unbridge <batch>" % (C["b"], C["x"]))
-        print("          keep <mem [#s|@word]|#s> [to <folder>] [by <rule>|flat]   (copy, check, originals to the Bin)")
-        print("          layout [source|type|date|year|day|drive|label|ext|flat|{type}/{yyyy}|reset]   (default flat)")
-        print("%sIn use  %s  whouses <#|path|here|mem #> (programs using a file or folder) | close <#> (ask it to close)"
-              " | end <#> (force; typed END phrase)" % (C["b"], C["x"]))
-        print("%sSort    %s  sort <size|date|age|name|path|ext|type|files|rating> [asc|desc] (re-sort the list on screen)"
-              " | lookup <words|\"part\\of\\path\"> (show matching rows, numbers kept)" % (C["b"], C["x"]))
-        print("%sLimit   %s  add  limit [t|b] [s|a|d|n|f] [n]  to any list: ls limit t s 10 | inactive 2y limit b a 5"
-              " (help limit)" % (C["b"], C["x"]))
+        print("%sSeal    %s  seal <mem|#s|path> [to <file>] [remove] | unseal <file|#> [to <folder>] [list] | seal info"
+              " <file> | seal register" % (C["b"], C["x"]))
+        print("%sHunt    %s  hunt | hunt new profile <name> | hunt edit profile <name> | hunt show profile <name> | hunt <name>   (copies what a"
+              " saved profile finds; plan first)" % (C["b"], C["x"]))
+        builtins.print(T.c("meta", "-- Settings --"))
         print("%sColours %s  colours | colours set <element> <#hex|name> | colours preview <palette> | colours load/save <file>"
               % (C["b"], C["x"]))
         print("%sSettings%s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"
@@ -20596,35 +20641,48 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
         print("          version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
+        print("Other names: big = offenders | colors = colours | ren, renames = rename | whouse, whousing = whouses"
+              " | exit, q = quit | welcome (the first-run welcome again)")
         print("Scanning is read-only. delete/move always show the list and need a typed confirmation.")
 
     def _help_basic(self, print):
-        """Chokepoint Labs: plain help shows only the everyday commands and controls; help adv shows them all."""
+        """2.0: the everyday commands in the order a new user needs them; help adv shows every command."""
         b, x = C["b"], C["x"]
         builtins.print("dsize %s - disk space auditor - the common commands" % VERSION)
-        print("%sDrives  %s  drives | drive <#|letter> | or type a path on its own:  D:\\Photos" % (b, x))
-        print("%sNavigate%s  ls | cd <#|name> | 3 or .. on its own | up | home | tree | rescan" % (b, x))
-        print("%sAnalyse %s  top [n] | old [2y] | find <pattern>" % (b, x))
-        print("%sClean   %s  dupes | empty | inactive <12m|2y>" % (b, x))
-        print("%sOpen    %s  open <#> | show <#>   (from any numbered list)" % (b, x))
-        print("%sSort    %s  sort size|date|name|ext [asc|desc] | lookup <words>   (the list on screen)" % (b, x))
-        print("%sMemory  %s  mem | mem add <#s> | mem label <#s> <word> | mem paste | mem trace" % (b, x))
-        print("%sKeep    %s  keep mem @<word> to <folder> [by type|by date|flat]   (copy, check, originals to the Bin)" % (b, x))
-        print("%sReview  %s  rate <#s> <0-5|k|d> | review *D [here] | delete review *D here | review fix" % (b, x))
-        print("%sBin     %s  bin (Recycle Bin) | bin restore <#s> | bin flush" % (b, x))
-        print("%sChange  %s  copy <#s> <folder> | move <#s> <folder> | cut <#s> / paste | delete <#s> | perma <#s> | restore" % (b, x))
-        print("          last  (what the last copy/move put where) | move last <folder>  (finish a move)")
-        print("          rename <#s> <new name|rules> | mkdir <name> | undo  (the last file operation) | history")
-        print("          props <#s|all>  (dates, read-only, hidden) | tweak <#s> ...  (change them)")
-        print("%sLock    %s  lock <#|folder> | unlock <#|folder> | relock <#> | lock list   (passphrase; help lock)"
-              " | safepoint  (restore point)" % (b, x))
-        print("%sReports %s  export html (web page with a treemap) | export tree (whole tree, tick boxes) | import marks"
-              " | snap save <name> | compare <name>" % (b, x))
-        print("%sSeal    %s  seal <#s|mem> to <file> | unseal <file>   (passphrase lock) | hunt <name>" % (b, x))
-        print("%sGo back %s  prev | next  (back / forward through what you looked at) | goto <code>   (the code on the list's title line)"
+        print("%sLook    %s  ls | a number on its own goes in, .. goes back | tree | top (biggest files) | drives"
               % (b, x))
-        print("%sSettings%s  anim [on|off] | plain [on|off] | colours | quit" % (b, x))
-        print("More: help adv  (every command, with all options) | help <command>  (one command in detail, e.g.  help collect)")
+        print("%sFind    %s  old 2y (not changed for 2 years) | dupes (copies) | empty (empty folders) | find <name>"
+              % (b, x))
+        print("%sReports %s  export html (a picture of the disk in your browser) | export tree + import marks"
+              " (tick, then act) | snap save <name> / compare <name>" % (b, x))
+        print("%sOpen    %s  open <#> | show <#> (in Explorer) | sort size|date|name | lookup <words>   (any numbered list)"
+              % (b, x))
+        print("%sChange  %s  delete <#s> (Recycle Bin) | move <#s> <folder> | copy <#s> <folder> | rename <#> <name>"
+              " | mkdir <name>" % (b, x))
+        print("%sBasket  %s  mem add <#s> (collect items from anywhere) | mem | mem paste | keep mem to <folder>"
+              % (b, x))
+        print("%sUndo    %s  undo (the last file operation) | restore (moved items back) | bin (the Recycle Bin)"
+              " | bin restore <#s> | history" % (b, x))
+        print("%sGo back %s  prev | next   (like a browser) | goto <code>   (the code on a list's title line)" % (b, x))
+        print("%sSettings%s  anim on|off | plain on|off | colours | rescan | welcome | quit" % (b, x))
+        print("Numbers: 3 | 1-5 | 1,4,7 | all.   Nothing is deleted or moved until you see the list and type the phrase.")
+        print("More: help adv  (every command: lock, seal, hunt, review, rename rules ...) | help <command>  (e.g.  help dupes)")
+
+
+def welcome_text(first=False):
+    """2.0: shown once, after the first scan on this PC (first=True), or on  welcome."""
+    b, x = C["b"], C["x"]
+    f = T.face("done")
+    builtins.print("%s%sWelcome to dsize%s - it shows what fills your disk, and helps you clear it safely."
+                   % (f + " " if f else "", b, x))
+    for line in (
+            "  Scanning only reads. Nothing is moved or deleted until you see the list and type a confirmation.",
+            "  Try:  top  (biggest files)  |  old 2y  (untouched for 2 years)  |  dupes  (copies)  |  export html",
+            "  A number on its own opens that folder, .. goes back.  help = the short list, help adv = everything.",
+            "  Your scans and settings stay on this PC (%s). dsize sends nothing anywhere." % data_dir()):
+        builtins.print(T.hint(line))
+    if first:
+        builtins.print(T.hint("  (shown once - type  welcome  to see it again)"))
 
 
 VERSION_WORDS = ("version", "--version", "-v", "dsize --version", "dsize -v", "dsize version",
@@ -21515,6 +21573,10 @@ def main():
     if len(opened) > 1:
         print("\n%sScanned: %s. Showing %s%s - %s" % (C["g"], ", ".join(o[1].root for o in opened), opened[0][1].root,
                                                  C["x"], T.hint("switch with:  drive <letter>   (drives lists them all)")))
+    if interactive() and not load_settings().get("welcomed"):
+        print()
+        welcome_text(first=True)       # 2.0: once per PC; welcome shows it again
+        save_setting("welcomed", True)
     print("\n" + T.hint("Type  help  for commands.") + "\n")
     b.onecmd("ls")                 # 1.12.1: through onecmd, so the first list gets its view code
     try:

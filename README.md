@@ -1,14 +1,23 @@
 # dsize
 
-A lightweight, portable disk space auditor for Windows. It finds what is using your disk space, lists and plays multimedia files, finds documents by name or by text inside them, shows and searches file metadata (EXIF, music tags, video length, document properties), finds exact copies of files, and lets you clean up safely.
+A small, portable disk space auditor for Windows. dsize shows what fills your disk, finds clutter (old files, duplicates, empty folders, forgotten downloads) and helps you clear it, safely and in plain view.
 
-- A single Python file (`dsize.py`) that uses only the standard library and runs on Python 3.9 or later.
-- A portable build runs without installing anything. It bundles its own Python.
-- Scanning is read-only. Files are only moved or deleted after you see the full list and type a confirmation phrase.
+- One Python file (`dsize.py`), standard library only, Python 3.9 or later.
+- The portable build needs no installing: it brings its own Python. Unzip and double-click.
+- Scanning only reads. Nothing is moved or deleted until you have seen the full list and typed a confirmation phrase.
+- Everything stays on your PC. dsize has no network code and sends nothing anywhere.
 
-## Quick start
+By Chokepoint Labs. MIT License.
 
-**Portable (Windows):** download `dsize-portable-<version>.zip` from Releases, unzip it anywhere, and double-click `dsize-admin.cmd`. It lists your drives and asks which to scan.
+## Get started
+
+**Portable (Windows 10 and 11):**
+
+1. Download `dsize-portable-<version>.zip` from Releases and unzip it anywhere, for example `C:\Tools\dsize` or a USB stick.
+2. Double-click `dsize.cmd`. dsize lists your drives; press Enter to scan C:, or type a number, a letter or a folder.
+3. When the scan is done you see the biggest folders, numbered. Type a number to go in, `..` to go back.
+
+For a complete scan of system folders, use `dsize-admin.cmd` instead (or type `admin` inside dsize). Without administrator rights everything still works; folders dsize can't read are counted as unreadable.
 
 **From source:**
 
@@ -17,113 +26,149 @@ python dsize.py                  pick drive(s) from a list
 python dsize.py D:\              scan one drive or folder
 python dsize.py C:\ E:\          scan several (switch with: drive E)
 python dsize.py C:\ --load       reopen the last saved scan
-python dsize.py C:\ --min 5      index files >= 5 MB (default 10)
-python dsize.py --version        show the version (inside dsize: version)
-python dsize.py --theme-test     check colours, glyphs and Dee in this console
+python dsize.py --version        show the version
+python dsize.py --help           every start-up option
 ```
 
-Run as Administrator for a complete scan (`admin` inside dsize, or `dsize-admin.cmd`).
+## Your first five minutes
 
-**No administrator rights?** On a standard Windows account, the permission prompt asks for an administrator's user name and password. Without one, choose No: dsize keeps running without admin rights, everything works the same, and folders it can't read (other users' profiles, System Volume Information, parts of Windows) are counted as unreadable.
+| Type | What you get |
+|---|---|
+| `3` or `..` | go into folder 3, or back up |
+| `top` | the biggest files under this folder |
+| `old 2y` | files nobody has changed for two years |
+| `dupes` | exact copies, grouped, biggest waste first |
+| `empty` | empty folders |
+| `export html` | a web page of the folder with a clickable treemap |
+| `open 4` / `show 4` | open item 4, or show it in Explorer |
+| `delete 2,5` | send items 2 and 5 to the Recycle Bin (after the list and a typed phrase) |
+| `undo` | take back the last file operation |
+| `help` / `help adv` | the common commands / every command |
+
+Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 
 ## Commands
 
+`help adv` inside dsize lists every command, and `help <command>` explains one. In short:
+
+**Look around**
+
 | Area | Commands |
 |---|---|
-| Drives | `drives`, `drive <#\|letter\|path> [--rescan]`, or a drive or folder typed on its own (`f:\`, `D:\Photos`), `admin` (reopen as Administrator) |
-| Rescan | `rescan` (1.12: the folder you are in and everything under it; alias `refresh`), `rescan all` (the whole scan), `rescan drive`, `rescan changes` (1.16: only the folders the Windows change journal says changed; also done by itself when a saved scan is loaded; `rescan changes check` compares with a full scan) |
-| Navigate | `ls [n]`, `ls files [n] [name\|new\|old]`, `cd <#\|#,#,#\|name\|path\|..\|home>`, a number or `..` on its own, `up [n]`, `home`, `open` |
-| Tree | `tree` (1.12.1: 3 levels below the folder you are in, every folder numbered; a number goes in, `..` goes up), `tree levels <1-6>`, `xtree` (1.12.2: back to the ls view), `tree all`, `tree deep [depth] [minGB]` |
-| System files | 1.12.6: `dupes`, `similar`, `empty`, `inactive`, `old` leave out Windows/program/app-data folders, program folders (.exe next to .dll) and .dll/.exe/.sys/.msi/.ini/.config/.dat-type files; add `system` to include them (delete/move then warn in red) |
-| Limit | `limit [t\|b] [s\|a\|d\|n\|f\|p] [n]` on any list (1.12.5): `inactive 2y limit t s 15`, `ls limit b s 5`, `dupes all limit t s 3`; `help limit` |
-| Colours | `colours` (1.12.4): row numbers sky blue, group numbers yellow, view codes white-on-purple badge, sizes mint, counts orange, dates periwinkle; off with `--plain` / `plain on` (and NO_COLOR, piped) |
-| Go back | `goto <code>` (1.12.1: every list gets a 3-character code for the run, shown in the prompt as `(f7b)`; goto brings that list back with its numbers), `goto` lists recent codes |
-| Analyse | `top [n]`, `old [6m\|2y] [n]`, `find <pattern>`, `ext`, `age`, `hogs`, `offenders` (alias `big`), `info`, `diff [n]` |
-| Find | `scour <words> [exact] [n] [in here\|#\|folder]` (folders by name), `inactive <12m\|2y> [here\|all]` (also `old folders 2y`) |
-| Clean | `empty [here\|all] [near] [apps]`, `dupes [here\|all] [min <size>]`, `dupes keep <#>`, `dupes keep group 2 copy 3`, `dupes keep old\|new\|short\|long [groups]`, `dupes keep in <folder>`, `dupes clean [groups]`, `dupes move [groups] [to <folder>]`, `similar [here\|all] [min <size>]` |
-| Documents | `docs [pdf\|word\|excel\|ppt\|text] [n] [size] [name] [Ny] [new\|old\|name] [all] [contains <keywords>]` |
-| Metadata | `meta <#s>`; `media`/`docs ... with artist=x camera=y author=z year>=2019 duration>10m`; `details` |
-| Media | `media [video\|audio\|image] [n] [size] [*name*] [Ny] [new\|old\|name] [all]`, `play <#s\|all>` |
-| Open | `open <#\|path>` (file in its default app, folder in Explorer), `show <#\|path>` (Explorer with the item selected), from any numbered list |
-| Hash | `hash <#\|file> [md5\|sha1\|sha256\|all]`, `hash <#\|file> <expected>`; a sibling `.sha256`/`.md5`/`SHA256SUMS` is checked automatically |
-| Disk | `diskinfo [folder]`, `bench [quick\|full]`, `bench history`, `threads [n\|auto]` (also `--threads N`) |
-| Compare | `match <#\|file> [in <#\|folder\|here\|all>]`: exact copies of a file by SHA-256 |
-| Memory | `mem`, `mem add <#s\|path>`, `mem cd <#>`, `mem check [in <#\|folder\|here\|all>]`, `mem remove <#s>`, `mem clear`; basket (1.13, kept on disk until cleared): `mem paste` (copy here), `mem copy <#s> to <folder>`, `mem move`, `mem delete <#s>`, `mem trace`; `mem` is also the input of any command: `hash mem`, `open mem 2`, `collect mem`; 1.14.1: folders too, `mem label <#s> <word>`, `mem @<word>` (and `@word` anywhere mem takes numbers), `mem keep` |
-| Reports | `print [name]`, `ticked [file]`, `export [csv] [file]`, 1.15: `export html [file]` (one self-contained web page: summary, a clickable treemap coloured by type or age, biggest folders and files, types, ages), 1.18: `export tree [here] [folders] [min 1MB] [all]` (the whole tree as a web page you open and close, with ratings and a tick box per item; ticks kept in the browser, in a saved copy, or exported) and `import marks [file] [changed]` (the ticked items, checked on disk, as a numbered list for delete/move/copy/mem ...) |
-| Snapshots | 1.15: `snap save [name]`, `snap [all]`, `snap delete <name\|#>`, `snap auto on\|off` (one automatic snapshot per drive per day, last 10 kept), `compare <name\|#\|prev> [<name\|#>] [html]` (what grew, shrank, appeared or vanished) |
-| Review | 1.16.2: `rate <#s\|mem\|here\|path> <0-5\|k\|d\|->` (kept in review.gz outside the files; shown as `*3` after the row number in every list), `review` (status), `review *D [here]`, `review all`, `review files\|folders`, `review fix`, `review missing`, `review forget missing`; `review ...` is also an input: `delete review *D here`, `move review *0 to <folder>`, `copy review *5 to <folder>`; `sort rating` |
-| Hunter | 1.15: `hunt`, `hunt new <name>` (1.16.1: asks questions), `hunt edit <name>`, `hunt notepad <name>`, `hunt show <name>`, `hunt <name>`; outside dsize `dsize-hunt.cmd` or `dsize --hunt <name> [--auto]`. Runs a saved profile (hunts\\<name>.json) visibly: plan screen, Enter, search, verified COPY into `<destination>\\<name>_<date_time>\\`, `hunt_report.html`. Never hidden, scheduled or started by a USB stick. |
-| Seal | 1.15: `seal <mem\|#s\|path> [to <file>] [remove]`, `unseal <file\|#> [to <folder>] [list]`, `seal info <file>`, `seal register\|unregister` (.dee double-click for your account). Passphrase lock, stdlib only (scrypt + SHAKE-256 + keyed BLAKE2b per 1 MiB piece, tar inside); every seal is read back and checked. No passphrase recovery. |
-| Go back | 1.15.3: `prev [n]` / `next [n]` (also `back`, `fwd`): back and forward through the views of this run, like a browser; `goto <code>` |
-| Change | `delete <#s\|all>`, 1.15.4: `perma <#s>` (skip the Recycle Bin; old `--permanent` still works), 1.15.1: `copy <#s\|all\|mem> [to] <folder>`, `move <#s\|all\|mem> [to] <folder>` (one line, folder names with spaces, Tab completes), `cut <#s>` / `copy <#s>` then `paste [folder]`, `move <#s\|all>` alone (holding folder), 1.15.2: `last` (where the last copy/move put things) + `move last <folder>` (finish a staged move), `restore [batch]`, `mkdir <name>`, `rename <#> <new name>` (1.13) |
-| Tidy | 1.17: `rename <#s\|all\|mem> <rules> [dry] [system]` (many at once: `replace`, `remove`, `regex`, `prefix`, `suffix`, `number`, `upper`/`lower`/`title`, `ext`, `tidy`, templates `{name} {n:03} {date:yyyy-mm-dd} {taken} {year} {artist} {title} {album} {folder} {ext}`; preview, typed `RENAME n`, two passes, alias `renames`), `undo [#]`, `history [all\|#]`, `tweak <#s> date from name\|taken\|<date>` / `readonly on\|off` / `hidden on\|off`, `longpaths [here\|#\|folder]` |
-| Lock | 1.17: `lock <#\|folder\|here>` (contents sealed into `LOCKED by dsize.dee` inside the folder, originals deleted permanently after the check, typed `LOCK n FILES`), `unlock <#\|folder\|here>`, `lock register\|unregister` ("Unlock with dsize" on every folder's right-click menu, HKCU, via `dsize-unlock.cmd`) |
-| Restore points | 1.17: `safepoint [note]` (admin), `safepoint list`, `safepoint auto on\|off` (off by default), `safepoint open`, `safepoint settings`. Reports honestly when Windows reuses a point from the last 24 hours; never changes System Restore settings |
-| Recycle Bin | 1.14: `bin [C:] [words] [n\|all]` (newest first: size, deleted, original place), `bin restore <#s\|all> [to <folder>]` (never overwrites: `name (2)`), `bin delete <#s>` (typed phrase), `bin flush [C:]` (totals first, typed `EMPTY BIN n`) |
-| Help | `help` (the common commands), `help adv` (everything), `help <command>` |
-| Gather | 1.13: `collect <mem\|#s> [to <folder>] [move] [by <rule>\|flat\|tree] [fast]` (verified copy or move into one folder; flat by default (1.14.7), sub-folders with `by source\|type\|date\|year\|day\|drive\|label\|ext` or a template `by {type}/{yyyy}`, `layout` sets the default), 1.14.1: `keep <mem [@word]\|#s> [to <folder>]` (copy, check, then originals to the Recycle Bin with the typed KEEP phrase; mem follows the copies), `bridge <mem\|#s> [to <folder>] [symlink\|hardlink\|junction\|shortcut]` (links to the originals, no extra space), `unbridge <batch>` |
+| Drives | `drives`, `drive <#\|letter\|path>`, or type a drive or folder on its own (`f:\`, `D:\Photos`) |
+| Rescan | `rescan` (this folder and below), `rescan all`, `rescan drive`, `rescan changes` (only what the NTFS change journal says changed; a saved scan catches up by itself when loaded) |
+| Navigate | `ls`, `ls files`, `cd <#\|name\|path\|..>`, a number or `..` on its own, `up`, `home` |
+| Tree | `tree` (3 levels, every folder numbered), `tree levels <1-6>`, `tree all`, `tree deep`, `xtree` (back to ls) |
+| Go back | `prev` / `next` (like a browser), `goto <code>` (every list has a short code on its title line) |
+| Sort and filter | `sort <size\|date\|name\|ext\|type\|rating> [asc\|desc]`, `lookup <words>`, `limit [t\|b] [s\|a\|d\|n\|f] [n]` on any list |
+| Open | `open <#\|path>` (default app, or Explorer for a folder), `show <#\|path>` (Explorer with the item selected) |
+| Analyse | `top [n]`, `old [6m\|2y]`, `find <pattern>`, `ext`, `age`, `hogs`, `offenders`, `info`, `diff` |
 
-Type `help <command>` inside dsize for details.
+**Find clutter**
 
-## Look and feel
-
-dsize draws through one theme: a teal-to-blue palette, and Dee, a small robot vacuum that cleans the progress bar while a scan runs and gives a verdict at the end (`(◕‿◕)✓ spotless`, `(◔_◔)! done with problems`, `(x_x)⚡ couldn't read`). It adapts to the console:
-
-| Situation | What you get |
+| Area | Commands |
 |---|---|
-| Windows Terminal (also cmd/PowerShell opened in it by Windows 11) | 24-bit colour, Unicode Dee, start-up animation |
-| Classic console (conhost) whose font has Dee's eyes | 256 colours, Unicode Dee, start-up animation |
-| Classic console with Consolas, Lucida Console or a raster font | 256 colours, ASCII Dee `(o_o)` (those fonts show boxes); `glyphs unicode` forces the round eyes |
-| Piped, `NO_COLOR`, or `--plain` | plain text, no colour, no motion |
+| Find | `scour <words>` (folders by name), `inactive <12m\|2y>` (folders nothing changed in) |
+| Clean | `empty`, `dupes [all] [min 1MB]`, `dupes keep <#\|old\|new\|in <folder>>`, `dupes clean`, `dupes move`, `similar` |
+| Compare | `match <#\|file>` (exact copies by SHA-256) |
+| Documents | `docs [pdf\|word\|excel\|ppt\|text] ... [contains <words>]` (searches inside documents too) |
+| Media | `media [video\|audio\|image] ...`, `play <#s>`, `meta <#s>`, filters like `artist=x camera=y year>=2019 duration>10m` |
+| Hash | `hash <#\|file> [md5\|sha1\|sha256\|all]`, `hash <#\|file> <expected>` |
+| Disk | `diskinfo`, `bench [quick\|full]`, `threads [n\|auto]` |
+| System files | `dupes`, `similar`, `empty`, `inactive` and `old` leave out Windows and program files; add `system` to include them |
 
-Inside dsize, `anim on|off`, `glyphs unicode|ascii|auto` and `plain on|off` change the look, and dsize remembers your choice next time (`%LOCALAPPDATA%\dsize\settings.json`). With `anim off` nothing moves: progress is one plain line of words and numbers, and results still end with Dee's verdict.
+**Act on it**
 
-Double-clicking `dsize.cmd` or `dsize-admin.cmd` opens dsize in Windows Terminal when it is installed, otherwise in the classic window. Typed in an open window, dsize stays there. `wt off` inside dsize (or `--no-wt`) keeps double-clicks in the classic window.
+| Area | Commands |
+|---|---|
+| Change | `delete <#s>`, `perma <#s>` (no Recycle Bin), `move <#s> <folder>`, `copy <#s> <folder>`, `cut` / `copy` then `paste`, `mkdir <name>`, `rename <#> <new name>` |
+| Basket | `mem add <#s\|path>` collects items from anywhere and keeps them until cleared; `mem`, `mem paste`, `mem move`, `mem trace`, `mem label <#s> <word>`; `mem` works as input of any command (`hash mem`, `collect mem`) |
+| Gather | `collect <mem\|#s> [to <folder>] [move] [by type\|date\|source]`, `keep <mem\|#s> [to <folder>]` (copy, check, originals to the Bin), `bridge` / `unbridge` (links instead of copies) |
+| Tidy | `rename <#s\|all> <rules>` for many items (replace, number, upper/lower, templates like `{date} {name}`; preview first), `tweak <#s>` dates and attributes, `props <#s>`, `longpaths` |
+| In use | `whouses <#\|path>` (which program holds a file), `close <#>`, `end <#>` |
 
-Options: `--plain`, `--no-splash`, `--anim` / `--no-anim`, `--no-wt`, `--glyphs unicode\|ascii`, `--tab` / `--no-tab`, `--theme-test`. Set `DSIZE_OPTIONS` (for example `setx DSIZE_OPTIONS "--no-splash"`) to keep options for double-click starts. Delete/move confirmations never animate: they stay plain bold red.
+**Undo and safety**
 
-Tab completes commands, folder names, paths and drive letters. On Windows it needs `pyreadline3`, which the portable zip includes; dsize.py itself stays standard-library only.
+| Area | Commands |
+|---|---|
+| Undo | `undo [#]`, `history`, `restore [batch]` (put moved items back), `last` (where the last copy or move put things) |
+| Recycle Bin | `bin [words]`, `bin restore <#s>` (never overwrites), `bin delete <#s>`, `bin flush` |
+| Restore points | `safepoint [note]` (a Windows restore point, admin), `safepoint list`, `safepoint auto on\|off` (off by default) |
+| Review | `rate <#s> <0-5\|k\|d>` (ratings kept outside your files), `review *D`, then `delete review *D here` |
+
+**Reports**
+
+| Area | Commands |
+|---|---|
+| Reports | `export html` (one self-contained page with a treemap), `export tree` (the whole scan as a page with tick boxes) and `import marks` (bring the ticks back as a list), `export csv`, `print`, `ticked` |
+| Snapshots | `snap save <name>`, `snap`, `compare <name>` (what grew, shrank, appeared or vanished); one automatic snapshot per drive per day |
+
+**Protect and hunt**
+
+| Area | Commands |
+|---|---|
+| Lock | `lock <#\|folder>` (a folder's contents sealed with a passphrase, the folder stays visible), `unlock`, `relock`, `lock list`, `lock register` (right-click "Unlock with DSIZE" on locked folders) |
+| Seal | `seal <mem\|#s> [to <file>]` packs files into one passphrase-locked `.dee` file, `unseal <file>` opens it on any PC with dsize |
+| Hunter | `hunt new profile <name>` asks a few questions and saves a search profile; `hunt <name>` shows its plan, then copies what it finds and writes an HTML report. Always visible, never hidden or automatic |
+
+**Settings**
+
+`anim on|off`, `plain on|off`, `glyphs unicode|ascii|auto`, `colours`, `wt on|off` (open in Windows Terminal), `console` (classic window presets), `admin`, `welcome`, `version`, `quit`. dsize remembers these between runs.
 
 ## Safety
 
-- `delete` sends items to the Recycle Bin unless you use `perma <#s>` (or the old `--permanent`). `move` puts them in `<drive>:\_dsize_moved\<date_time>\`, and `restore` puts them back.
-- dsize always refuses to touch:
-  - drive roots
-  - Windows, Program Files and ProgramData\Microsoft
-  - Windows.old and the Recycle Bin
-  - pagefile and hiberfil
-  - user profile folders and the main user folders (items inside them are fine)
-  - files marked System
-  - files and folders changed since the scan (folders are measured again before each delete or move)
+- `delete` sends items to the Recycle Bin. `perma` deletes for good and asks for a stronger phrase. `move` keeps a record, and `restore` or `undo` puts things back.
+- Every delete or move shows the full list first and needs a typed phrase such as `DELETE 3`.
+- dsize refuses to touch drive roots, Windows, Program Files, ProgramData\Microsoft, Windows.old, the Recycle Bin folder, pagefile and hiberfil, user profile folders themselves, and files marked System.
+- Files and folders that changed since the scan are refused; folders are measured again right before a delete or move.
 - In OneDrive, Dropbox, Google Drive, iCloud Drive and Box folders, dsize warns that deleting also deletes the cloud copy, and the phrase ends in `EVERYWHERE`.
 - USB sticks and network drives have no Recycle Bin, so dsize asks for the `PERMANENTLY DELETE` phrase there.
-- `collect` never overwrites anything at the destination (same content is skipped, other files arrive as `name (2)`), checks every copy by SHA-256, and only removes an original after its copy checked out. `bridge` only makes links; `unbridge` only removes links it made.
-- `rename` and `mkdir` refuse names Windows can't use and never replace an existing item.
-- 1.17: every file operation is written to `history.jsonl` in the data folder; `undo` shows each step and needs `UNDO n`. Permanent deletes, an emptied Recycle Bin and locked folders are listed as not undoable.
-- Every action is logged to `%LOCALAPPDATA%\dsize\actions.log`.
+- Copies are checked by SHA-256 before any original is removed, and nothing at a destination is ever overwritten (`name (2)` instead).
+- Every file operation goes into a history that `undo` reads, and into an action log.
+- `seal` and `lock` use a home-built, standard-library-only format (scrypt, SHAKE-256, keyed BLAKE2b). There is no passphrase recovery.
+
+## Your data
+
+dsize keeps its own files in `%LOCALAPPDATA%\dsize`: saved scans, settings, the action log and history, move records, snapshots, ratings, the basket and the lock log (never a passphrase). Reports go to `Documents\dsize_reports`. Delete those two folders and the portable folder, and dsize is gone. The only system changes it makes are ones you ask for: the right-click entries from `lock register` and the `.dee` double-click from `seal register` (both for your account only, both removed by `unregister`), and restore points from `safepoint`.
+
+## Look and feel
+
+dsize has one teal-to-blue theme and Dee, a small robot vacuum that cleans the progress bar while a scan runs and gives a verdict at the end: `(◕‿◕)✓` spotless, `(◔_◔)!` done with problems, `(x_x)⚡` couldn't read. It adapts to the console:
+
+| Situation | What you get |
+|---|---|
+| Windows Terminal | 24-bit colour, Unicode Dee, start-up animation |
+| Classic console whose font has Dee's eyes | 256 colours, Unicode Dee |
+| Classic console with Consolas, Lucida Console or a raster font | 256 colours, ASCII Dee `(o_o)` |
+| Piped, `NO_COLOR`, or `--plain` | plain text, no colour, no motion |
+
+With a screen reader, `plain on` gives plain text with words instead of faces, and `anim off` stops every moving line.
+
+Tab completes commands, folder names and drive letters. On Windows it needs `pyreadline3`, which the portable zip includes; `dsize.py` itself stays standard-library only.
+
+Start-up options: `--plain`, `--no-splash`, `--no-anim`, `--no-wt`, `--glyphs unicode|ascii`, `--no-tab`, `--theme-test`. Put them in the `DSIZE_OPTIONS` environment variable to keep them for double-click starts, for example `setx DSIZE_OPTIONS "--no-splash"`.
 
 ## Files
 
 | Path | Purpose |
 |---|---|
 | `dsize.py` | the tool |
-| `packaging/windows/` | launchers (`dsize.cmd`, `dsize-admin.cmd`) and the README shipped in the portable zip |
+| `packaging/windows/` | launchers (`dsize.cmd`, `dsize-admin.cmd`, `dsize-hunt.cmd`, `dsize-unlock.cmd`, `dsize-relock.cmd`) and the README.txt shipped in the portable zip |
 | `tools/build_portable.py` | builds `dist/dsize-portable-<version>.zip` (downloads and checksum-verifies Python 3.11.9 from NuGet and pyreadline3 from PyPI) |
-| `tools/bench_scan.py` | times a scan with 1, 2, 4, 8 and 16 threads and compares the totals; if a folder in use changes between runs it says so instead of reporting a fault. `--selfcheck` builds a test folder nothing else touches, checks every thread count gives identical totals, and removes it (also in the portable zip: `python\python.exe tools\bench_scan.py C:\Users`) |
+| `tools/bench_scan.py` | times scans with different thread counts and checks the totals match |
 | `tests/test_dsize.py` | automated tests: `python -m unittest discover -s tests -v` |
 | `.github/workflows/tests.yml` | runs the tests on Windows and Linux and builds the portable zip |
-| `docs/windows-test-checklist.md` | manual checks to run on a Windows PC before a release |
-| `docs/handover.md` | design notes and status for whoever continues the work |
+| `docs/windows-test-checklist.md` | manual checks for a real Windows PC |
+| `docs/test-sheets/` | the Windows test sheet of each release, with results |
+| `docs/handover.md` | design notes for whoever continues the work |
 | `CHANGELOG.md` | change history |
 
-Data lives in `%LOCALAPPDATA%\dsize` (scan cache, action log, move manifests), and reports go to `Documents\dsize_reports`.
-
-## Releasing
+## Building a release
 
 1. Update `VERSION` in `dsize.py` and add a section to `CHANGELOG.md`.
 2. Run `python -m unittest discover -s tests -v`, then `python tools/build_portable.py`.
-3. Go through `docs/windows-test-checklist.md` on a Windows PC.
-4. Commit, tag (`git tag v1.x`), push, and attach `dist/dsize-portable-1.x.zip` to a GitHub release.
+3. Run the release's test sheet on a Windows PC.
+4. Commit, tag (`git tag v2.x`), push, and attach `dist/dsize-portable-2.x.zip` to a GitHub release.
 
 ## License
 

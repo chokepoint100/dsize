@@ -86,6 +86,7 @@ def main():
         z.write(os.path.join(ROOT, "dsize.py"), "dsize/dsize.py")
         z.write(os.path.join(ROOT, "tools", "bench_scan.py"), "dsize/tools/bench_scan.py")     # 1.11 scan timing
         z.write(os.path.join(ROOT, "docs", "dsize-colours.html"), "dsize/dsize-colours.html")   # 1.12.8 colour chart
+        z.write(os.path.join(ROOT, "CHANGELOG.md"), "dsize/CHANGELOG.md")                   # 2.0: what changed
         lic = open(os.path.join(ROOT, "LICENSE"), encoding="utf-8").read().replace("\r\n", "\n")
         z.writestr("dsize/LICENSE.txt", lic.replace("\n", "\r\n"))     # MIT licence (GitHub release)
         win = os.path.join(ROOT, "packaging", "windows")
