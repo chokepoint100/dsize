@@ -5401,6 +5401,81 @@ class TestFeedback1182(Base):
             t.color, t.vt, t.reader = saved
 
 
+
+# ---------- 2.0: public release polish ----------
+class TestRelease20(Base):
+    def test_old_lock_gets_drive_note(self):
+        """Locks made before 1.18.2 have no 'vol': it is added when the folder is there, the reason kept if not."""
+        here = os.path.join(self.root, "a")
+        gone = os.path.join(self.root, "gone")
+        dsize.lock_log_save([{"path": here, "status": "locked"}, {"path": gone, "status": "locked"}])
+        v = {"guid": "\\\\?\\Volume{abc}\\", "serial": "1234ABCD", "label": "STICK", "root": self.root, "rel": "a"}
+        with mock.patch.object(dsize, "IS_WIN", True), mock.patch.object(dsize, "lp", lambda p: p), \
+                mock.patch.object(dsize, "vol_id", lambda p, why=None: v), mock.patch.object(dsize, "vol_find",
+                                                                                        lambda v: None):
+            dsize.lock_log_current()
+        items = dsize.lock_log_load()
+        self.assertEqual(items[0]["vol"], v)
+        self.assertNotIn("vol", items[1])                              # not there: nothing to measure
+
+        def fail(p, why=None):
+            why.append("the drive has neither a volume GUID nor a serial number")
+        dsize.lock_log_save([{"path": here, "status": "locked"}])
+        with mock.patch.object(dsize, "IS_WIN", True), mock.patch.object(dsize, "lp", lambda p: p), \
+                mock.patch.object(dsize, "vol_id", fail), mock.patch.object(dsize, "vol_find", lambda v: None):
+            dsize.lock_log_current()
+        self.assertIn("neither", dsize.lock_log_load()[0]["vol_err"])
+
+    def test_vol_id_says_why(self):
+        why = []
+        with mock.patch.object(dsize, "IS_WIN", False):
+            self.assertIsNone(dsize.vol_id(self.root, why))
+        self.assertEqual(why, ["not Windows"])
+
+    def test_welcome(self):
+        b = self.browser()
+        out = self.run_cmd(b, "welcome")
+        self.assertIn("Welcome to dsize", out)
+        self.assertIn("type a confirmation", out)
+        self.assertNotIn("shown once", out)
+        self.assertEqual(dsize.CMD_FAMILY["welcome"], "settings")
+        self.assertIn("welcomed", dsize.SETTINGS_KEYS)
+
+    def test_help_adv_lists_every_command(self):
+        b = self.browser()
+        words = set(re.findall(r"[a-zA-Z]+", dsize._ANSI_RE.sub("", self.run_cmd(b, "help adv"))))
+        missing = [n[3:] for n in dir(dsize.Browser) if n.startswith("do_") and n[3:] not in words and n != "do_EOF"]
+        self.assertEqual(missing, [])
+        basic = dsize._ANSI_RE.sub("", self.run_cmd(b, "help"))
+        self.assertLess(len(basic.splitlines()), 16)                   # the short list stays short
+        self.assertIn("help adv", basic)
+
+    def test_no_private_words(self):
+        """Names that must never reach the public repo. The words themselves are NOT in the repo: they come from
+        DSIZE_PRIVATE_WORDS (comma separated) or tests/.private-words (one per line, git-ignored)."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        words = [w.strip().lower() for w in os.environ.get("DSIZE_PRIVATE_WORDS", "").split(",") if w.strip()]
+        try:
+            with open(os.path.join(here, ".private-words"), encoding="utf-8") as f:
+                words += [w.strip().lower() for w in f if w.strip() and not w.startswith("#")]
+        except OSError:
+            pass
+        if not words:
+            self.skipTest("no private word list on this machine")
+        top = os.path.dirname(here)
+        hits = []
+        for d, dirs, files in os.walk(top):
+            dirs[:] = [x for x in dirs if x not in (".git", "dist", "python", "__pycache__", ".pytest_cache")]
+            for fn in files:
+                if fn == ".private-words" or not fn.endswith((".py", ".md", ".txt", ".cmd", ".html", ".json", ".yml")):
+                    continue
+                with open(os.path.join(d, fn), encoding="utf-8", errors="replace") as f:
+                    text = f.read().lower()
+                hits += ["%s: %s" % (os.path.relpath(os.path.join(d, fn), top), w) for w in words
+                         if re.search(r"(?<![a-z])%s(?![a-z])" % re.escape(w), text)]
+        self.assertEqual(hits, [])
+
+
 def _st_unpack(ico):
     import struct
     return struct.unpack("<HHH", ico[:6])[2]

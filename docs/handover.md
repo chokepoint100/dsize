@@ -256,26 +256,27 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
   - After each action the list is cleared so numbers can't point at the wrong items.
 
 ## Status
-- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 122 tests in 1.12.3). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest 2026-12-05: all OK except `anim off` during scans (fixed in 1.10.3) and boxes for the eyes in classic cmd (ASCII fallback in 1.10.3). 1.10.3 retest: `docs/windows-retest-1.10.3.md`.
+- Automated tests pass on Linux (Python 3.9, 3.11, 3.12, 3.13; 122 tests in 1.12.3). 1.9 tested on Windows 2026-12-01; 1.9.1 fixes confirmed on Windows 2026-12-02 (results in docs/test-sheets/windows-test-1.9*-results.md). 1.10 tested on Windows 2026-12-04 (no animation: screen-reader default, fixed in 1.10.1); 1.10.2 retest 2026-12-05: all OK except `anim off` during scans (fixed in 1.10.3) and boxes for the eyes in classic cmd (ASCII fallback in 1.10.3). 1.10.3 retest: `docs/test-sheets/windows-retest-1.10.3.md`.
 - Animation stays on with a screen reader (user's choice); `--plain`/`anim off` give screen-reader-friendly output.
-- 1.11 built 2026-12-05 on top of 1.10.3 before its retest came back; 1.10.3 behaviour unchanged. Windows test: `docs/windows-retest-1.11.md` (section 2 = thread benchmark that decides the local-drive default).
+- 1.11 built 2026-12-05 on top of 1.10.3 before its retest came back; 1.10.3 behaviour unchanged. Windows test: `docs/test-sheets/windows-retest-1.11.md` (section 2 = thread benchmark that decides the local-drive default).
 - 1.11 Windows test 2026-12-05: all OK. bench_scan "TOTALS DIFFER" on C:\Users was the profile changing between runs (fixed wording in 1.12). Threads: NVMe best 1.44x at 4, Storage Spaces SSD 0.5x, USB no change -> local default stays 1.
-- 1.12 built 2026-12-05: find & clean + tree view + rescan-here. Windows test 2026-12-06: all OK (`docs/windows-retest-1.12-results.md`).
-- 1.12.1 built 2026-12-06: view codes + goto, 3-level tree, dupes keep rules, elapsed time. Windows test 2026-12-06: all OK (`docs/windows-retest-1.12.1-results.md`).
-- 1.12.9 built 2026-12-06: bars follow % colour in ls; drive lines amber >=75% / red >=90% full (whole line); error 16-col = 91. Windows test: `docs/windows-retest-1.12.9.md`.
-- 1.12.8 built 2026-12-06: Chokepoint Labs' colours as defaults, command-family colours in help, `colours set/preview/load/save/reset/families`. Windows test: `docs/windows-retest-1.12.8.md`.
-- 1.12.7 built 2026-12-06: WT hand-off finds wt.exe beyond PATH + ShellExecute fallback, `wt test`/`wt now`; `console` presets/font/fonttest for the classic window. Windows test: `docs/windows-retest-1.12.7.md`.
-- 1.12.6 built 2026-12-06: system/app files left out of dupes/similar/empty/inactive/old by default, `system` to include (Chokepoint Labs). Windows test: `docs/windows-retest-1.12.6.md`.
-- 1.12.5 built 2026-12-06: `limit` on every list (Chokepoint Labs). Windows test: `docs/windows-retest-1.12.5.md`.
-- 1.12.4 built 2026-12-06: view-code badge (prompt code was too dark and differed from the goto list on Chokepoint Labs' Windows Terminal), counts orange, `colours` legend. Windows test: `docs/windows-retest-1.12.4.md`.
-- 1.12.3 built 2026-12-06: mem list as the current list + `mem cd` (Chokepoint Labs, found during the 1.12.2 retest). Windows test: `docs/windows-retest-1.12.3.md` (with the 1.12.2 sheet).
-- 1.12.2 built 2026-12-06: Chokepoint Labs' three notes from that test (code colour, xtree, dupes group/row colours). Windows test: `docs/windows-retest-1.12.2.md`.
-- 1.13 built 2026-12-06: mem basket (paste/copy/move/delete/trace, mem as input everywhere), collect, bridge/unbridge, mkdir, rename. Windows test: `docs/windows-retest-1.13.md`.
-- 1.13.1 built 2026-12-06: one colour rule for hints/usage/help (`explain` element). Windows test: `docs/windows-retest-1.13.1.md` (with the 1.13 sheet).
+- 1.12 built 2026-12-05: find & clean + tree view + rescan-here. Windows test 2026-12-06: all OK (`docs/test-sheets/windows-retest-1.12-results.md`).
+- 1.12.1 built 2026-12-06: view codes + goto, 3-level tree, dupes keep rules, elapsed time. Windows test 2026-12-06: all OK (`docs/test-sheets/windows-retest-1.12.1-results.md`).
+- 1.12.9 built 2026-12-06: bars follow % colour in ls; drive lines amber >=75% / red >=90% full (whole line); error 16-col = 91. Windows test: `docs/test-sheets/windows-retest-1.12.9.md`.
+- 1.12.8 built 2026-12-06: Chokepoint Labs' colours as defaults, command-family colours in help, `colours set/preview/load/save/reset/families`. Windows test: `docs/test-sheets/windows-retest-1.12.8.md`.
+- 1.12.7 built 2026-12-06: WT hand-off finds wt.exe beyond PATH + ShellExecute fallback, `wt test`/`wt now`; `console` presets/font/fonttest for the classic window. Windows test: `docs/test-sheets/windows-retest-1.12.7.md`.
+- 1.12.6 built 2026-12-06: system/app files left out of dupes/similar/empty/inactive/old by default, `system` to include (Chokepoint Labs). Windows test: `docs/test-sheets/windows-retest-1.12.6.md`.
+- 1.12.5 built 2026-12-06: `limit` on every list (Chokepoint Labs). Windows test: `docs/test-sheets/windows-retest-1.12.5.md`.
+- 1.12.4 built 2026-12-06: view-code badge (prompt code was too dark and differed from the goto list on Chokepoint Labs' Windows Terminal), counts orange, `colours` legend. Windows test: `docs/test-sheets/windows-retest-1.12.4.md`.
+- 1.12.3 built 2026-12-06: mem list as the current list + `mem cd` (Chokepoint Labs, found during the 1.12.2 retest). Windows test: `docs/test-sheets/windows-retest-1.12.3.md` (with the 1.12.2 sheet).
+- 1.12.2 built 2026-12-06: Chokepoint Labs' three notes from that test (code colour, xtree, dupes group/row colours). Windows test: `docs/test-sheets/windows-retest-1.12.2.md`.
+- 1.13 built 2026-12-06: mem basket (paste/copy/move/delete/trace, mem as input everywhere), collect, bridge/unbridge, mkdir, rename. Windows test: `docs/test-sheets/windows-retest-1.13.md`.
+- 1.13.1 built 2026-12-06: one colour rule for hints/usage/help (`explain` element). Windows test: `docs/test-sheets/windows-retest-1.13.1.md` (with the 1.13 sheet).
 - 1.13 and 1.13.1 Windows tests: all OK (2026-12-06).
-- 1.14 built 2026-12-06: Recycle Bin viewer (`bin`, restore, delete, flush) + help / help adv. Windows test: `docs/windows-retest-1.14.md`.
-- 1.14.1 built 2026-12-06: folders + labels in mem, `keep`, collect/keep layouts + `layout`, "disk space auditor" wording. Windows test: `docs/windows-retest-1.14.1.md` (do the 1.14 sheet too if not done yet).
-- Next: reports (HTML, treemap), then seal, Hunter.
+- 1.14 built 2026-12-06: Recycle Bin viewer (`bin`, restore, delete, flush) + help / help adv. Windows test: `docs/test-sheets/windows-retest-1.14.md`.
+- 1.14.1 built 2026-12-06: folders + labels in mem, `keep`, collect/keep layouts + `layout`, "disk space auditor" wording. Windows test: `docs/test-sheets/windows-retest-1.14.1.md` (do the 1.14 sheet too if not done yet).
+- 1.15 to 1.18.2 (2026-12-07 to 2026-12-14): reports, snapshots, Hunter, seal/unseal, speed, review ratings, tidy (undo, rename rules, lock/unlock, safepoint), export tree / import marks, props. Each tested OK on Windows; details in CHANGELOG.md.
+- 2.0 (2026-12-14): public release polish only: first-run `welcome`, short `help` by task, grouped `help adv`, README and portable README.txt rewritten for new users, test sheets in `docs/test-sheets/`, drive note backfilled for locks made before 1.18.2 (`lock_log_backfill`, reason kept in `vol_err`). Windows test: `docs/test-sheets/windows-retest-2.0.md`.
 
 ## Backlog
-- Next releases: 1.14 Recycle Bin viewer, then reports, seal, Hunter (numbers to be re-decided).
+- 2.1 ideas (not decided): `syscheck`, `leftovers`, `caches`; 2.2: compact, cloud free-up, archive, scheduled snapshots. See CHANGELOG and the 2.0 release notes.

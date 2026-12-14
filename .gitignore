@@ -30,3 +30,4 @@ hunts/
 
 # test runs
 .pytest_cache/
+tests/.private-words

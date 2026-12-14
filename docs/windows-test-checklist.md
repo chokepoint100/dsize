@@ -1,5 +1,7 @@
 # dsize Windows test checklist (1.4 to 1.9)
 
+> Written for 1.9. Each later release has its own, shorter Windows test sheet in `docs/test-sheets/`; the checks below still apply to the basics.
+
 Versions 1.4 to 1.9 have only been tested on Linux. This checklist covers what needs a real Windows PC. It takes about 30 to 40 minutes.
 
 **Setup.** Unzip `dsize-portable-1.9.zip` to `C:\myscripts\dsize`. Make a test folder `C:\dsize-test` with a few copies of a large file (an `.iso` or video of 10 MB or more), some photos, a song, a Word file and a PDF. Make a second test folder inside your OneDrive folder, for example `OneDrive\dsize-test`, with one small file you don't mind losing.

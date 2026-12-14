@@ -4,6 +4,28 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.0] - 2026-12-14
+
+The first public release. Built on 1.18.2 (tested OK on Windows). No new features: this release is about what a new user sees first, plus the drive note promised for locks made before 1.18.2.
+
+### Added
+- **First-run welcome**: the first time dsize runs on a PC (and once for everyone upgrading to 2.0), a 5-line welcome appears after the first scan: what dsize does, that scanning only reads and nothing changes without a typed confirmation, four things to try (`top`, `old 2y`, `dupes`, `export html`), how numbers and `..` work, and where dsize keeps its data. Only in an interactive window; remembered in settings (`welcomed`). `welcome` shows it again.
+- **Locks made before 1.18.2 get their drive note** (the volume ID that lets dsize find a USB folder under a new letter): added by itself whenever the folder is present (`lock list`, every lock command, start-up). If Windows gives no ID, the reason is kept and `lock list` shows `no drive note: <reason>`. A missing old lock says to plug its drive in once under its old letter.
+- A test that fails if a private word turns up anywhere in the repo. The words are not in the repo: they come from `DSIZE_PRIVATE_WORDS` or a git-ignored `tests/.private-words`.
+
+### Changed
+- **`help` is ordered by task** for new users: Look, Find, Reports, Open, Change, Basket, Undo, Go back, Settings, then how numbers work and the typed-phrase promise (13 lines). Seal, hunt, review ratings, mem labels and rename rules moved to `help adv`.
+- **`help adv` is grouped** under seven headings (Look around, Find clutter, Act on it, Undo and safety, Reports, Protect and hunt, Settings) and ends with the other names of commands (`big`, `colors`, `ren`, `renames`, `whouse`, `whousing`, `exit`, `q`). A test checks that every command is listed.
+- **README.md rewritten** for people who have never seen dsize: get started with `dsize.cmd` (no admin prompt on the first try), "your first five minutes", commands in the same groups as `help adv` without version tags, safety, "your data" (what is kept where, nothing sent anywhere, the only Windows changes are the ones you ask for).
+- **README.txt in the portable zip rewritten** as a short 2.0 guide (it had grown into a stack of "new in 1.x" notes and still said 1.16.6). The release notes stay in CHANGELOG.md, which the portable zip now includes.
+- The Windows test sheets moved from `docs/` to `docs/test-sheets/`. `docs/windows-test-checklist.md` notes it was written for 1.9.
+- `vol_id(path, why)` can report why it found no volume ID.
+
+### Tested
+- `TestRelease20` (5): an old lock gets its `vol` when its folder is there and not when it isn't, the reason is kept when Windows gives none; `vol_id` reports why; `welcome` text, family and setting; `help adv` lists every command and `help` stays under 16 lines; the private-word scan (also checked that a planted word fails it). Full suite: 377 passed, 4 skipped (Python 3.13); 376 passed, 5 skipped (Python 3.9).
+- In a real terminal (pty): a fresh data folder shows the welcome once after the first scan and not on the second start; piped input never shows it.
+- Not testable on Linux: the volume ID of a real drive, the screen-reader reading of the new help.
+
 ## [1.18.2] - 2026-12-13
 
 Chokepoint Labs' 1.18.1 sheet was all OK, including the 1.18 export tree part. This release covers his notes on it, plus the view-code change he asked for the same day.
