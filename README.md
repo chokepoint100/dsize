@@ -124,3 +124,8 @@ Data lives in `%LOCALAPPDATA%\dsize` (scan cache, action log, move manifests), a
 2. Run `python -m unittest discover -s tests -v`, then `python tools/build_portable.py`.
 3. Go through `docs/windows-test-checklist.md` on a Windows PC.
 4. Commit, tag (`git tag v1.x`), push, and attach `dist/dsize-portable-1.x.zip` to a GitHub release.
+
+## License
+
+dsize is free software under the [MIT License](LICENSE). Copyright (c) 2026 Chokepoint Labs.
+The portable zip also contains Python (PSF License, `python/LICENSE.txt`) and pyreadline3 (BSD License).

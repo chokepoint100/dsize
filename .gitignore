@@ -27,3 +27,6 @@ desktop.ini
 .vscode/
 .idea/
 hunts/
+
+# test runs
+.pytest_cache/
