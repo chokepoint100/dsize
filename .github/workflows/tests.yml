@@ -9,9 +9,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-24.04]
         python: ["3.9", "3.11"]
     runs-on: ${{ matrix.os }}
+    env:
+      # Keep test folders out of C:\Users\...\AppData\Local\Temp: dsize treats AppData as
+      # app data and leaves it out of dupes, empty, hunt, lock and so on, as it should.
+      TMP: ${{ runner.temp }}
+      TEMP: ${{ runner.temp }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
