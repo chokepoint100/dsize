@@ -4069,7 +4069,8 @@ def copy_folder_verified(src, dst, fast=False, on_bytes=None, on_file=None):
     os.makedirs(lp(dst))
     for d, dirs, files in os.walk(lp(src)):
         rel = os.path.relpath(d, lp(src))
-        tgt = os.path.normpath(os.path.join(lp(dst), rel))
+        # no normpath: before Python 3.11 it leaves a \\?\ path untouched, so 'dst\.' stayed and Windows refused it
+        tgt = lp(dst) if rel == os.curdir else os.path.join(lp(dst), rel)
         keep = []
         for n in dirs:
             if is_link(os.path.join(d, n)):
