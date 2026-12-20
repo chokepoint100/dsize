@@ -100,7 +100,7 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 
 | Area | Commands |
 |---|---|
-| Reports | `export html` (one self-contained page with a treemap), `export tree` (the whole scan as a page with tick boxes) and `import marks` (bring the ticks back as a list), `export csv`, `print`, `ticked` |
+| Reports | `export html` (one self-contained page with a treemap), `export tree` (the whole scan as a page with tick boxes) and `import marks` (bring the ticks back as a list), `export csv`, `print`, `ticked`, `print help` (every command as a page to print) |
 | Snapshots | `snap save <name>`, `snap`, `compare <name>` (what grew, shrank, appeared or vanished); one automatic snapshot per drive per day |
 
 **Protect and hunt**

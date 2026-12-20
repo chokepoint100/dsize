@@ -4,6 +4,19 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.0.3] - 2026-12-20
+
+Chokepoint Labs' 2.0.2 sheet was all OK except `help more` / `help all`. This release fixes that and adds his `print help` request.
+
+### Added
+- **`print help`**: every command's help in one reference to print or keep offline. It writes `dsize-help-<version>.html` (a page made for printing: the short list, every command at a glance, a contents list, then each command's full help grouped as in `help adv`, other names shown as "also: ...", topics like `help limit` and `help space` at the end; each command stays on one page where it fits) and the same as `.txt`, in Documents\dsize_reports, and opens the page. Ctrl+P in the browser prints it. Built from the same help texts the app shows, so it never falls behind.
+
+### Fixed
+- `help more` and `help all` showed the whole `help adv` (both words were old names for it). They now show their own help. `help adv`, `help advanced`, `help full` and `help everything` still show every command.
+
+### Tested
+- `help more` / `help all` show their own text and not help adv; `print help` writes both files with every command (or its other name), no colour codes, print styles, topics, `quit (also: exit, q)`, no command without text. Full suite: 390 passed, 5 skipped (Python 3.13, Linux).
+
 ## [2.0.2] - 2026-12-20
 
 Chokepoint Labs' 2.0.1 sheet was all OK (and `hash` confirmed the kk19 / kk29 copies are the same content). This release covers his two notes on it, his follow-up that "more" should work on every list, and his `unzip` request.
