@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -278,13 +278,13 @@ for _fam, _words in (
                  " info diff mem meta media docs play open show limit bin sort lookup props"),
         ("clean", "scour inactive empty dupes similar longpaths"),
         ("change", "delete perma move restore mkdir md rename ren renames collect bridge unbridge keep close end hunt seal"
-                   " unseal copy cut paste undo tweak lock unlock relock locks"),
+                   " unseal copy cut paste undo tweak lock unlock relock locks unzip"),
         ("tools", "match print ticked import export hash diskinfo bench threads whouses whouse whousing snap compare"
                   " rate review history safepoint"),
         ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout welcome")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
-HINT_ALIASES = ("same", "big")       # aliases that are everyday words: never coloured as commands in hints
+HINT_ALIASES = ("same", "big", "more", "all")       # aliases that are everyday words: never coloured as commands in hints
 # words that continue a command phrase (switches and sub-commands)
 HINT_SWITCHES = set((
     "add cd check remove clear paste copy trace in here all to fast tree flat on off keep old new short long group"
@@ -12472,6 +12472,9 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         sys.stdout, builtins.input = cap, plain_input
         orig = line
         try:
+            mw = line.split()
+            if mw and mw[0].lower() in ("more", "all") and len(mw) <= 2 and (len(mw) == 1 or mw[1].isdigit()):
+                return self._more_or_all(mw[0].lower(), int(mw[1]) if len(mw) > 1 else None, cap)
             line, spec, err = parse_limit(line)
             if err:
                 print(err)
@@ -12498,7 +12501,69 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
                     "sort", "lookup", "whouses", "whouse", "whousing", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
                     "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames", "import",
-                    "relock", "props")
+                    "relock", "props", "unzip")
+
+    MORE_STEP = 20
+
+    def do_more(self, arg):
+        """more [n]     the next 20 (or n) rows of the list on screen, numbered on from where it stopped (2.0.2)
+                 Works on every list: top, find, old, scour, ls, ls files, media, docs, mem, review, dupes (groups) ...
+                 Type it again for the next ones. all shows every row. delete/move/open use the numbers as shown."""
+        print(T.hint("more takes a number of rows, e.g.  more   or   more 50"))
+
+    def do_all(self, arg):
+        """all          every row of the list on screen, one numbered list (2.0.2). For dupes: every group.
+                 (all inside a command, like  dupes all  or  ls files all, still means what it did there.)"""
+        print(T.hint("all on its own shows every row of the list on screen, e.g.  top  then  all"))
+
+    def _more_or_all(self, word, n, cap):
+        """2.0.2 (Chokepoint Labs: 'it should be universal'): more [n] = the next 20 (or n) rows of the list on screen,
+        all = every row of it. Works on any list that limit works on: the list's command runs again with a limit
+        that starts where the screen stopped. Row numbers go on counting, so  delete 25  means row 25."""
+        st = getattr(self, "_more_st", None)
+        desc, rows = self.last_rows
+        if st and st["rows"] is self.last_rows:
+            base, upto = st["line"], st["upto"]
+        else:
+            v = self.views.get(self.view_code) if self.view_code else None
+            base, upto = (v["line"] if v else ""), len(rows or [])
+            if v and not v.get("cut"):           # rows the screen showed: the run 1, 2, 3 ... of row numbers
+                shown = 0
+                for l in v.get("lines") or ():
+                    m = re.match(r"^\s*(\d+)\s", _ANSI_RE.sub("", l))
+                    if m and int(m.group(1)) == shown + 1:
+                        shown += 1
+                if 0 < shown < upto:
+                    upto = shown
+        verb = base.split()[0].lower() if base.split() else ""
+        if verb in ("more", "all"):           # never run more/all as the list's own command
+            verb = ""
+        if not verb and not (self.dupes and rows and desc == self.dupes.get("desc")):
+            verb = ""
+        elif not verb:
+            verb = "dupes"
+        if not verb or not rows:
+            print(T.hint("more and all go on with the list on screen - list something first (top, find, scour, old, ls files ...)."))
+            return None
+        if self.dupes and (verb == "dupes" or desc == self.dupes.get("desc")):
+            return self._dupes_action("more" if word == "more" else "show", str(n) if word == "more" and n else
+                                      ("" if word == "more" else "all"))
+        if verb == "tree":
+            print(T.hint("tree shows the folder structure: tree all opens every branch, tree levels 1-6 sets the depth."))
+            return None
+        base, spec, err = parse_limit(base)
+        spec = dict(spec or {"side": "top"})
+        if word == "all":
+            spec.pop("n", None)
+            spec["skip"] = 0
+        else:
+            spec["n"] = n or self.MORE_STEP
+            spec["skip"] = upto
+        self._limited(base, spec, cap)
+        if self.last_rows is not None and self.last_rows[1] is not None:
+            self._more_st = {"line": base if word == "more" or not spec.get("key") else base, "rows": self.last_rows,
+                             "upto": len(self.last_rows[1])}
+        return None
 
     def _cap(self, n):
         """A command's own row count, or all rows while a limit is in force (the limit then picks them)."""
@@ -12509,7 +12574,8 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         verb = words[0].lower() if words else ""
         sub = words[1].lower() if len(words) > 1 else ""
         if not verb or verb in self.LIMIT_REFUSE or (verb == "mem" and sub in ("add", "remove", "rm", "clear", "cd")) \
-                or (verb == "dupes" and sub in ("keep", "clean", "move", "delete", "star", "unstar", "show", "group")):
+                or (verb == "dupes" and sub in ("keep", "clean", "move", "delete", "star", "unstar", "show", "group", "more",
+                                            "next", "list", "groups")):
             print("limit works on lists (ls, top, old, find, scour, empty, inactive, offenders, dupes, media, docs, mem,"
                   " ls files, diff ...), not on  %s." % (line.strip() or "an empty line"))
             return None
@@ -12578,7 +12644,13 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         elif spec["side"] == "bottom":
             items = items[::-1]
         n = spec.get("n") or len(items)
-        picked = items[:n]
+        skip = spec.get("skip") or 0                 # 2.0.2: more starts where the screen stopped
+        if skip and skip >= len(items):
+            print("That was the end of the list (%s rows). all shows every row again." % "{:,}".format(len(items)))
+            self._view_render = None
+            return
+        picked = items[skip:skip + n]
+        before = items[:skip]
         # the command's own header (its summary line; not its rows, column titles or section titles)
         head = []
         for ln in out.splitlines():
@@ -12592,15 +12664,23 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         any_folder = any(r[0] == "folder" for r in picked)
         print("%s  #   %s%-10s %-10s  %s%s%s" % (C["b"], self._rvh(), "Size", "Date", "%10s  " % "Files" if any_folder else "",
                                                "Path", C["x"]))
-        for i, r in enumerate(picked, 1):
+        for i, r in enumerate(picked, skip + 1):
             cnt = T.count(files_of(r), 10) + "  " if any_folder else ""
             print("%s  %s %s  %s%s%s" % (self._rn(i, r[3], 4), T.size(hs(r[1] or 0)), T.date(fd(r[2], "-"), -10), cnt, r[3],
                                          (os.sep if r[0] == "folder" and not r[3].endswith(os.sep) else "")))
-        cut = len(rows) - len(picked)
-        print(T.c("meta", "  showing %s of %s %s %s%s" % (
-            "{:,}".format(len(picked)), "{:,}".format(len(rows)), T.g("dot"), limit_words(spec),
-            (" %s %s left out (print saves the whole list: run it without limit)" % (T.g("dot"), "{:,}".format(cut)))
-            if cut else "")))
+        cut = len(rows) - len(picked) - skip
+        if skip:
+            print(T.c("meta", "  rows %s-%s of %s%s" % (
+                "{:,}".format(skip + 1), "{:,}".format(skip + len(picked)), "{:,}".format(len(rows)),
+                (" %s %s more:  more | all" % (T.g("dot"), "{:,}".format(cut))) if cut else " (the end of the list)")))
+        elif "skip" in spec:
+            print(T.c("meta", "  all %s rows" % "{:,}".format(len(rows))))
+        else:
+            print(T.c("meta", "  showing %s of %s %s %s%s" % (
+                "{:,}".format(len(picked)), "{:,}".format(len(rows)), T.g("dot"), limit_words(spec),
+                (" %s %s left out (more shows the next ones, all every one)" % (T.g("dot"), "{:,}".format(cut)))
+                if cut else "")))
+        picked = before + picked                    # numbers 1..skip stay valid for open/show/delete
         new_desc = "%s %s limit %s" % (desc, T.g("dot"), " ".join(self._spec_words(spec)))
         if nav:
             got = [node_of(r) for r in picked]
@@ -12966,7 +13046,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
             "code": code, "line": line.strip(), "time": time.time(), "sc": self.sc, "cur": self.cur,
             "path": self.cur.path(), "view": getattr(self, "view", "ls"), "last_list": list(self.last_list),
             "last_rows": self.last_rows, "nav_desc": self.nav_desc, "render": self._view_render, "gen": self.gen,
-            "dupes": dict(d, groups=[dict(g, extra=list(g.get("extra") or [])) for g in d["groups"]]) if d else None,
+            "dupes": d,          # 2.0.2: the live result, so goto shows the stars as they are now
             "lines": cap.lines(), "cut": cap.cut}
         while len(self.views) > VIEWS_KEPT:
             self.views.popitem(last=False)
@@ -13168,7 +13248,7 @@ prev 3 | next 2  several steps at once.   goto <code>  jumps straight to one vie
                 self._ls_view(render[1])
         elif snap["dupes"] is not None and not note:
             self.view = snap["view"]
-            self.dupes = dict(snap["dupes"], groups=[dict(g, extra=list(g.get("extra") or [])) for g in snap["dupes"]["groups"]])
+            self.dupes = snap["dupes"]          # 2.0.2: stars changed since then stay changed
             if stale:
                 self._goto_stale()
             self._dupes_print()
@@ -13245,7 +13325,7 @@ ls files deep [n] [name|new|old] [system]   1.14.3: every file in this folder AN
             print("%s     %-10s %5.1f%%  (files directly in this folder - ls files lists them)%s"
                   % (C["d"], hs(self.cur.own), self.cur.own * 100.0 / total, C["x"]))
         if len(kids) > n:
-            print("%s     ... %d more folders (ls %d to see all)%s" % (C["d"], len(kids) - n, len(kids), C["x"]))
+            print("%s     ... %d more folders (more | all | ls %d)%s" % (C["d"], len(kids) - n, len(kids), C["x"]))
 
     def _ls_files(self, args):
         """1.12 (Chokepoint Labs): file names directly in the current folder, read from disk now (the scan keeps
@@ -13334,7 +13414,7 @@ ls files deep [n] [name|new|old] [system]   1.14.3: every file in this folder AN
             print("%s  %s %s  %s%s" % (self._rn(i, p, 4), T.size(hs(sz)), T.date(fd(mt)), name,
                                           "  %s(online-only, not on this PC)%s" % (C["d"], C["x"]) if online else ""))
         if len(rows) > n:
-            print(T.hint("  ... %d more (ls files %sall, limit, or print saves the whole list)"
+            print(T.hint("  ... %d more (more | all | ls files %sall, limit, or print saves the whole list)"
                          % (len(rows) - n, "deep " if deep else ""), "meta"))
         extra = []
         if skipped:
@@ -15306,7 +15386,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         for i, (t, sz, mt, p) in enumerate(show, 1):
             print("%s  %s %-6s %s" % (self._rn(i, p), T.size("%10s" % hs(sz)), t, p))
         if len(show) < len(rows):
-            print(T.hint("  ... and %s more (lookup <words>, sort, limit work on this list; print saves it all)"
+            print(T.hint("  ... and %s more (more | all; lookup <words>, sort, limit work on this list; print saves it all)"
                          % "{:,}".format(len(rows) - len(show)), "meta"))
         if changed:
             print("  %s %d changed since the page was made%s:" % (
@@ -16208,7 +16288,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             if details or mfilters:
                 print("        %s%s%s" % (C["d"], meta_summary(self._meta_for(p)), C["x"]))
         if len(rows) > n:
-            print("%s      ... %d more (media ... %d to show all, or print to save the list)%s"
+            print("%s      ... %d more (more | all | media ... %d, or print to save the list)%s"
                   % (C["d"], len(rows) - n, len(rows), C["x"]))
         if hidden:
             print("%s      %d files in program/Windows/AppData folders hidden (add 'all' to include)%s"
@@ -16672,7 +16752,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             print("%s  %s %s  %s%s" % (self._rn(i, p, 4), T.size(hs(sz or 0)), T.date(fd(mt, "-"), -10), p,
                                        os.sep if t == "folder" and not p.endswith(os.sep) else ""))
         if len(rows) > len(shown):
-            print(T.c("meta", "  ... %s more (print saves all; delete all / move all act on every one)"
+            print(T.c("meta", "  ... %s more (more | all show them; print saves all; delete all / move all act on every one)"
                       % "{:,}".format(len(rows) - len(shown))))
         print("%s%s item%s, %s%s" % (C["b"], "{:,}".format(len(rows)), "" if len(rows) == 1 else "s",
                                      hs(sum(r[1] or 0 for r in rows)), C["x"]))
@@ -18839,6 +18919,307 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
 
     do_md = do_mkdir
 
+    # --- 2.0.2 (Chokepoint Labs): unzip every zip in a folder into its own sub-folder ---
+    UNZIP_TAG = ".dsize-partial-"
+
+    @staticmethod
+    def _zip_plan(zp):
+        """Read a zip's list of contents (nothing is written). Returns a dict: files [(info, rel parts)], size,
+        strip (the zip holds one folder named like itself: not doubled), or problem (why it can't be unzipped)."""
+        import zipfile
+        stem = os.path.splitext(os.path.basename(zp))[0].rstrip(" .")
+        plan = {"zip": zp, "stem": stem, "files": [], "dirs": [], "size": 0, "strip": False, "problem": None}
+        try:
+            zf = zipfile.ZipFile(lp(zp))
+        except (zipfile.BadZipFile, OSError, NotImplementedError) as ex:
+            plan["problem"] = "not a readable zip (%s)" % (str(ex) or ex.__class__.__name__)
+            return plan
+        with zf:
+            infos = zf.infolist()
+            tops = set()
+            for info in infos:
+                name = info.filename.replace("\\", "/")
+                parts = [p for p in name.split("/") if p not in ("", ".")]
+                if name.startswith("/") or re.match(r"^[A-Za-z]:", name) or ".." in parts:
+                    plan["problem"] = "unsafe path inside (%s) - it would write outside its folder" % info.filename
+                    return plan
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    plan["problem"] = "holds a link (%s) - dsize doesn't unpack links" % info.filename
+                    return plan
+                if info.flag_bits & 0x1:
+                    plan["problem"] = "password protected - open it with 7-Zip or Explorer"
+                    return plan
+                for p in parts:
+                    why = name_problem(p)
+                    if why:
+                        plan["problem"] = "a name Windows can't use inside (%s: %s)" % (p, why)
+                        return plan
+                if not parts:
+                    continue
+                tops.add(parts[0].lower())
+                if info.is_dir():
+                    plan["dirs"].append(parts)
+                else:
+                    plan["files"].append((info, parts))
+                    plan["size"] += info.file_size
+            if not plan["files"] and not plan["dirs"]:
+                plan["problem"] = "empty zip"
+                return plan
+            if len(tops) == 1 and tops == {stem.lower()} and all(len(p) > 1 for _, p in plan["files"]):
+                plan["strip"] = True            # photos.zip holding photos\... -> photos\..., not photos\photos\...
+                plan["files"] = [(i, p[1:]) for i, p in plan["files"]]
+                plan["dirs"] = [p[1:] for p in plan["dirs"] if len(p) > 1]
+        return plan
+
+    @staticmethod
+    def _zip_matches(plan, folder):
+        """How many of the zip's files are already in folder with the same size."""
+        n = 0
+        for info, parts in plan["files"]:
+            try:
+                if os.stat(lp(os.path.join(folder, *parts))).st_size == info.file_size:
+                    n += 1
+            except OSError:
+                pass
+        return n
+
+    def _zip_extract(self, plan, target, job, done):
+        """Unpack into a temporary partial folder next to target, check every file (CRC and size), then rename it to
+        target. Returns None or an error text; on any error the partial folder is removed again."""
+        import zipfile
+        tmp = os.path.join(os.path.dirname(target), "%s%s%s" % (os.path.basename(target), self.UNZIP_TAG,
+                                                                 base64.b32encode(os.urandom(3)).decode().lower()[:4]))
+        try:
+            os.makedirs(lp(tmp))
+            with zipfile.ZipFile(lp(plan["zip"])) as zf:
+                for parts in plan["dirs"]:
+                    os.makedirs(lp(os.path.join(tmp, *parts)), exist_ok=True)
+                for info, parts in plan["files"]:
+                    dst = os.path.join(tmp, *parts)
+                    if not inside(dst, tmp):
+                        raise OSError("unsafe path %s" % info.filename)
+                    os.makedirs(lp(os.path.dirname(dst)), exist_ok=True)
+                    with zf.open(info) as src, open(lp(dst), "wb") as out:
+                        while True:
+                            b = src.read(1 << 20)      # zipfile checks the CRC when the entry has been read
+                            if not b:
+                                break
+                            out.write(b)
+                            done[0] += len(b)
+                            job.set(extra="%s of %s" % (hs(done[0]), hs(done[1])))
+                    if os.path.getsize(lp(dst)) != info.file_size:
+                        raise OSError("%s came out the wrong size" % info.filename)
+                    try:
+                        mt = time.mktime(info.date_time + (0, 0, -1))
+                        os.utime(lp(dst), (mt, mt))
+                    except (OverflowError, ValueError, OSError):
+                        pass
+            os.rename(lp(tmp), lp(target))
+            return None
+        except (zipfile.BadZipFile, OSError, RuntimeError, EOFError, zlib.error, NotImplementedError) as ex:
+            shutil.rmtree(lp(tmp), ignore_errors=True)
+            return str(ex) or ex.__class__.__name__
+        except KeyboardInterrupt:
+            shutil.rmtree(lp(tmp), ignore_errors=True)
+            raise
+
+    @staticmethod
+    def _free_name(path):
+        k = 2
+        while os.path.lexists(lp("%s (%d)" % (path, k))):
+            k += 1
+        return "%s (%d)" % (path, k)
+
+    def do_unzip(self, arg):
+        r"""unzip [<#s>] [skip|replace|new]   unzip every .zip in the folder you are in, each into its own folder
+                 next to it (Trip.zip -> Trip\). Or only the zips picked from the list on screen:  unzip 3,5
+                 A zip that holds one folder with its own name is not doubled (Trip.zip with Trip\... -> Trip\...).
+                 A folder with that name already there: dsize says whether it already holds every file of the zip
+                 and asks:  skip  |  replace (the old folder goes to the Recycle Bin, then a fresh unzip)  |  new
+                 (unzip into "Trip (2)"). Give the word on the line to answer it for every zip.
+                 Safe: zips with paths that would write outside their folder, links, passwords or names Windows
+                 can't use are refused; each zip is unpacked into a temporary folder (Name.dsize-partial-xxxx), checked (CRC and size),
+                 and only then given its name; it stops before the disk would fill.
+                 Afterwards it offers to delete the zips that unzipped OK - with the usual list and typed phrase
+                 (anything else keeps them). Undo takes back the new folders."""
+        words = arg.split()
+        answer_all = None
+        for w in list(words):
+            lw = w.lower()
+            if lw in ("skip", "replace", "new", "again"):
+                answer_all = "new" if lw == "again" else lw
+                words.remove(w)
+        here = self.cur.path()
+        if words:
+            if words[0].lower() in ("here", "all", "."):
+                words = words[1:]
+        if words:
+            rows = self._pick(" ".join(words), "unzip")
+            if not rows:
+                return
+            zips = [r[3] for r in rows if r[0] == "file" and r[3].lower().endswith(".zip")]
+            if len(zips) < len(rows):
+                print(T.c("meta", "  (%d picked item%s not a .zip file - left out)" % (
+                    len(rows) - len(zips), " is" if len(rows) - len(zips) == 1 else "s are")))
+        else:
+            try:
+                zips = sorted((e.path for e in os.scandir(lp(here)) if e.is_file() and e.name.lower().endswith(".zip")),
+                              key=lambda p: p.lower())
+            except OSError as ex:
+                print("Can't read %s: %s" % (here, ex))
+                return
+            zips = [disp(p) for p in zips]
+        if not zips:
+            print("No .zip files %s." % ("picked" if words else "in %s (unzip <#s> picks them from a list)" % here))
+            return
+        plans = [self._zip_plan(z) for z in zips]
+        print("%s%d zip file%s%s" % (C["b"], len(plans), "" if len(plans) == 1 else "s", C["x"]))
+        todo = []
+        for i, pl in enumerate(plans, 1):
+            z = pl["zip"]
+            name = os.path.basename(z)
+            if pl["problem"]:
+                print("%s  %s  %s %s" % (T.num(i, 3), name, T.mark("warn"), pl["problem"]))
+                continue
+            target = os.path.join(os.path.dirname(z), pl["stem"])
+            pl["target"] = target
+            what = "%s %s, %s" % (T.count(len(pl["files"])), "file" if len(pl["files"]) == 1 else "files",
+                                  T.size(hs(pl["size"])))
+            print("%s  %s  %s %s %s%s" % (T.num(i, 3), name, what, T.g("arrow"), pl["stem"] + os.sep,
+                                         T.c("meta", "  (its own folder inside is not doubled)") if pl["strip"] else ""))
+            if os.path.lexists(lp(target)):
+                if not os.path.isdir(lp(target)):
+                    pl["exists"] = "a FILE named %s is there" % pl["stem"]
+                else:
+                    m = self._zip_matches(pl, target)
+                    pl["full"] = m == len(pl["files"])
+                    pl["exists"] = ("already unzipped: %s in %s with the same size" % (
+                        "all %d files are" % m if m > 1 else "its file is", pl["stem"])
+                                    if m == len(pl["files"]) else
+                                    "a folder %s is there (%d of %d files of the zip in it)" % (pl["stem"], m, len(pl["files"]))
+                                    if m else "a different folder %s is there (none of the zip's files)" % pl["stem"])
+                print("       %s %s" % (T.mark("warn"), pl["exists"]))
+            todo.append(pl)
+        if not todo:
+            print("Nothing to unzip.")
+            return
+        # folders that are already there: skip, replace or new
+        sticky = answer_all
+        for pl in todo:
+            if not pl.get("exists"):
+                pl["how"] = "new folder"
+                continue
+            how = sticky
+            while how is None:
+                try:
+                    a = input("  %s: [s]kip, [r]eplace (old folder to the Recycle Bin, then unzip), [n]ew folder "
+                              "\"%s\"? Add ! for every zip after this one (s!). Enter = skip: " % (
+                                  os.path.basename(pl["zip"]), os.path.basename(self._free_name(pl["target"]))))
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    a = "s!"
+                a = a.strip().lower()
+                stick = a.endswith("!")
+                a = a.rstrip("!").strip() or "s"
+                how = {"s": "skip", "skip": "skip", "r": "replace", "replace": "replace", "n": "new", "new": "new",
+                       "again": "new"}.get(a)
+                if how is None:
+                    print("  Type s, r or n.")
+                elif stick:
+                    sticky = how
+            if how == "replace" and (not os.path.isdir(lp(pl["target"])) or not IS_WIN or no_recycle_bin(pl["target"])
+                                     or protected_reason(pl["target"])):
+                print("  %s %s can't go to the Recycle Bin here, so it stays: unzipping into a new folder instead."
+                      % (T.mark("warn"), pl["target"]))
+                how = "new"
+            pl["how"] = how
+            if how == "new":
+                pl["target"] = self._free_name(pl["target"])
+        already = [pl for pl in todo if pl["how"] == "skip" and pl.get("full")]
+        todo = [pl for pl in todo if pl["how"] != "skip"]
+        skipped = len([p for p in plans if not p["problem"]]) - len(todo)
+        if not todo:
+            print("Nothing unzipped (%d skipped)." % skipped)
+            return self._unzip_offer_delete([], already)
+        need = sum(pl["size"] for pl in todo)
+        free = free_space(here)
+        if free is not None and need > free - 64 * 1024 * 1024:
+            print("%s Not enough space: the zips unpack to %s, %s is free on that drive. Nothing was unzipped."
+                  % (T.mark("error"), hs(need), hs(free)))
+            return
+        reps = [pl for pl in todo if pl["how"] == "replace"]
+        if reps:
+            print("  %s%d old folder%s go%s to the Recycle Bin first:%s %s" % (
+                C["y"], len(reps), "" if len(reps) == 1 else "s", "es" if len(reps) == 1 else "", C["x"],
+                ", ".join(pl["target"] for pl in reps)))
+            try:
+                ok = input("  Go ahead? [y/N] ").strip().lower() in ("y", "yes")
+            except (EOFError, KeyboardInterrupt):
+                ok = False
+            if not ok:
+                print("Nothing was changed.")
+                return
+        done, okz, failed = [0, need], [], []
+        job = Job("unzipping", total=len(todo)).start()
+        try:
+            for k, pl in enumerate(todo, 1):
+                job.set(k - 1, os.path.basename(pl["zip"]))
+                if pl["how"] == "replace":
+                    err = recycle(pl["target"])
+                    if err:
+                        failed.append((pl, "the old folder could not go to the Recycle Bin (%s)" % err))
+                        continue
+                    log_action("recycle", 0, pl["target"], "unzip replace")
+                    hist_add("recycle", pl["target"], "", "folder")
+                err = self._zip_extract(pl, pl["target"], job, done)
+                if err:
+                    failed.append((pl, err))
+                    continue
+                log_action("unzip", pl["size"], pl["target"], os.path.basename(pl["zip"]))
+                hist_add("make", "", pl["target"], "folder", pl["size"])
+                okz.append(pl)
+        except KeyboardInterrupt:
+            print("\n  %s stopped - the zip being unpacked was cleaned up; the ones before it are done." % T.mark("warn"))
+        finally:
+            job.close()
+        for pl in okz:
+            for info, parts in pl["files"]:
+                p = os.path.join(pl["target"], *parts)
+                try:
+                    self._tree_add_file(p, info.file_size, os.path.getmtime(lp(p)))
+                except OSError:
+                    pass
+            print("  %s %s %s %s" % (T.mark("done"), os.path.basename(pl["zip"]), T.g("arrow"), pl["target"]))
+        for pl, err in failed:
+            print("  %sFAILED%s %s - %s (nothing left behind)" % (C["r"], C["x"], os.path.basename(pl["zip"]), err))
+        print("%s%d unzipped (%s)%s%s" % (C["b"], len(okz), hs(sum(pl["size"] for pl in okz)), C["x"],
+                                          T.c("meta", ", %d skipped" % skipped if skipped else "") +
+                                          T.c("meta", ", %d failed" % len(failed) if failed else "")))
+        if okz and self.cache_file:
+            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+        return self._unzip_offer_delete(okz, already)
+
+    def _unzip_offer_delete(self, okz, already):
+        """The zips that unzipped OK (and skipped ones whose folder already holds every file) go to the normal
+        delete list with its typed phrase; anything else keeps them."""
+        rows = []
+        for pl in okz + already:
+            try:
+                st = os.stat(lp(pl["zip"]))
+                rows.append(("file", st.st_size, st.st_mtime, pl["zip"]))
+            except OSError:
+                pass
+        if not rows:
+            return
+        print("\nThe %d zip file%s %s can go now (every file of %s is in its folder, checked)." % (
+            len(rows), "" if len(rows) == 1 else "s",
+            "that unzipped OK" if not already else "unzipped now or before" if okz else "already unzipped",
+            "each" if len(rows) > 1 else "it"))
+        self.last_rows = ("zips unzipped OK", rows)
+        self.nav_desc = None
+        self.do_delete("all" + ("" if IS_WIN else " --permanent"))
+
+
     def _repath(self, old, new):
         """After a rename: every remembered path at or under old now starts with new (lists, file index, mem)."""
         o = os.path.normpath(old).rstrip("\\/")
@@ -19085,7 +19466,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             if p in snippets:
                 print("        %s...%s...%s" % (C["d"], snippets[p], C["x"]))
         if len(rows) > n:
-            print("%s      ... %d more (docs ... %d to show all, or print to save the list)%s" % (C["d"], len(rows) - n, len(rows), C["x"]))
+            print("%s      ... %d more (more | all | docs ... %d, or print to save the list)%s" % (C["d"], len(rows) - n, len(rows), C["x"]))
         if hidden:
             print("%s      %d in program/Windows/AppData folders hidden (add 'all' to include)%s" % (C["d"], hidden, C["x"]))
         if stopped:
@@ -19335,7 +19716,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                                                 T.date(fd(n.newest, "-"), -10),
                                                          p[:cut], name))
         if len(found) > limit:
-            print("%s  ... %d more (scour %s %d, or print saves them all)%s" % (C["d"], len(found) - limit, whole,
+            print("%s  ... %d more (more | all | scour %s %d, or print saves them all)%s" % (C["d"], len(found) - limit, whole,
                                                                                len(found), C["x"]))
         print(T.hint("Next: 3 or cd 3 goes there | tree 3 | show 3 | print | move/delete"))
 
@@ -19486,7 +19867,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             if i <= limit:
                 print("%s  %-34s changed %s  %s" % (self._rn(i, n.path(), 4), desc, T.date(fd(mt)), n.path()))
         if len(found) > limit:
-            print("%s  ... %d more (empty ... %d, or print saves them all)%s" % (C["d"], len(found) - limit,
+            print("%s  ... %d more (more | all | empty ... %d, or print saves them all)%s" % (C["d"], len(found) - limit,
                                                                                 len(found), C["x"]))
         if notes:
             print("%s  %s%s" % (C["d"], "; ".join(notes), C["x"]))
@@ -19551,7 +19932,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             print("%s  %s %s  %s  %s" % (self._rn(i, n.path(), 4), T.size(hs(n.size)), T.count(n.files, 10), T.date(fd(n.newest), -10),
                                         n.path()))
         if len(found) > limit:
-            print("%s  ... %d more (print saves them all)%s" % (C["d"], len(found) - limit, C["x"]))
+            print("%s  ... %d more (more | all, or print saves them all)%s" % (C["d"], len(found) - limit, C["x"]))
         self._set_nav(found, "inactive %s in %s" % (age_words(secs), scope.path()),
                       [("folder", n.size, n.newest, n.path()) for n in found])
         print(T.hint("Next: 3 or cd 3 goes there | show 3 | print | move 1-5 (holding folder) | delete"))
@@ -19758,12 +20139,14 @@ dupes keep in <folder or text> [group ...]   the copy whose path contains it, e.
 dupes star <rows>           keep these rows as well (more than one star in a group), e.g.  dupes star 7,9
 dupes unstar <rows>         take the star off again (every group keeps at least one)
 dupes keep names|one|all [groups]   one copy of every name / one copy only / every copy (group left alone)
-dupes show <group>          print one group again
+dupes show <groups|all>     print some groups again, or every group (dupes show all)
+dupes more [n]              the next 20 (or n) groups after the ones on screen
 dupes clean [groups]        every copy except the starred ones goes to the delete confirmation
                             (Recycle Bin, typed phrase); e.g.  dupes clean   or   dupes clean 1-3
 dupes move [groups] [to <folder>]   the same, but moved to a holding folder (restore undoes it)"""
         words = arg.split()
-        if words and words[0].lower() in ("keep", "clean", "move", "delete", "star", "unstar", "show", "group"):
+        if words and words[0].lower() in ("keep", "clean", "move", "delete", "star", "unstar", "show", "group", "more",
+                                          "next", "list", "groups"):
             return self._dupes_action(words[0].lower(), " ".join(words[1:]))
         parsed = self._dupes_args(arg, dupes_words=True)
         if parsed is None:
@@ -19922,9 +20305,12 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
                     mark = T.c("brand.1", star) if ci in kept else " " * len(star)
                     print("%s %s %s  %s%s" % (self._rn(len(rows), p, 5), mark, T.date(fd(mt)), p,
                                               T.c("meta", "  (kept)") if ci in kept else ""))
-        if len(d["groups"]) > d["shown"] and only is None:
-            print("%s  ... %d more groups (dupes ... %d shows more; print saves every row)%s" % (
-                C["d"], len(d["groups"]) - d["shown"], len(d["groups"]), C["x"]))
+        last = min(d["shown"], len(d["groups"])) if only is None else max(only)
+        d["upto"] = last
+        if len(d["groups"]) > last:
+            print("%s  ... %d more group%s - %s%s" % (
+                C["d"], len(d["groups"]) - last, "" if len(d["groups"]) - last == 1 else "s", C["x"],
+                T.hint("more (next 20 groups) | all (every group) | dupes show 21-30 | print (to a file)")))
         self.remember(d["desc"], rows)
         m = lambda t: T.c("meta", t)
         print(m("%s = kept (%s). Same content = every byte checked (SHA-256), not just the size. Numbers: "
@@ -20000,7 +20386,14 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
             return self._dupes_keep(arg)
         if verb in ("star", "unstar"):
             return self._dupes_star(verb, arg)
-        if verb in ("show", "group"):
+        if verb in ("more", "next"):          # 2.0.2: the next groups after the ones on screen
+            start = d.get("upto", d["shown"])
+            if start >= len(groups):
+                print("That was the last group (%d in all). dupes show all lists every group again." % len(groups))
+                return
+            n = int(arg) if arg.strip().isdigit() else 20
+            return self._dupes_print(only=list(range(start + 1, min(len(groups), start + n) + 1)))
+        if verb in ("show", "group", "list", "groups"):
             try:
                 pick = parse_sel(arg, len(groups)) if arg.strip() else list(range(len(groups)))
             except ValueError as ex:
@@ -20752,7 +21145,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sSort    %s  sort <size|date|age|name|path|ext|type|files|rating> [asc|desc] (re-sort the list on screen)"
               " | lookup <words|\"part\\of\\path\"> (show matching rows, numbers kept)" % (C["b"], C["x"]))
         print("%sLimit   %s  add  limit [t|b] [s|a|d|n|f] [n]  to any list: ls limit t s 10 | inactive 2y limit b a 5"
-              " (help limit)" % (C["b"], C["x"]))
+              " (help limit) | more [n] (the next 20 rows of the list on screen) | all (every row)" % (C["b"], C["x"]))
         print("%sOpen    %s  open <#|path> (default app / folder) | show <#|path> (Explorer, item selected)"
               "   - from any numbered list" % (C["b"], C["x"]))
         print("%sAnalyse %s  top [n] | old [6m|2y] [n] | find <pattern> | ext | age | hogs | offenders | info | diff [n]"
@@ -20761,7 +21154,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sFind    %s  scour <name words> [exact] [in here|#|folder] (folders by name) | inactive <12m|2y> [all]"
               % (C["b"], C["x"]))
         print("%sClean   %s  empty [all] [near] [system] | dupes [all] [min 1MB] [system] [names|one] | dupes keep <#|old|new|in ..|one|names|all>"
-              " | dupes star/unstar <#s> | dupes clean/move | similar [all]"
+              " | dupes star/unstar <#s> | dupes more | dupes show all | dupes clean/move | similar [all]"
               % (C["b"], C["x"]))
         print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
         print("%sDocs    %s  docs [pdf|word|excel|ppt|text] [n] [size] [name] [Ny] [new|old|name] [all] [contains <keywords>]"
@@ -20780,7 +21173,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          cut <#s> | copy <#s>, then  paste [folder]  (in another folder) | move <#s> alone = holding folder")
         print("          last | last list | last <batch>  (where the last copy/move/paste/keep put things, numbered)"
               " | move last <folder>")
-        print("          mkdir <name> | rename <#> <new name>")
+        print("          mkdir <name> | rename <#> <new name> | unzip [<#s>] [skip|replace|new] (every zip here into its own folder)")
         print("%sMemory  %s  mem | mem add <#s|path> | mem cd <#> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
               % (C["b"], C["x"]))
         print("          basket (kept until cleared): mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s>"
@@ -20850,12 +21243,13 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sOpen    %s  open <#> | show <#> (in Explorer) | sort size|date|name | lookup <words>   (any numbered list)"
               % (b, x))
         print("%sChange  %s  delete <#s> (Recycle Bin) | move <#s> <folder> | copy <#s> <folder> | rename <#> <name>"
-              " | mkdir <name>" % (b, x))
+              " | mkdir <name> | unzip" % (b, x))
         print("%sBasket  %s  mem add <#s> (collect items from anywhere) | mem | mem paste | keep mem to <folder>"
               % (b, x))
         print("%sUndo    %s  undo (the last file operation) | restore (moved items back) | bin (the Recycle Bin)"
               " | bin restore <#s> | history" % (b, x))
-        print("%sGo back %s  prev | next   (like a browser) | goto <code>   (the code on a list's title line)" % (b, x))
+        print("%sGo back %s  prev | next   (like a browser) | goto <code>   (the code on a list's title line)"
+              " | more | all  (rest of a long list)" % (b, x))
         print("%sSettings%s  anim on|off | plain on|off | colours | rescan | welcome | quit" % (b, x))
         print("Numbers: 3 | 1-5 | 1,4,7 | all.   Nothing is deleted or moved until you see the list and type the phrase.")
         print("More: help adv  (every command: lock, seal, hunt, review, rename rules ...) | help <command>  (e.g.  help dupes)")

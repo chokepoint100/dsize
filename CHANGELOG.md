@@ -4,6 +4,29 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.0.2] - 2026-12-20
+
+Chokepoint Labs' 2.0.1 sheet was all OK (and `hash` confirmed the kk19 / kk29 copies are the same content). This release covers his two notes on it, his follow-up that "more" should work on every list, and his `unzip` request.
+
+### Added
+- **`more [n]` and `all` on every list.** `more` shows the next 20 rows (or n) of the list on screen, numbered on from where the screen stopped, so `delete 52` or `open 52` act on the row you see as 52; type it again for the next ones. `all` shows every row as one numbered list. Works on any list `limit` works on (top, find, old, scour, empty, inactive, ls, ls files, media, docs, mem, review, bin ...): dsize runs the list's command again with a limit that starts where the screen stopped (same order; a list that was limited by size or date keeps that order). On a dupes list they page through groups. The "... N more" lines now name `more | all`. `help more`, `help all`.
+- `dupes more [n]` and `dupes show all` (also `dupes show 21-30`) for the groups after the first 20.
+- **`unzip`** (Chokepoint Labs' request): every `.zip` in the folder you are in is unpacked into its own folder next to it (`Trip.zip` -> `Trip\`), or only the zips picked from a list (`unzip 3,5`). A zip that holds one folder with its own name isn't doubled (`Trip\Trip\...` becomes `Trip\...`).
+  - **Already unzipped?** When a folder with that name is there, dsize says whether it holds every file of the zip with the same size ("already unzipped") or how many of them, and asks: **skip**, **replace** (the old folder goes to the Recycle Bin first, after a y; where there is no Recycle Bin it unzips into a new folder instead) or **new** (`Trip (2)`). `s!` / `r!` / `n!` answers every zip after it; `unzip skip|replace|new` answers them all on the line.
+  - **Safe**: stdlib `zipfile` only. A zip is refused whole (and named, with the reason) if a path inside would write outside its folder (`..`, `C:\`, `/`), it holds a link, it has a password, or a name inside is one Windows can't use; unreadable zips are named too. Each zip is unpacked into a temporary `Name.dsize-partial-xxxx` folder, every file is checked (the zip's CRC and the size), and only then renamed to its folder; a failure or Ctrl+C removes the partial folder, so nothing half-done is left. It refuses to start when the unpacked size wouldn't fit on the drive. File dates come from the zip.
+  - **Then the zips can go**: the zips that unzipped OK (and skipped ones whose folder already holds every file) go to the normal delete list with its typed phrase (Recycle Bin; anything else keeps them). `undo` takes back the new folders. The new files are added to the scan.
+
+### Fixed
+- **A star you change stays changed when you go back with `goto`** (or prev/next). Every view of the same dupes result now shares that result, so `dupes unstar` / `star` / `keep` show up in every earlier view of it. Before, each view kept a copy of the stars as they were when it was made, so going back brought an old star back.
+
+### Changed
+- `more` and `all` are never coloured as commands inside hints (everyday words).
+
+### Tested
+- New tests: goto after `dupes keep`, `dupes star` and `dupes unstar` shows the current stars; `more` / `all` / `dupes more` / `dupes show all` on a dupes list; `more 3` after `ls files` (60 files, 50 shown) gives rows 51-53, row 52 is the right file and row 1 still works, `more` to the end, `all` = 60 rows, `perma 52` names the right file; `more` with nothing listed; `help more`. The goto star test now expects the current star (it expected the old one). Full suite: 386 passed, 5 skipped (Python 3.13, Linux).
+- `TestUnzip` (3): a folder with a good zip, a zip holding its own folder, `..` path, a link, a broken file and one already unzipped: the bad ones named and untouched (no file outside the folder), no doubled folder, no partial folder left, the delete list offers the 3 good / already-unzipped zips and cancels on a wrong phrase; `unzip new` makes `Old (2)` and the typed phrase deletes the zips; a zip with a wrong CRC fails with nothing left behind. Full suite after unzip: 389 passed, 5 skipped.
+- In a real terminal (pty, pyte): `unzip` in a folder of 5 zips (2 good, 1 `..`, 1 broken, 1 already unzipped -> n), then a wrong phrase keeps the zips; `ls files` + `more` + `more 5` + `all`; `top` + `more 2`; `find *.mp4` (whole list already shown: `more` says it was the end); `dupes ... 2` + `more 1` shows group 3.
+
 ## [2.0.1] - 2026-12-20
 
 Two fixes Chokepoint Labs found while trying 2.0 on real folders, before the public push.
