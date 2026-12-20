@@ -1777,7 +1777,41 @@ class TestViewCodes(Base):
         self.run_cmd(b, "dupes keep %d" % (2 - keep))
         self.run_cmd(b, "ls")
         self.run_cmd(b, "goto " + code)
-        self.assertEqual(b.dupes["groups"][0]["keep"], keep)
+        # 2.0.2 (Chokepoint Labs): a star changed after the view stays changed when you go back to it
+        self.assertEqual(b.dupes["groups"][0]["keep"], 1 - keep)
+        self.run_cmd(b, "dupes star 1,2")
+        self.run_cmd(b, "ls")
+        out = self.run_cmd(b, "goto " + code)
+        self.assertEqual(len(b._dg_kept(b.dupes["groups"][0])), 2)
+        self.assertIn("2 kept", out)
+        self.run_cmd(b, "dupes unstar 1")
+        self.run_cmd(b, "ls")
+        self.run_cmd(b, "goto " + code)
+        self.assertEqual(len(b._dg_kept(b.dupes["groups"][0])), 1)
+
+    def test_dupes_more_and_show_all(self):
+        """2.0.2: every group can be listed without running dupes again."""
+        for i in range(5):
+            data = os.urandom(MB + i)
+            for p in ("d1/x%d.bin" % i, "d2/x%d.bin" % i):
+                write(os.path.join(self.root, p), 0)
+                with open(os.path.join(self.root, p), "wb") as f:
+                    f.write(data)
+        b = self.browser()
+        out = self.run_cmd(b, "dupes all 2")
+        self.assertIn("3 more groups", out)
+        self.assertIn("all (every group)", out)
+        out = self.run_cmd(b, "more 2")
+        self.assertIn("Group 3", out)
+        self.assertIn("Group 4", out)
+        self.assertNotIn("Group 2 ", out)
+        self.assertIn("1 more group", out)
+        out = self.run_cmd(b, "more")
+        self.assertIn("Group 5", out)
+        self.assertIn("last group", self.run_cmd(b, "dupes more"))
+        out = self.run_cmd(b, "all")
+        self.assertTrue(all("Group %d " % i in out for i in range(1, 6)))
+        self.assertNotIn("more group", out)
 
 
 class TestDupesKeep(Base):
@@ -5576,3 +5610,117 @@ class TestRelease20(Base):
 def _st_unpack(ico):
     import struct
     return struct.unpack("<HHH", ico[:6])[2]
+
+
+# ---------- 2.0.2: more / all on every list ----------
+class TestMoreAll(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.many = os.path.join(self.root, "many")
+        os.makedirs(self.many)
+        for i in range(60):
+            with open(os.path.join(self.many, "f%02d.bin" % i), "wb") as f:
+                f.write(b"x" * (1000 * (i + 1)))
+
+    def test_more_goes_on_where_the_screen_stopped(self):
+        b = self.browser()
+        self.run_cmd(b, "cd many")
+        out = self.run_cmd(b, "ls files")
+        self.assertIn("more | all", out)
+        out = self.run_cmd(b, "more 3")
+        self.assertRegex(out, r"\b51 .*f09\.bin")
+        self.assertRegex(out, r"\b53 .*f07\.bin")
+        self.assertIn("rows 51-53 of 60", out)
+        self.assertEqual(os.path.basename(b.last_rows[1][51][3]), "f08.bin")    # row 52
+        self.assertEqual(os.path.basename(b.last_rows[1][0][3]), "f59.bin")     # row 1 still works
+        out = self.run_cmd(b, "more")
+        self.assertIn("rows 54-60 of 60 (the end of the list)", out)
+        self.assertIn("end of the list", self.run_cmd(b, "more"))
+        out = self.run_cmd(b, "all")
+        self.assertIn("all 60 rows", out)
+        self.assertEqual(len(b.last_rows[1]), 60)
+        out = self.run_cmd(b, "perma 52", "no")
+        self.assertIn("f08.bin", out)
+
+    def test_more_with_nothing_listed(self):
+        b = self.browser()
+        b2 = self.browser()
+        b2.last_rows = ("", [])
+        self.assertIn("list something first", self.run_cmd(b2, "more"))
+        self.assertIn("more", self.run_cmd(b, "help more"))
+
+
+# ---------- 2.0.2: unzip every zip in a folder ----------
+class TestUnzip(Base):
+    def setUp(self):
+        Base.setUp(self)
+        import zipfile
+        self.z = os.path.join(self.root, "zips")
+        os.makedirs(self.z)
+        with zipfile.ZipFile(os.path.join(self.z, "Trip.zip"), "w") as zf:
+            zf.writestr("Trip/a.txt", "hello")
+            zf.writestr("Trip/sub/b.txt", "b" * 5000)
+        with zipfile.ZipFile(os.path.join(self.z, "Docs.zip"), "w") as zf:
+            zf.writestr("x.txt", "x")
+            zf.writestr("y/z.txt", "zz")
+        with zipfile.ZipFile(os.path.join(self.z, "Evil.zip"), "w") as zf:
+            zf.writestr("../escape.txt", "bad")
+        with zipfile.ZipFile(os.path.join(self.z, "Link.zip"), "w") as zf:
+            info = zipfile.ZipInfo("ln")
+            info.external_attr = (0o120777 << 16)
+            zf.writestr(info, "/etc/passwd")
+        with zipfile.ZipFile(os.path.join(self.z, "Old.zip"), "w") as zf:
+            zf.writestr("o.txt", "o")
+        os.makedirs(os.path.join(self.z, "Old"))
+        with open(os.path.join(self.z, "Old", "o.txt"), "w") as f:
+            f.write("o")
+        with open(os.path.join(self.z, "Broken.zip"), "wb") as f:
+            f.write(b"not a zip")
+
+    def test_unzip_all_safely_and_offer_delete(self):
+        b = self.browser()
+        self.run_cmd(b, "cd zips")
+        out = self.run_cmd(b, "unzip", "s", "no")
+        self.assertIn("unsafe path", out)
+        self.assertIn("holds a link", out)
+        self.assertIn("not a readable zip", out)
+        self.assertIn("already unzipped", out)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "escape.txt")))
+        self.assertFalse(os.path.exists(os.path.join(self.z, "Evil")))
+        with open(os.path.join(self.z, "Trip", "a.txt")) as f:          # not Trip\Trip\a.txt
+            self.assertEqual(f.read(), "hello")
+        self.assertEqual(os.path.getsize(os.path.join(self.z, "Trip", "sub", "b.txt")), 5000)
+        self.assertTrue(os.path.isfile(os.path.join(self.z, "Docs", "y", "z.txt")))
+        self.assertFalse([n for n in os.listdir(self.z) if ".dsize-partial-" in n])
+        self.assertIn("PERMANENTLY DELETE 3", out)               # Trip, Docs, and Old (already unzipped)
+        self.assertIn("Cancelled", out)
+        self.assertTrue(os.path.exists(os.path.join(self.z, "Trip.zip")))
+
+    def test_new_folder_and_delete_with_the_phrase(self):
+        b = self.browser()
+        self.run_cmd(b, "cd zips")
+        out = self.run_cmd(b, "unzip new", "PERMANENTLY DELETE 3")
+        self.assertTrue(os.path.isfile(os.path.join(self.z, "Old (2)", "o.txt")))
+        self.assertIn("3 of 3 done", out)
+        for n in ("Trip.zip", "Docs.zip", "Old.zip"):
+            self.assertFalse(os.path.exists(os.path.join(self.z, n)), n)
+        self.assertTrue(os.path.exists(os.path.join(self.z, "Evil.zip")))
+        out = self.run_cmd(b, "unzip")
+        self.assertIn("Nothing to unzip", out)
+
+    def test_bad_crc_leaves_nothing_behind(self):
+        p = os.path.join(self.z, "Trip.zip")
+        with open(p, "rb") as f:
+            data = bytearray(f.read())
+        i = data.index(b"hello")
+        data[i:i + 5] = b"jello"                  # stored, so the CRC no longer fits
+        with open(p, "wb") as f:
+            f.write(data)
+        b = self.browser()
+        self.run_cmd(b, "cd zips")
+        out = self.run_cmd(b, "unzip 1", "no")   # row 1 of ls = a folder: nothing picked
+        out = self.run_cmd(b, "unzip skip", "no")
+        self.assertIn("FAILED", out)
+        self.assertIn("Trip.zip", out)
+        self.assertFalse(os.path.exists(os.path.join(self.z, "Trip")))
+        self.assertFalse([n for n in os.listdir(self.z) if ".dsize-partial-" in n])

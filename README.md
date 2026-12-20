@@ -60,7 +60,7 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 | Navigate | `ls`, `ls files`, `cd <#\|name\|path\|..>`, a number or `..` on its own, `up`, `home` |
 | Tree | `tree` (3 levels, every folder numbered), `tree levels <1-6>`, `tree all`, `tree deep`, `xtree` (back to ls) |
 | Go back | `prev` / `next` (like a browser), `goto <code>` (every list has a short code on its title line) |
-| Sort and filter | `sort <size\|date\|name\|ext\|type\|rating> [asc\|desc]`, `lookup <words>`, `limit [t\|b] [s\|a\|d\|n\|f] [n]` on any list |
+| Sort and filter | `sort <size\|date\|name\|ext\|type\|rating> [asc\|desc]`, `lookup <words>`, `limit [t\|b] [s\|a\|d\|n\|f] [n]` on any list, `more [n]` / `all` for the rest of a long list |
 | Open | `open <#\|path>` (default app, or Explorer for a folder), `show <#\|path>` (Explorer with the item selected) |
 | Analyse | `top [n]`, `old [6m\|2y]`, `find <pattern>`, `ext`, `age`, `hogs`, `offenders`, `info`, `diff` |
 
@@ -81,7 +81,7 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 
 | Area | Commands |
 |---|---|
-| Change | `delete <#s>`, `perma <#s>` (no Recycle Bin), `move <#s> <folder>`, `copy <#s> <folder>`, `cut` / `copy` then `paste`, `mkdir <name>`, `rename <#> <new name>` |
+| Change | `delete <#s>`, `perma <#s>` (no Recycle Bin), `move <#s> <folder>`, `copy <#s> <folder>`, `cut` / `copy` then `paste`, `mkdir <name>`, `rename <#> <new name>`, `unzip` (every zip in the folder into its own folder, then the zips can go) |
 | Basket | `mem add <#s\|path>` collects items from anywhere and keeps them until cleared; `mem`, `mem paste`, `mem move`, `mem trace`, `mem label <#s> <word>`; `mem` works as input of any command (`hash mem`, `collect mem`) |
 | Gather | `collect <mem\|#s> [to <folder>] [move] [by type\|date\|source]`, `keep <mem\|#s> [to <folder>]` (copy, check, originals to the Bin), `bridge` / `unbridge` (links instead of copies) |
 | Tidy | `rename <#s\|all> <rules>` for many items (replace, number, upper/lower, templates like `{date} {name}`; preview first), `tweak <#s>` dates and attributes, `props <#s>`, `longpaths` |
