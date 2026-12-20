@@ -5647,7 +5647,38 @@ class TestMoreAll(Base):
         b2 = self.browser()
         b2.last_rows = ("", [])
         self.assertIn("list something first", self.run_cmd(b2, "more"))
-        self.assertIn("more", self.run_cmd(b, "help more"))
+        out = self.run_cmd(b, "help more")             # 2.0.3: its own help, not help adv
+        self.assertIn("the next 20", out)
+        self.assertNotIn("every command", out)
+        out = self.run_cmd(b, "help all")
+        self.assertIn("every row of the list", out)
+        self.assertNotIn("every command", out)
+        self.assertIn("every command", self.run_cmd(b, "help adv"))
+
+
+class TestPrintHelp(Base):
+    def test_print_help_writes_every_command(self):
+        b = self.browser()
+        with mock.patch.object(dsize, "reports_dir", lambda: self.root), \
+                mock.patch.object(dsize, "launch", lambda p: None):
+            out = self.run_cmd(b, "print help")
+        html_p = os.path.join(self.root, "dsize-help-%s.html" % dsize.VERSION)
+        txt_p = os.path.join(self.root, "dsize-help-%s.txt" % dsize.VERSION)
+        self.assertIn("Command reference", out)
+        with open(html_p, encoding="utf-8") as f:
+            page = f.read()
+        with open(txt_p, encoding="utf-8") as f:
+            txt = f.read()
+        cmds = set(n[3:] for n in dir(b) if n.startswith("do_") and n != "do_EOF")
+        for c in cmds:                          # every command is there, by name or as another name
+            self.assertTrue(re.search(r"^%s\b" % re.escape(c), txt, re.M) or "also: " in txt and c in txt, c)
+        for c in ("unzip", "dupes", "more", "quit", "lock", "seal"):
+            self.assertIn('id="c-%s"' % c, page)
+        self.assertNotIn("\x1b[", page + txt)            # no colour codes in the files
+        self.assertIn("@media print", page)
+        self.assertIn("Topics", page)
+        self.assertIn("quit   (also: exit, q)", txt)
+        self.assertNotIn("(no help text)", txt)
 
 
 # ---------- 2.0.2: unzip every zip in a folder ----------

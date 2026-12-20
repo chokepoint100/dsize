@@ -1,4 +1,4 @@
-dsize 2.0.2 - portable disk space auditor for Windows
+dsize 2.0.3 - portable disk space auditor for Windows
 ===================================================
 By Chokepoint Labs. Free software under the MIT License (LICENSE.txt).
 

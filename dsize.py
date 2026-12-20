@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -15234,9 +15234,12 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
 
     def do_print(self, arg):
         """print [name]  save the last ls/top/old/find/diff result to a file and open it
+                 print help   every command's help as one page to print or keep offline (and a .txt)
                  e.g.  find *.iso   then   print isos
                  Saved in Documents\\dsize_reports as .csv (opens in Excel) and .txt checklist.
                  Tick [x] lines in the .txt, save it, then use 'ticked' to act on them."""
+        if arg.strip().lower() in ("help", "help adv", "commands", "reference"):
+            return self._print_help()          # 2.0.3: the whole command reference, to print or keep
         desc, rows = self.last_rows
         if not rows:
             print("Nothing to print yet - run ls, top, old, find or diff first.")
@@ -21077,7 +21080,121 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
 
     do_exit = do_q = do_quit
 
-    HELP_ADV = ("adv", "advanced", "all", "full", "more")
+    HELP_ADV = ("adv", "advanced", "full", "everything")     # 2.0.3: "all" and "more" are commands now
+    # --- 2.0.3 (Chokepoint Labs): print help = every command's help as one page to print or keep offline ---
+    HELP_FAMILY_NAMES = (("look", "Look around"), ("clean", "Find clutter"), ("change", "Act on files"),
+                         ("tools", "Reports, checks and safety"), ("settings", "Settings and help"), ("other", "Other"))
+
+    def _help_capture(self, fn, *a):
+        buf = io.StringIO()
+        old_print_target = sys.stdout
+        sys.stdout = buf
+        try:
+            fn(*a)
+        except Exception as ex:
+            buf.write("(could not show this part: %s)\n" % ex)
+        finally:
+            sys.stdout = old_print_target
+        return _ANSI_RE.sub("", buf.getvalue()).rstrip()
+
+    def _help_ref(self):
+        """[(family title, [(names, text)])] for every command, plus the topics (help limit, help space ...)."""
+        groups = collections.OrderedDict((k, []) for k, _ in self.HELP_FAMILY_NAMES)
+        by_fn = collections.OrderedDict()
+        for name in sorted(n for n in dir(self) if n.startswith("do_") and n != "do_EOF"):
+            fn = getattr(type(self), name, None)
+            if fn is None:
+                continue
+            by_fn.setdefault(fn, []).append(name[3:])
+        for fn, names in by_fn.items():
+            main = names[0]
+            for n in names:            # the name the doc starts with is the main one; the rest are other names
+                if (fn.__doc__ or "").lstrip().split(None, 1)[:1] == [n]:
+                    main = n
+            others = [n for n in names if n != main]
+            text = self._help_capture(self.do_help, main)
+            if not text.strip():
+                text = "(no help text)"
+            fam = CMD_FAMILY.get(main) or next((CMD_FAMILY[n] for n in others if n in CMD_FAMILY), None) or \
+                {"more": "look", "all": "look"}.get(main, "other")
+            groups.setdefault(fam, []).append(([main] + others, text))
+        topics = []
+        for name in sorted(n for n in dir(self) if n.startswith("help_") and True):
+            if name[5:] in [n for g in groups.values() for e in g for n in e[0]]:
+                continue
+            topics.append(([name[5:]], self._help_capture(getattr(self, name))))
+        titles = dict(self.HELP_FAMILY_NAMES)
+        out = [(titles.get(k, k.capitalize()), sorted(v, key=lambda e: e[0][0])) for k, v in groups.items() if v]
+        if topics:
+            out.append(("Topics (help <topic>)", topics))
+        return out
+
+    def _print_help(self):
+        """print help: every command's help, written as a page to print (and a .txt) in Documents\\dsize_reports."""
+        import html as _h
+        ref = self._help_ref()
+        overview = self._help_capture(self.do_help, "adv")
+        basic = self._help_capture(self.do_help, "")
+        stamp = time.strftime("%Y-%m-%d")
+        base = os.path.join(reports_dir(), "dsize-help-%s" % VERSION)
+        n_cmds = sum(len(v) for t, v in ref if not t.startswith("Topics"))
+        # text version
+        lines = ["dsize %s - command reference (%s)" % (VERSION, stamp), "Chokepoint Labs - disk space auditor", "",
+                 "THE SHORT LIST (help)", "", basic, "", "EVERY COMMAND AT A GLANCE (help adv)", "", overview, ""]
+        for title, entries in ref:
+            lines += ["=" * 78, title.upper(), "=" * 78, ""]
+            for names, text in entries:
+                lines.append(names[0] + ("   (also: %s)" % ", ".join(names[1:]) if names[1:] else ""))
+                lines.append("-" * min(78, len(lines[-1])))
+                lines += [text, ""]
+        txt = "\n".join(lines) + "\n"
+        # page version
+        e = _h.escape
+        toc, body = [], []
+        for gi, (title, entries) in enumerate(ref):
+            toc.append('<li><a href="#g%d">%s</a> <span class="n">(%d)</span>: %s</li>' % (
+                gi, e(title), len(entries), ", ".join('<a href="#c-%s">%s</a>' % (e(n[0]), e(n[0])) for n, _ in entries)))
+            body.append('<h2 id="g%d">%s</h2>' % (gi, e(title)))
+            for names, text in entries:
+                also = ' <span class="also">also: %s</span>' % e(", ".join(names[1:])) if names[1:] else ""
+                body.append('<section class="cmd" id="c-%s"><h3>%s%s</h3><pre>%s</pre></section>' % (
+                    e(names[0]), e(names[0]), also, e(text)))
+        page = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>dsize %(v)s - command reference</title>
+<style>
+body{font-family:Segoe UI,Arial,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#111;line-height:1.4}
+h1{margin-bottom:.2rem}.sub{color:#555;margin-top:0}h2{border-bottom:2px solid #0a7c86;padding-bottom:.2rem;margin-top:2rem}
+h3{margin:.8rem 0 .3rem;font-family:Consolas,monospace;font-size:1.05rem}.also{font-weight:normal;color:#555;font-size:.9rem}
+pre{white-space:pre-wrap;font-family:Consolas,monospace;font-size:.85rem;background:#f4f6f7;border-left:3px solid #0a7c86;
+padding:.5rem .7rem;margin:0}.n{color:#555}nav li{margin:.3rem 0}a{color:#0a5f8a}
+.cmd{break-inside:avoid;page-break-inside:avoid}
+@media print{body{margin:0;max-width:none;font-size:10pt}pre{background:none;border-left:2px solid #999;font-size:8.5pt}
+h2{break-after:avoid;page-break-after:avoid}a{color:inherit;text-decoration:none}.noprint{display:none}}
+</style></head><body>
+<h1>dsize %(v)s &ndash; command reference</h1>
+<p class="sub">Disk space auditor by Chokepoint Labs &middot; made %(d)s &middot; %(n)d commands.
+Nothing is deleted or moved until you see the list and type the phrase.</p>
+<p class="noprint">Print it with Ctrl+P (each command stays on one page where it fits).</p>
+<h2>The short list (help)</h2><pre>%(basic)s</pre>
+<h2>Every command at a glance (help adv)</h2><pre>%(over)s</pre>
+<h2>Contents</h2><nav><ul>%(toc)s</ul></nav>
+%(body)s
+</body></html>
+""" % {"v": e(VERSION), "d": stamp, "n": n_cmds, "basic": e(basic), "over": e(overview), "toc": "\n".join(toc),
+       "body": "\n".join(body)}
+        try:
+            with open(base + ".html", "w", encoding="utf-8") as f:
+                f.write(page)
+            with open(base + ".txt", "w", encoding="utf-8") as f:
+                f.write(txt)
+        except OSError as ex:
+            print("%s Could not write the reference: %s" % (T.mark("error"), ex))
+            return
+        print("%s Command reference for dsize %s (%d commands):\n  %s.html  (print it from the browser: Ctrl+P)\n"
+              "  %s.txt   (plain text)" % (T.mark("done"), VERSION, n_cmds, base, base))
+        if IS_WIN:
+            launch(base + ".html")
+
 
     def help_space(self):
         """1.16.6 (Chokepoint Labs: the space notes on the move screens were too much; explained here, on request)."""
@@ -21202,7 +21319,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("          act on them: delete review *D here | move review *0 to <folder> | copy review *5 to <folder>"
               " | sort rating")
         builtins.print(T.c("meta", "-- Reports --"))
-        print("%sReports %s  print [name] (save last result as checklist) | ticked [file] | export [csv] [file]"
+        print("%sReports %s  print [name] (save last result as checklist) | print help (every command, to print) | ticked [file]"
+              " | export [csv] [file]"
               " | export html (web page with a treemap)" % (C["b"], C["x"]))
         print("          export tree [here] [folders] [min 1MB] [all] (the whole tree as a web page with tick boxes)"
               " | import marks [file] [changed] (what you ticked there, as a numbered list)")
@@ -21239,7 +21357,7 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         print("%sFind    %s  old 2y (not changed for 2 years) | dupes (copies) | empty (empty folders) | find <name>"
               % (b, x))
         print("%sReports %s  export html (a picture of the disk in your browser) | export tree + import marks"
-              " (tick, then act) | snap save <name> / compare <name>" % (b, x))
+              " (tick, then act) | snap save <name> / compare <name> | print help" % (b, x))
         print("%sOpen    %s  open <#> | show <#> (in Explorer) | sort size|date|name | lookup <words>   (any numbered list)"
               % (b, x))
         print("%sChange  %s  delete <#s> (Recycle Bin) | move <#s> <folder> | copy <#s> <folder> | rename <#> <name>"
