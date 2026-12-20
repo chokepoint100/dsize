@@ -1,9 +1,17 @@
-# dsize – project handover (v1.18.2, 2026-12-13)
+# dsize – project handover (v2.1, 2026-12-20)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
 **Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 2.1 (Labs: Darkroom)
+- Opt-in experimental features, see docs/labs.md. One code block before `class Browser`, opening with a NOTE FOR CODE REVIEWERS comment: `LABS_FEATURES`, `LABS_PHRASE`, `labs_on/labs_set` (settings `labs`), `LabsMixin` (Browser base). `sift`/`labs` are not `do_` commands: `Browser.default()` calls `_labs_route` first; help gets `_labs_help`, help/help adv a Labs section only when on.
+- Partner apps: `LAB_APPS` (mpv, exiftool, ffmpeg: official page + WinGet id), `app_candidates` (apps\ folder, App Paths, PATH, WinGet, Scoop, Program Files), pairing in settings `labs_apps` (path, version, size:quick_hash fp; retested when it changes). Never downloads.
+- Viewer: `SiftSession` (items grouped by stem for RAW+JPEG, ratings via `review_put_file`, saved per folder, resume), browser page `SIFT_PAGE` from `sift_server` (127.0.0.1:0, token path, Host check, POST needs X-Dsize token, CSP, Range), mpv via `MpvLink` (JSON IPC, Windows named pipe / Unix socket, input.conf `script-message dsize ...`).
+- RAW: `raw_preview` = TIFF IFD walk (`_Tiff`, `_jpegs_in_tiff`), CR3 BMFF (`_cr3_jpegs`), RAF header, scan, ExifTool fallback; orientation added as APP1.
+- Audio: stdlib `FlacFile` decoder, WAV reader, `_ffmpeg_pcm`; `audio_slices` -> `power_spectrum` (radix-2 FFT) -> `lossless_verdict` (floor/end-of-sound shelf); `spectrogram_png` via `_png`.
+- Split: `_sift_split` uses `_collect` move (MOVE n, verified, restore); rejects holding folder batches in settings `sift_rejects`.
 
 ## New in 1.18.2 (1.18.1 feedback)
 - View code: `Browser._code_on_title()` (T.vt, colours, no screen reader) -> `set_prompt` leaves it out and `_after_cmd` calls `_title_badge(cap, code)`: DECSC, CUU n, CHA col, badge, DECRC onto the first non-empty captured line; fallback = its own line under the list (off screen, `cap.asked` set by plain_input, no trailing newline, too wide).
