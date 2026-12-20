@@ -115,6 +115,10 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 
 `anim on|off`, `plain on|off`, `glyphs unicode|ascii|auto`, `colours`, `wt on|off` (open in Windows Terminal), `console` (classic window presets), `admin`, `welcome`, `version`, `quit` (asks first; `quit y` doesn't). dsize remembers these between runs.
 
+**Labs (experimental, opt-in)**
+
+`settings labs` lists features that are still being tried out. Each stays off until you switch it on. The first is Darkroom (`sift`): rate photos, RAW files, videos and music with one key, split keepers from rejects, and check whether FLAC files are really lossless. See [docs/labs.md](docs/labs.md).
+
 ## Safety
 
 - `delete` sends items to the Recycle Bin. `perma` deletes for good and asks for a stronger phrase. `move` keeps a record, and `restore` or `undo` puts things back.

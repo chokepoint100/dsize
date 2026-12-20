@@ -89,6 +89,14 @@ LOOK AND FEEL
   --plain  --no-splash  --no-anim  --no-wt  --glyphs ascii  --no-tab
 
 
+LABS (EXPERIMENTAL, OFF UNTIL YOU SWITCH THEM ON)
+  settings labs    features still being tried out, and whether each is on
+  Darkroom (sift): rate photos, RAW, videos and music with one key, split
+  keepers from rejects, check if FLAC files are really lossless.
+  Free helper apps (optional): mpv, ExifTool, FFmpeg. dsize opens their
+  official page; you install them, then  sift apps  pairs them.
+
+
 YOUR DATA
   Saved scans, settings, history, move records, snapshots, ratings, the
   mem basket and the lock log (never a passphrase) are kept in
