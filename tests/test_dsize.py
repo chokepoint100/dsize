@@ -2570,7 +2570,7 @@ class TestGather113(Base):
         n = self.ls_index(b, "b")
         dest = os.path.join(self.tmp, "Gathered")
         out = self.run_cmd(b, "collect %d to %s flat" % (n, dest), "y")
-        self.assertTrue(os.path.exists(os.path.join(dest, "b", "deep", "y.bin")))
+        self.assertTrue(os.path.exists(os.path.join(dest, "b", "deep", "y.bin")), out)
         self.run_cmd(b, "ls")
         out = self.run_cmd(b, "collect %d to %s" % (n, os.path.join(self.folder_b, "inner")), "y")
         self.assertIn("into itself", out)
