@@ -4,6 +4,27 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.0.1] - 2026-12-20
+
+Two fixes Chokepoint Labs found while trying 2.0 on real folders, before the public push.
+
+### Fixed
+- **A stray `q` no longer ends the session.** `q`, `quit`, `exit` and Ctrl+Z (end of input) now ask `Leave dsize? Type y and Enter to quit - Enter alone stays`. Only `y` / `yes` leaves; Enter, `n`, another `q` or Ctrl+C stay. `quit y` (or `quit now`) leaves without the question. Piped commands and scripts still end at once, as before.
+- **Ctrl+C at the prompt no longer closes dsize.** It used to end the whole session when nothing was running; now it says `(Ctrl+C - nothing is running. To leave dsize type quit)` and gives the prompt back. Ctrl+C during a scan or a long job still stops only that job.
+- **`dupes` no longer leaves you one star per group when the copies have different names.** A group is still made of files with the same content (size, a quick sample, then every byte by SHA-256; the size alone never puts files together), but when those copies carry different names (`kk19.mp4` and `kk29.mp4` with the same bytes), dsize now stars the newest copy of **each** name, so `dupes clean` never makes a name disappear. The group's header says `same content, 2 different names` and `2 kept`, and "could be freed" counts only the copies that would really go. Copy marks don't make a new name: `clip.mp4`, `clip (1).mp4` and `clip - Copy.mp4` are one name.
+
+### Added
+- **More than one star in a group**: `dupes star <rows>` keeps these copies as well (`dupes star 7,9`, ranges work); `dupes unstar <rows>` takes a star off again. Every group keeps at least one star: taking the last one off is refused with a hint. `dupes clean` / `dupes move` leave every starred copy, check each starred copy is still there unchanged (otherwise the group is left out), and leave alone a group where every copy is starred.
+- `dupes keep one|names|all [groups]`: one copy only (the old behaviour), one copy of each name, or every copy.
+- **A second way to group**: `dupes names` puts copies together only when they have the same content **and** the same name (copy marks left out). Copies with a name of their own are left out of the list and counted on one line. `dupes one` runs the old way (one star per group, whatever the names).
+- `dupes show <group>` prints one group (or a few: `dupes show 3-5`) again.
+- The key under the list says that "same content" means every byte was compared, not just the size.
+
+### Tested
+- New tests (7): one copy of each name kept by default and `dupes clean` deletes only the rest; `star` / `unstar` (incl. the last star refused) and `keep names|all|one`, a group with every copy starred left alone; `dupes names` groups by name and counts the ones left out; picking every copy from the list keeps every star; a changed extra-starred copy drops its group; `q` / `quit` / `exit` / EOF ask at the keyboard and stay on Enter, n or q, leave on y, `quit y` / `q now` don't ask; Ctrl+C at the prompt returns to the prompt. Three older dupes tests now run with `one` (they test one star per group). Full suite: 383 passed, 5 skipped (Python 3.13, Linux). Python 3.9 not run this time.
+- In a real terminal (pty, rendered with pyte): 20 groups incl. one group of four copies with two names (two stars, header note), `dupes star`, `dupes unstar`, `dupes keep one`, `dupes names`; `q` then Enter stays, `exit` then n stays, Ctrl+C at the prompt stays, `quit` then y leaves.
+- Not reproduced: a group shown with only one of its two rows on the screen (Chokepoint Labs' screenshot, group 14). dsize only builds groups of two or more copies and re-checks every starred copy before cleaning; the screenshot looks like two lines missing from the screen (the next group's header and a row). `dupes show 14` prints that group again to check.
+
 ## [2.0] - 2026-12-14
 
 The first public release. Built on 1.18.2 (tested OK on Windows). No new features: this release is about what a new user sees first, plus the drive note promised for locks made before 1.18.2.
