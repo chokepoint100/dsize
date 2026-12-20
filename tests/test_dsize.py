@@ -5562,7 +5562,7 @@ class TestFeedback1182(Base):
             code = b.view_code
             self.assertIn("\0337\033[", out)                       # up to the first line and back
             self.assertIn(code, out)
-            self.assertNotIn(code, b.prompt)
+            self.assertNotIn(code, b.prompt.replace(b.cur.path(), ""))   # the folder name may hold the 3 letters
             with mock.patch.dict(dsize.C, {"x": "\033[0m"}), mock.patch.object(dsize.shutil, "get_terminal_size",
                                                                              lambda *a: os.terminal_size((100, 3))):
                 out = self.run_cmd(b, "ls")                        # the list is taller than the window
