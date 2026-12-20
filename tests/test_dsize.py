@@ -76,6 +76,9 @@ class Base(unittest.TestCase):
         if dsize.IS_WIN:
             # never offer to register .dee files in the PC's registry during tests
             self.patches.append(mock.patch.object(dsize, "dee_registered", lambda: True))
+            # never start a real browser, player or Explorer window (they keep test files open)
+            self.patches.append(mock.patch.object(dsize, "launch", lambda p: None))
+            self.patches.append(mock.patch.object(dsize, "explorer_select", lambda p: None))
             if self.NO_BIN:
                 self.patches.append(mock.patch.object(dsize, "no_recycle_bin", lambda p: "test drive"))
         for p in self.patches:
@@ -99,7 +102,14 @@ class Base(unittest.TestCase):
             os.chmod(path, stat.S_IWRITE)
             func(path)
         # the \\?\ prefix lets Windows remove names it can't normally handle (trailing dot, over 260 characters)
-        shutil.rmtree(LONG + self.tmp if dsize.IS_WIN else self.tmp, onerror=onerr)
+        for attempt in range(5):        # Windows can hold a just-closed file for a moment (virus scan)
+            try:
+                shutil.rmtree(LONG + self.tmp if dsize.IS_WIN else self.tmp, onerror=onerr)
+                break
+            except OSError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.5)
 
     def browser(self, root=None):
         sc = dsize.Scanner(root or self.root, quiet=True)
