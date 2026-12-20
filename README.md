@@ -69,7 +69,7 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 | Area | Commands |
 |---|---|
 | Find | `scour <words>` (folders by name), `inactive <12m\|2y>` (folders nothing changed in) |
-| Clean | `empty`, `dupes [all] [min 1MB]`, `dupes keep <#\|old\|new\|in <folder>>`, `dupes clean`, `dupes move`, `similar` |
+| Clean | `empty`, `dupes [all] [min 1MB] [names\|one]`, `dupes keep <#\|old\|new\|in <folder>\|one\|names\|all>`, `dupes star <#s>` / `dupes unstar <#s>` (keep more than one copy), `dupes clean`, `dupes move`, `similar` |
 | Compare | `match <#\|file>` (exact copies by SHA-256) |
 | Documents | `docs [pdf\|word\|excel\|ppt\|text] ... [contains <words>]` (searches inside documents too) |
 | Media | `media [video\|audio\|image] ...`, `play <#s>`, `meta <#s>`, filters like `artist=x camera=y year>=2019 duration>10m` |
@@ -113,7 +113,7 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 
 **Settings**
 
-`anim on|off`, `plain on|off`, `glyphs unicode|ascii|auto`, `colours`, `wt on|off` (open in Windows Terminal), `console` (classic window presets), `admin`, `welcome`, `version`, `quit`. dsize remembers these between runs.
+`anim on|off`, `plain on|off`, `glyphs unicode|ascii|auto`, `colours`, `wt on|off` (open in Windows Terminal), `console` (classic window presets), `admin`, `welcome`, `version`, `quit` (asks first; `quit y` doesn't). dsize remembers these between runs.
 
 ## Safety
 

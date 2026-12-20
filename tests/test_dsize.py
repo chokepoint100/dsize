@@ -1149,6 +1149,36 @@ class TestOpenShow(Base):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(b.onecmd("EOF"))
 
+    def test_quit_asks_at_the_keyboard(self):
+        """2.0.1: a stray q (or quit, exit, Ctrl+Z) no longer ends the session at once."""
+        b = self.browser()
+        with mock.patch.object(dsize, "interactive", lambda: True):
+            for line in ("q", "quit", "exit", "EOF"):
+                for ans in ("", "n", "q"):
+                    with mock.patch("builtins.input", lambda p="", a=ans: a), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        self.assertFalse(b.onecmd(line), (line, ans))
+                with mock.patch("builtins.input", lambda p="": "y"), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertTrue(b.onecmd(line), line)
+            with mock.patch("builtins.input", lambda p="": self.fail("quit y must not ask")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(b.onecmd("quit y"))
+                self.assertTrue(b.onecmd("q now"))
+
+    def test_ctrl_c_at_the_prompt_does_not_quit(self):
+        b = self.browser()
+        calls = []
+
+        def loop(self_, intro=None):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+        out = io.StringIO()
+        with mock.patch.object(dsize.cmd.Cmd, "cmdloop", loop), contextlib.redirect_stdout(out):
+            b.cmdloop()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("type  quit", out.getvalue())
+
 
 # ---------- 1.12: find, clean and tree view ----------
 def tree_sizes(node):
@@ -1469,7 +1499,7 @@ class TestDupes(Base):
 
     def test_groups_and_keeper(self):
         b = self.browser()
-        out = self.run_cmd(b, "dupes all")
+        out = self.run_cmd(b, "dupes all one")
         g = b.dupes["groups"]
         self.assertEqual(len(g), 1)
         self.assertEqual(len(g[0]["files"]), 3)
@@ -1480,7 +1510,7 @@ class TestDupes(Base):
 
     def test_clean_keeps_the_starred_copy(self):
         b = self.browser()
-        self.run_cmd(b, "dupes all")
+        self.run_cmd(b, "dupes all one")
         out = self.run_cmd(b, "dupes clean --permanent", "PERMANENTLY DELETE 2")
         self.assertIn("2 of 2 done", out)
         self.assertTrue(os.path.exists(self.c3))
@@ -1497,10 +1527,77 @@ class TestDupes(Base):
 
     def test_delete_all_from_list_never_removes_every_copy(self):
         b = self.browser()
-        self.run_cmd(b, "dupes all")
+        self.run_cmd(b, "dupes all one")
         out = self.run_cmd(b, "delete all --permanent", "PERMANENTLY DELETE 2")
         self.assertIn("the kept one stays", out)
         self.assertTrue(os.path.exists(self.c3))
+
+    # --- 2.0.1: names that differ, more than one star, names grouping ---
+    def kept_paths(self, b, gi=0):
+        g = b.dupes["groups"][gi]
+        return sorted(os.path.normcase(g["files"][k][0]) for k in b._dg_kept(g))
+
+    def test_one_copy_of_each_name_is_kept_by_default(self):
+        b = self.browser()
+        out = self.run_cmd(b, "dupes all")
+        # clip.mp4 + clip - Copy.mp4 are one name, other name.mp4 another: the newest of each is starred
+        self.assertEqual(self.kept_paths(b), sorted(os.path.normcase(p) for p in (self.c2, self.c3)))
+        self.assertIn("2.0 MB could be freed", out)
+        self.assertIn("same content, 2 different names", out)
+        self.assertIn("2 kept", out)
+        out = self.run_cmd(b, "dupes clean --permanent", "PERMANENTLY DELETE 1")
+        self.assertIn("1 of 1 done", out)
+        self.assertTrue(os.path.exists(self.c2) and os.path.exists(self.c3))
+        self.assertFalse(os.path.exists(self.c1))
+
+    def test_star_unstar_and_keep_words(self):
+        b = self.browser()
+        self.run_cmd(b, "dupes all one")
+        self.assertEqual(len(self.kept_paths(b)), 1)
+        out = self.run_cmd(b, "dupes star 1-3")
+        self.assertEqual(len(self.kept_paths(b)), 3)
+        self.assertIn("3 kept", out)
+        self.assertIn("left alone", self.run_cmd(b, "dupes clean --permanent"))
+        self.assertTrue(all(os.path.exists(p) for p in (self.c1, self.c2, self.c3)))
+        self.run_cmd(b, "dupes unstar 1,2")
+        self.assertEqual(len(self.kept_paths(b)), 1)
+        out = self.run_cmd(b, "dupes unstar 3")
+        self.assertIn("only star", out)                  # every group keeps at least one copy
+        self.assertEqual(len(self.kept_paths(b)), 1)
+        self.run_cmd(b, "dupes keep names")             # the main star stays, the other name gets its newest copy
+        kept = self.kept_paths(b)
+        self.assertEqual(len(kept), 2)
+        self.assertIn(os.path.normcase(self.c3), kept)
+        self.run_cmd(b, "dupes keep all 1")
+        self.assertEqual(len(self.kept_paths(b)), 3)
+        self.run_cmd(b, "dupes keep one")
+        self.assertEqual(len(self.kept_paths(b)), 1)
+        self.assertIn("Group 1", self.run_cmd(b, "dupes show 1"))
+
+    def test_names_groups_only_copies_that_share_a_name(self):
+        b = self.browser()
+        out = self.run_cmd(b, "dupes all names")
+        g = b.dupes["groups"]
+        self.assertEqual(len(g), 1)
+        self.assertEqual(sorted(os.path.normcase(f[0]) for f in g[0]["files"]),
+                         sorted(os.path.normcase(p) for p in (self.c1, self.c2)))
+        self.assertIn("name of its own left out", out)
+
+    def test_every_copy_picked_keeps_every_star(self):
+        b = self.browser()
+        self.run_cmd(b, "dupes all")
+        out = self.run_cmd(b, "delete all --permanent", "PERMANENTLY DELETE 1")
+        self.assertIn("the kept ones stay", out)
+        self.assertTrue(os.path.exists(self.c2) and os.path.exists(self.c3))
+
+    def test_a_starred_copy_changed_drops_the_group(self):
+        b = self.browser()
+        self.run_cmd(b, "dupes all")
+        with open(self.c2, "ab") as f:          # the extra star, not the main one
+            f.write(b"!")
+        out = self.run_cmd(b, "dupes clean --permanent", "PERMANENTLY DELETE 1")
+        self.assertIn("left out", out)
+        self.assertTrue(os.path.exists(self.c1))
 
     def test_hard_link_is_not_a_copy(self):
         if not hasattr(os, "link"):

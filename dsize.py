@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.0"
+VERSION = "2.0.1"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -12509,7 +12509,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         verb = words[0].lower() if words else ""
         sub = words[1].lower() if len(words) > 1 else ""
         if not verb or verb in self.LIMIT_REFUSE or (verb == "mem" and sub in ("add", "remove", "rm", "clear", "cd")) \
-                or (verb == "dupes" and sub in ("keep", "clean", "move", "delete")):
+                or (verb == "dupes" and sub in ("keep", "clean", "move", "delete", "star", "unstar", "show", "group")):
             print("limit works on lists (ls, top, old, find, scour, empty, inactive, offenders, dupes, media, docs, mem,"
                   " ls files, diff ...), not on  %s." % (line.strip() or "an empty line"))
             return None
@@ -12885,7 +12885,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         d = self.dupes if self.dupes and desc == self.dupes.get("desc") else None
         if d:
             now = time.time()
-            gk = {"size": lambda g: g["size"] * (len(g["files"]) - 1), "date": lambda g: max(f[2] for f in g["files"]),
+            gk = {"size": self._dg_back, "date": lambda g: max(f[2] for f in g["files"]),
                   "files": lambda g: len(g["files"]), "name": lambda g: os.path.basename(g["files"][0][0]).lower(),
                   "path": lambda g: g["files"][0][0].lower(),
                   "ext": lambda g: os.path.splitext(g["files"][0][0])[1].lower(), "type": lambda g: 0,
@@ -12966,7 +12966,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
             "code": code, "line": line.strip(), "time": time.time(), "sc": self.sc, "cur": self.cur,
             "path": self.cur.path(), "view": getattr(self, "view", "ls"), "last_list": list(self.last_list),
             "last_rows": self.last_rows, "nav_desc": self.nav_desc, "render": self._view_render, "gen": self.gen,
-            "dupes": dict(d, groups=[dict(g) for g in d["groups"]]) if d else None,
+            "dupes": dict(d, groups=[dict(g, extra=list(g.get("extra") or [])) for g in d["groups"]]) if d else None,
             "lines": cap.lines(), "cut": cap.cut}
         while len(self.views) > VIEWS_KEPT:
             self.views.popitem(last=False)
@@ -13168,7 +13168,7 @@ prev 3 | next 2  several steps at once.   goto <code>  jumps straight to one vie
                 self._ls_view(render[1])
         elif snap["dupes"] is not None and not note:
             self.view = snap["view"]
-            self.dupes = dict(snap["dupes"], groups=[dict(g) for g in snap["dupes"]["groups"]])
+            self.dupes = dict(snap["dupes"], groups=[dict(g, extra=list(g.get("extra") or [])) for g in snap["dupes"]["groups"]])
             if stale:
                 self._goto_stale()
             self._dupes_print()
@@ -19649,8 +19649,9 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         kept = [f for f in files if system_reason(f[0], is_file=True) is None]
         return kept, len(files) - len(kept)
 
-    def _dupes_args(self, arg, default_min=1024 * 1024):
+    def _dupes_args(self, arg, default_min=1024 * 1024, dupes_words=False):
         self._with_system = False
+        self._dupes_mode = ""
         words = arg.split()
         scope, rest = self._scope_words(words, "here")
         min_b, limit = default_min, None
@@ -19672,8 +19673,13 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 limit = max(1, int(w))
             elif w in ("system", "sys", "apps"):
                 self._with_system = True          # 1.12.6: include system/app files
+            elif w in ("names", "name", "byname", "samename") and dupes_words:
+                self._dupes_mode = "names"        # 2.0.1: same content AND the same name
+            elif w in ("one", "single") and dupes_words:
+                self._dupes_mode = "one"          # 2.0.1: one star per group, also when the names differ
             else:
-                print(T.hint("Unknown word '%s'. Use: here, all, in <#|folder>, min <size>, system, and a number." % rest[i]))
+                print(T.hint("Unknown word '%s'. Use: here, all, in <#|folder>, min <size>, system, %sand a number." % (
+                    rest[i], "names, one, " if dupes_words else "")))
                 return None
             i += 1
         if scope is None:
@@ -19739,6 +19745,9 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                  Compared by content (size, then a quick sample, then SHA-256), never by name.
                  Default: the folder you are in, files of 1 MB or more. Biggest saving first; n = groups shown.
                  In each group one copy is kept: the newest, marked with a star. Nothing is selected for you.
+                 2.0.1: when the copies have different names (kk19.mp4 and kk29.mp4 with the same content), one copy
+                 of EACH name is starred, so no name disappears. Add  one  for a single star per group anyway, or
+                 names  to group only copies that also share their name (copy marks like " (1)" don't count).
                  1.12.6: system and app files (Windows, Program Files, ProgramData, AppData, programs' own folders,
                  .dll .exe .sys .msi .ini .config .dat ...) are left out; add  system  to include them.
 dupes keep <#>              keep row # instead (its group's star moves there)
@@ -19746,13 +19755,17 @@ dupes keep group 2 copy 3   copy 3 of group 2 (also: group 2 row 7 = row 7 on sc
 dupes keep old|new [groups]     the oldest / newest copy in every group (or groups 2-4)
 dupes keep short|long [groups]  the copy with the shortest / longest path (short = usually the original name)
 dupes keep in <folder or text> [group ...]   the copy whose path contains it, e.g.  dupes keep in D:\\Photos
+dupes star <rows>           keep these rows as well (more than one star in a group), e.g.  dupes star 7,9
+dupes unstar <rows>         take the star off again (every group keeps at least one)
+dupes keep names|one|all [groups]   one copy of every name / one copy only / every copy (group left alone)
+dupes show <group>          print one group again
 dupes clean [groups]        every copy except the starred ones goes to the delete confirmation
                             (Recycle Bin, typed phrase); e.g.  dupes clean   or   dupes clean 1-3
 dupes move [groups] [to <folder>]   the same, but moved to a holding folder (restore undoes it)"""
         words = arg.split()
-        if words and words[0].lower() in ("keep", "clean", "move", "delete"):
+        if words and words[0].lower() in ("keep", "clean", "move", "delete", "star", "unstar", "show", "group"):
             return self._dupes_action(words[0].lower(), " ".join(words[1:]))
-        parsed = self._dupes_args(arg)
+        parsed = self._dupes_args(arg, dupes_words=True)
         if parsed is None:
             return
         scope, min_b, limit = parsed
@@ -19801,13 +19814,25 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         for f in second:
             if f[0] in full:
                 by_h.setdefault((f[1], full[f[0]]), []).append(f)
-        groups = []
+        groups, own_name = [], 0
+        mode = getattr(self, "_dupes_mode", "")
         for (sz, h), fs in by_h.items():
             if len(fs) < 2:
                 continue
             fs.sort(key=lambda f: (-f[2], f[0].lower()))
-            groups.append({"size": sz, "sha256": h, "files": fs, "keep": 0})
-        groups.sort(key=lambda g: (-g["size"] * (len(g["files"]) - 1), g["files"][0][0].lower()))
+            parts = [fs]
+            if mode == "names":                   # 2.0.1: same content and the same name (copy marks left out)
+                byk = collections.OrderedDict()
+                for f in fs:
+                    byk.setdefault(self.sim_key(os.path.basename(f[0])), []).append(f)
+                parts = [x for x in byk.values() if len(x) > 1]
+                own_name += sum(1 for x in byk.values() if len(x) == 1)
+            for part in parts:
+                g = {"size": sz, "sha256": h, "files": part, "keep": 0, "extra": []}
+                if mode != "one":
+                    self._dg_star_names(g)
+                groups.append(g)
+        groups.sort(key=lambda g: (-self._dg_back(g), g["files"][0][0].lower()))
         dot = " %s " % T.g("dot")
         took = "%.1f s" % (time.time() - t0)
         where = "%s, files of %s or more" % (scope.path(), hs(min_b))
@@ -19816,16 +19841,19 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
                 T.mark("done"), where, dot, "{:,}".format(len(cands)), dot, took))
             self._say_skipped()
             return
-        back = sum(g["size"] * (len(g["files"]) - 1) for g in groups)
+        back = sum(self._dg_back(g) for g in groups)
         print("  %s %d group%s of identical files in %s%s%s could be freed%s%s" % (
             T.mark("done"), len(groups), "" if len(groups) == 1 else "s", where, dot, T.c("value", hs(back)), dot, took))
         self._say_skipped()
+        if own_name:
+            print("  %s" % T.c("meta", "(%d cop%s with a name of %s own left out:  names  groups only copies that share a name)"
+                                     % (own_name, "y" if own_name == 1 else "ies", "its" if own_name == 1 else "their")))
         found_groups = len(groups)
         spec = self._limit
         if spec and groups:                  # 1.12.5: limit picks whole groups
             key = spec.get("key")
             now = time.time()
-            kf = {"size": lambda g: g["size"] * (len(g["files"]) - 1), "age": lambda g: now - max(f[2] for f in g["files"]),
+            kf = {"size": self._dg_back, "age": lambda g: now - max(f[2] for f in g["files"]),
                   "date": lambda g: max(f[2] for f in g["files"]), "files": lambda g: len(g["files"]),
                   "name": lambda g: os.path.basename(g["files"][0][0]).lower(),
                   "path": lambda g: g["files"][0][0].lower()}.get(key)
@@ -19835,39 +19863,132 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
                 groups.reverse()
             groups = groups[:spec.get("n") or len(groups)]
             limit = len(groups)
-        self.dupes = {"groups": groups, "desc": "dupes in %s" % scope.path(), "shown": limit}
+        self.dupes = {"groups": groups, "desc": "dupes in %s" % scope.path(), "shown": limit,
+                      "rule": "the newest copy" + ("" if mode == "one" else ", one of each name")}
         self._dupes_print()
         if spec:
             print(T.c("meta", "  showing %d of %d groups %s %s (space you'd get back = size)" % (
                 len(groups), found_groups, T.g("dot"), limit_words(spec))))
 
+    # --- 2.0.1 (Chokepoint Labs): more than one star per group, names that differ ---
+    @staticmethod
+    def _dg_kept(g):
+        """Indexes of the copies kept in a dupes group: the main star plus any extra stars."""
+        return sorted(set([g["keep"]] + [i for i in (g.get("extra") or []) if 0 <= i < len(g["files"])]))
+
+    @classmethod
+    def _dg_back(cls, g):
+        return g["size"] * (len(g["files"]) - len(cls._dg_kept(g)))
+
+    @classmethod
+    def _dg_names(cls, g):
+        """How many different names the copies have (copy marks like ' (1)' or ' - Copy' don't count)."""
+        return len(set(cls.sim_key(os.path.basename(f[0])) for f in g["files"]))
+
+    @classmethod
+    def _dg_star_names(cls, g):
+        """Star one copy of every name: the main star stays, each other name gets its newest copy starred."""
+        keys = [cls.sim_key(os.path.basename(f[0])) for f in g["files"]]
+        have = set([keys[g["keep"]]])
+        extra = []
+        for ci, k in enumerate(keys):            # files are newest first, so the first copy of a name is its newest
+            if k not in have:
+                have.add(k)
+                extra.append(ci)
+        g["extra"] = extra
+        return len(extra)
+
     def _dupes_print(self, only=None):
         d = self.dupes
         rows, star = [], T.g("star")
+        only = [only] if isinstance(only, int) else only
         for gi, g in enumerate(d["groups"], 1):
-            show = gi <= d["shown"] if only is None else gi == only
+            show = gi <= d["shown"] if only is None else gi in only
+            kept = self._dg_kept(g)
             if show:
                 n = len(g["files"])
-                print("%s  %d copies of %s %s %s back %s %s" % (
-                    T.c("group", "Group %d" % gi), n, hs(g["size"]), T.g("dot"), T.c("value", hs(g["size"] * (n - 1))),
-                    T.g("dot"), "rows %s" % T.c("row", "%d-%d" % (len(rows) + 1, len(rows) + n))))
+                names = self._dg_names(g)
+                note = ""
+                if names > 1:
+                    note = " %s %s" % (T.g("dot"), T.c("warn", "same content, %d different names" % names))
+                if len(kept) > 1:
+                    note += " %s %s" % (T.g("dot"), T.c("meta", "%d kept" % len(kept)))
+                print("%s  %d copies of %s %s %s back %s %s%s" % (
+                    T.c("group", "Group %d" % gi), n, hs(g["size"]), T.g("dot"), T.c("value", hs(self._dg_back(g))),
+                    T.g("dot"), "rows %s" % T.c("row", "%d-%d" % (len(rows) + 1, len(rows) + n)), note))
             for ci, (p, sz, mt) in enumerate(g["files"]):
                 rows.append(("file", sz, mt, p))
                 if show:
-                    mark = T.c("brand.1", star) if ci == g["keep"] else " " * len(star)
+                    mark = T.c("brand.1", star) if ci in kept else " " * len(star)
                     print("%s %s %s  %s%s" % (self._rn(len(rows), p, 5), mark, T.date(fd(mt)), p,
-                                              T.c("meta", "  (kept)") if ci == g["keep"] else ""))
+                                              T.c("meta", "  (kept)") if ci in kept else ""))
         if len(d["groups"]) > d["shown"] and only is None:
             print("%s  ... %d more groups (dupes ... %d shows more; print saves every row)%s" % (
                 C["d"], len(d["groups"]) - d["shown"], len(d["groups"]), C["x"]))
         self.remember(d["desc"], rows)
         m = lambda t: T.c("meta", t)
-        print(m("%s = kept (%s). Numbers: " % (star, d.get("rule", "the newest copy"))) + T.c("group", "group") + m(", ")
-              + T.c("row", "row") + m("."))
+        print(m("%s = kept (%s). Same content = every byte checked (SHA-256), not just the size. Numbers: "
+                % (star, d.get("rule", "the newest copy"))) + T.c("group", "group") + m(", ") + T.c("row", "row") + m("."))
         g = lambda t: T.c("group", t)
-        print(T.hint("Change it: dupes keep 3 (row) | dupes keep group " + g("2") + " copy 3 | dupes keep old | dupes keep new "
-                     + g("2-4") + " (groups) | dupes keep in <folder>"))
+        print(T.hint("Change it: dupes keep 3 (row) | dupes star 7,9 (keep more) | dupes unstar 7 | dupes keep one|names "
+                     + g("2-4") + " | dupes keep old | dupes keep in <folder>"))
         print(T.hint("Then: dupes clean [" + g("groups") + "] | dupes move [" + g("groups") + "] | show 2 (row)"))
+
+    def _dupes_where(self, r):
+        """Row number on screen -> (group index, copy index), or (None, None)."""
+        k = 0
+        for gi, g in enumerate(self.dupes["groups"]):
+            n = len(g["files"])
+            if r <= k + n:
+                return (gi, r - k - 1) if r > k else (None, None)
+            k += n
+        return None, None
+
+    def _dupes_star(self, verb, arg):
+        """dupes star <rows> / dupes unstar <rows>: more than one copy kept in a group, or one fewer."""
+        groups = self.dupes["groups"]
+        total = sum(len(g["files"]) for g in groups)
+        a = arg.strip()
+        if not a:
+            print(T.hint("Say which rows, e.g.  dupes %s 7   or   dupes %s 7,9,12-14" % (verb, verb)))
+            return
+        try:
+            pick = parse_sel(a, total)
+        except ValueError as ex:
+            print("%s (the dupes list has rows 1-%d)." % (str(ex).capitalize(), total))
+            return
+        touched, refused = [], []
+        for r in pick:
+            gi, ci = self._dupes_where(r + 1)
+            if gi is None:
+                continue
+            g = groups[gi]
+            kept = self._dg_kept(g)
+            if verb == "star":
+                if ci not in kept:
+                    g["extra"] = sorted(set(g.get("extra") or []) | {ci})
+                    touched.append(gi)
+            elif ci in kept:
+                if len(kept) == 1:
+                    refused.append((gi, r + 1))
+                    continue
+                if ci == g["keep"]:
+                    g["keep"] = [k for k in kept if k != ci][0]
+                g["extra"] = [k for k in kept if k not in (ci, g["keep"])]
+                touched.append(gi)
+        for gi, r in refused:
+            print("  %s row %d is the only star in %s - every group keeps at least one copy. Star another row first, "
+                  "or use  dupes keep %d  to move it." % (T.mark("warn"), r, T.c("group", "group %d" % (gi + 1)), r))
+        if not touched:
+            if not refused:
+                print("Nothing changed (those rows are already %s)." % ("kept" if verb == "star" else "not kept"))
+            return
+        self.dupes["rule"] = "your choice"
+        gs = sorted(set(touched))
+        print("  %s %d row%s in group%s %s." % ("Starred" if verb == "star" else "Star taken off", len(pick) - len(refused),
+                                             "" if len(pick) - len(refused) == 1 else "s", "" if len(gs) == 1 else "s",
+                                             ", ".join(str(g + 1) for g in gs)))
+        self._dupes_print(only=[g + 1 for g in gs])
 
     def _dupes_action(self, verb, arg):
         d = self.dupes
@@ -19877,6 +19998,15 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         groups = d["groups"]
         if verb == "keep":
             return self._dupes_keep(arg)
+        if verb in ("star", "unstar"):
+            return self._dupes_star(verb, arg)
+        if verb in ("show", "group"):
+            try:
+                pick = parse_sel(arg, len(groups)) if arg.strip() else list(range(len(groups)))
+            except ValueError as ex:
+                print("%s (there are %d groups)." % (str(ex).capitalize(), len(groups)))
+                return
+            return self._dupes_print(only=[g + 1 for g in pick])
         perm, arg = perma_switch(arg)
         dest = ""
         if verb == "move" and " to " in " %s " % arg.lower():
@@ -19888,27 +20018,38 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         except ValueError as ex:
             print("%s (there are %d groups)." % (str(ex).capitalize(), len(groups)))
             return
-        rows, dropped = [], []
+        rows, dropped, whole = [], [], 0
         for gi in pick:
             g = groups[gi]
-            kp, ksz, kmt = g["files"][g["keep"]]
-            try:
-                st = os.stat(lp(kp))
-                ok = st.st_size == ksz and abs(st.st_mtime - kmt) <= 2
-            except OSError:
-                ok = False
-            if not ok:
-                dropped.append((gi + 1, kp))
+            kept = self._dg_kept(g)
+            bad = None
+            for ki in kept:                       # every starred copy must still be there, unchanged
+                kp, ksz, kmt = g["files"][ki]
+                try:
+                    st = os.stat(lp(kp))
+                    ok = st.st_size == ksz and abs(st.st_mtime - kmt) <= 2
+                except OSError:
+                    ok = False
+                if not ok:
+                    bad = kp
+                    break
+            if bad:
+                dropped.append((gi + 1, bad))
                 continue
-            rows += [("file", sz, mt, p) for ci, (p, sz, mt) in enumerate(g["files"]) if ci != g["keep"]]
+            if len(kept) == len(g["files"]):
+                whole += 1
+                continue
+            rows += [("file", sz, mt, p) for ci, (p, sz, mt) in enumerate(g["files"]) if ci not in kept]
         for gi, kp in dropped:
-            print("  %s group %d left out: the copy to keep changed or is gone (%s) - run dupes again"
+            print("  %s group %d left out: a copy to keep changed or is gone (%s) - run dupes again"
                   % (T.mark("warn"), gi, kp))
+        if whole:
+            print(T.c("meta", "  (%d group%s left alone: every copy is starred)" % (whole, "" if whole == 1 else "s")))
         if not rows:
             print("Nothing to do.")
             return
-        self.last_rows = ("dupes: copies other than the kept one (%d group%s)" % (
-            len(pick) - len(dropped), "" if len(pick) - len(dropped) == 1 else "s"), rows)
+        ng = len(pick) - len(dropped) - whole
+        self.last_rows = ("dupes: copies that are not starred (%d group%s)" % (ng, "" if ng == 1 else "s"), rows)
         self.nav_desc = None
         if verb == "move":
             return self.do_move("all" + (" " + dest if dest else ""))
@@ -19946,10 +20087,31 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         def moved(changes, rule):
             n = sum(1 for gi, ci in changes if groups[gi]["keep"] != ci)
             for gi, ci in changes:
-                groups[gi]["keep"] = ci
+                groups[gi]["keep"] = ci         # the main star moves; extra stars (2.0.1) stay where they are
+                groups[gi]["extra"] = [k for k in (groups[gi].get("extra") or []) if k != ci]
             self.dupes["rule"] = rule
             return n
         w = low.split()
+        if w and w[0] in ("one", "single", "names", "name", "all", "every"):      # 2.0.1
+            try:
+                pick = groups_of(" ".join(w[1:]))
+            except ValueError as ex:
+                print("%s (there are %d groups)." % (str(ex).capitalize(), len(groups)))
+                return
+            for gi in pick:
+                g = groups[gi]
+                if w[0] in ("one", "single"):
+                    g["extra"] = []
+                elif w[0] in ("all", "every"):
+                    g["extra"] = [ci for ci in range(len(g["files"])) if ci != g["keep"]]
+                else:
+                    self._dg_star_names(g)
+            what = {"one": "one copy", "single": "one copy", "all": "every copy", "every": "every copy"}.get(
+                w[0], "one copy of each name")
+            self.dupes["rule"] = what
+            print("  Now keeping %s in %s." % (what, "every group" if len(pick) == len(groups) else "group%s %s" % (
+                "" if len(pick) == 1 else "s", ", ".join(str(g + 1) for g in pick))))
+            return self._dupes_print(only=pick[0] + 1 if len(pick) == 1 else None)
         rule = self.KEEP_RULES.get(w[0]) if w else None
         if rule:
             name, key = rule
@@ -20040,10 +20202,11 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
         for gi, g in enumerate(d["groups"], 1):
             paths = [os.path.normcase(f[0]) for f in g["files"]]
             if all(p in chosen for p in paths):
-                kp = paths[g["keep"]]
-                drop.add(kp)
-                print("  %s group %d: every copy was picked, so the kept one stays: %s" % (
-                    T.mark("warn"), gi, g["files"][g["keep"]][0]))
+                kept = self._dg_kept(g)
+                drop.update(paths[k] for k in kept)
+                print("  %s group %d: every copy was picked, so the kept one%s stay%s: %s" % (
+                    T.mark("warn"), gi, "s" if len(kept) > 1 else "", "" if len(kept) > 1 else "s",
+                    ", ".join(g["files"][k][0] for k in kept)))
         return [r for r in items if os.path.normcase(r[3]) not in drop]
 
     SIM_PATTERNS = [re.compile(p, re.I) for p in (
@@ -20481,14 +20644,43 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         if err:
             print("  %sCould not open it: %s%s  %s" % (C["y"], err, C["x"], T.hint("(Is an app set for this file type? Try:  show)")))
 
+    QUIT_NOW = ("y", "yes", "now", "!", "-y", "--yes")
+
     def do_quit(self, arg):
-        """quit         exit"""
-        return True
+        """quit         leave dsize. At the keyboard it asks first (2.0.1): y and Enter leaves, anything else stays.
+                 quit y   (or  quit now) leaves without the question. q and exit are other names for it."""
+        if arg.strip().lower() in self.QUIT_NOW or not interactive():
+            return True
+        return self._quit_ask()
+
+    def _quit_ask(self, why=""):
+        """2.0.1 (Chokepoint Labs: a stray q ended the whole session): one question before leaving."""
+        try:
+            ans = input("  Leave dsize?%s Type y and Enter to quit - Enter alone stays: " % why)
+        except (EOFError, KeyboardInterrupt):
+            print()
+            ans = ""
+        if ans.strip().lower() in ("y", "yes"):
+            return True
+        print(T.c("meta", "  Still here. (quit y leaves without asking)"))
+        return None
 
     def do_EOF(self, arg):
-        """End of input (Ctrl+Z then Enter, or the end of piped commands): quit instead of repeating forever."""
+        """End of input (Ctrl+Z then Enter, or the end of piped commands): quit instead of repeating forever.
+        At the keyboard it asks first (2.0.1), like quit."""
         print()
-        return True
+        if not interactive():
+            return True
+        return self._quit_ask(" (Ctrl+Z ends the input.)")
+
+    def cmdloop(self, intro=None):
+        """2.0.1: Ctrl+C at the prompt no longer ends dsize - it clears the line. Leave with  quit."""
+        while True:
+            try:
+                return cmd.Cmd.cmdloop(self, intro)
+            except KeyboardInterrupt:
+                print("\n" + T.c("meta", "  (Ctrl+C - nothing is running. To leave dsize type  quit)"))
+                intro = None
 
     do_exit = do_q = do_quit
 
@@ -20568,8 +20760,8 @@ hash <#|file> <expected>   check the file against a value you have: MD5, SHA-1 o
         builtins.print(T.c("meta", "-- Find clutter --"))
         print("%sFind    %s  scour <name words> [exact] [in here|#|folder] (folders by name) | inactive <12m|2y> [all]"
               % (C["b"], C["x"]))
-        print("%sClean   %s  empty [all] [near] [system] | dupes [all] [min 1MB] [system] | dupes keep <#|old|new|in ..> | dupes"
-              " clean/move | similar [all]"
+        print("%sClean   %s  empty [all] [near] [system] | dupes [all] [min 1MB] [system] [names|one] | dupes keep <#|old|new|in ..|one|names|all>"
+              " | dupes star/unstar <#s> | dupes clean/move | similar [all]"
               % (C["b"], C["x"]))
         print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
         print("%sDocs    %s  docs [pdf|word|excel|ppt|text] [n] [size] [name] [Ny] [new|old|name] [all] [contains <keywords>]"
