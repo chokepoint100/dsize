@@ -1,9 +1,15 @@
-# dsize – project handover (v2.1, 2026-12-20)
+# dsize – project handover (v2.1.1, 2026-12-25)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
 **Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 2.1.1 (2.1 Windows test)
+- Page: buttons (`data-r` / `data-a`, one `act()` for keys and clicks), `#sr` live region, `sift_keys` setting via POST `keys`, ping `closed` -> curtain (also after 2 failed pings).
+- Background news: `LabsMixin.precmd/postcmd` set `_labs_busy`; `_labs_announce` prints at the prompt (session.announce), else `notes`. `MpvLink._watch` waits on the process; `_closed_event` fires once.
+- `sift rejects`: review entries *D/*0 under `self.cur.path()` + holding batches whose origin (stored as `stamp\torigin` in `sift_rejects`) is under it.
+- `pc_profile()` / `app_advice()` / `THIRD_PARTY_NOTE`; verdicts `verdict_get/verdict_set` in darkroom/audio-verdicts.json.
 
 ## New in 2.1 (Labs: Darkroom)
 - Opt-in experimental features, see docs/labs.md. One code block before `class Browser`, opening with a NOTE FOR CODE REVIEWERS comment: `LABS_FEATURES`, `LABS_PHRASE`, `labs_on/labs_set` (settings `labs`), `LabsMixin` (Browser base). `sift`/`labs` are not `do_` commands: `Browser.default()` calls `_labs_route` first; help gets `_labs_help`, help/help adv a Labs section only when on.

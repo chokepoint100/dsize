@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.1"
+VERSION = "2.1.1"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -1698,7 +1698,7 @@ def data_dir():
 
 SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
                  "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu", "welcomed",
-                 "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects")     # 2.1: Labs (opt-in) + Darkroom   # chosen with anim / glyphs / plain / wt / threads
+                 "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys")     # 2.1: Labs (opt-in) + Darkroom   # chosen with anim / glyphs / plain / wt / threads
 
 
 def load_settings():
@@ -11875,6 +11875,88 @@ LAB_APPS = collections.OrderedDict([
 ])
 
 
+THIRD_PARTY_NOTE = ("dsize has no control over other people's downloads. Do your own checks before you download:"
+                    " get it only from the original developer's own page (or WinGet, which installs that developer's"
+                    " release), never from a look-alike site or an ad.")
+
+
+def pc_profile():
+    """2.1.1: what this PC is, to say which download fits: Windows version, processor type (x64 / ARM64 / x86),
+    AVX2 (newer x64 builds of mpv need it) and whether WinGet is there. Read-only; nothing leaves the PC."""
+    prof = {"os": platform.system() or "?", "arch": "x64", "avx2": None, "winget": bool(shutil.which("winget"))}
+    m = (platform.machine() or "").lower()
+    if IS_WIN:
+        try:
+            v = sys.getwindowsversion()
+            prof["os"] = "Windows %s (build %d)" % ("11" if v.major == 10 and v.build >= 22000 else
+                                                    "10" if v.major == 10 else "%d.%d" % (v.major, v.minor), v.build)
+        except (AttributeError, ValueError):
+            prof["os"] = "Windows"
+        m = (os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE") or m).lower()
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            proc_m, native = wintypes.USHORT(), wintypes.USHORT()
+            fn = getattr(k32, "IsWow64Process2", None)
+            if fn is not None:
+                fn.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.USHORT), ctypes.POINTER(wintypes.USHORT))
+                fn.restype = wintypes.BOOL
+            if fn is not None and fn(k32.GetCurrentProcess(), ctypes.byref(proc_m), ctypes.byref(native)):
+                m = {0xAA64: "arm64", 0x8664: "amd64", 0x14C: "x86"}.get(native.value, m)
+            k32.IsProcessorFeaturePresent.argtypes = (wintypes.DWORD,)
+            k32.IsProcessorFeaturePresent.restype = wintypes.BOOL
+            prof["avx2"] = bool(k32.IsProcessorFeaturePresent(40))      # PF_AVX2_INSTRUCTIONS_AVAILABLE
+        except (OSError, AttributeError, ValueError):
+            pass
+    elif sys.platform == "darwin":
+        prof["os"] = "macOS %s" % platform.mac_ver()[0]
+    else:
+        prof["os"] = "%s %s" % (platform.system(), platform.release())
+    if m in ("arm64", "aarch64", "armv8", "arm64e"):
+        prof["arch"] = "ARM64"
+    elif m in ("x86", "i386", "i686"):
+        prof["arch"] = "x86"
+    return prof
+
+
+def app_advice(n, prof):
+    """Which download to look for on the official page, for this PC. -> list of lines."""
+    a, out = prof["arch"], []
+    if not prof["os"].startswith("Windows"):
+        return ["Use your system's package manager (for example  apt install %s  or  brew install %s)." % (
+            {"exiftool": "libimage-exiftool-perl"}.get(n, n) if not prof["os"].startswith("macOS") else n, n)]
+    if n == "mpv":
+        if a == "ARM64":
+            out.append("Look for:  mpv-aarch64-<date>.7z   (ARM64 build).")
+        elif a == "x86":
+            out.append("Look for:  mpv-i686-<date>.7z   (32-bit build).")
+        elif prof["avx2"]:
+            out.append("Look for:  mpv-x86_64-v3-<date>.7z   (64-bit, for processors with AVX2 like this one).")
+        else:
+            out.append("Look for:  mpv-x86_64-<date>.7z   (64-bit; the -v3 build needs AVX2, which dsize could not"
+                       " confirm here).")
+        out.append("Not the  mpv-dev-...  files (those are for programmers). A .7z file opens with the free 7-Zip.")
+    elif n == "exiftool":
+        out.append("Look for:  the Windows Executable  exiftool-<version>_%s.zip   on exiftool.org," % (
+            "32" if a == "x86" else "64"))
+        out.append("or the Windows installer by Oliver Betz (linked from exiftool.org):"
+                   " https://oliverbetz.de/pages/Artikel/ExifTool-for-Windows")
+        out.append("Not the  Image-ExifTool-<version>.tar.gz  (that one needs Perl).")
+    elif n == "ffmpeg":
+        if a == "ARM64":
+            out.append("Look for:  a  winarm64  build (BtbN builds, linked from ffmpeg.org under Windows).")
+        else:
+            out.append("Look for:  ffmpeg-release-essentials.zip   (gyan.dev builds, linked from ffmpeg.org under"
+                       " Windows); 64-bit.")
+        out.append("Not the  source code  tarball at the top of the page.")
+    if prof["winget"]:
+        out.append("Easiest: WinGet is on this PC, so  winget install %s  picks the right build for you." % (
+            LAB_APPS[n]["winget"]))
+    return out
+
+
 def _app_paths_reg(exe):
     """Windows 'App Paths' registry entry for an exe (HKCU, then HKLM), or None."""
     if not IS_WIN:
@@ -12053,6 +12135,12 @@ LEFT playlist-prev
 Shift+RIGHT script-message dsize next-unrated
 UP seek 10
 DOWN seek -10
+l seek 10
+j seek -10
+L seek 10
+J seek -10
+Ctrl+RIGHT seek 10
+Ctrl+LEFT seek -10
 Shift+UP seek 60
 Shift+DOWN seek -60
 1 script-message dsize rate 1
@@ -12109,6 +12197,7 @@ class MpvLink(object):
         self.req = 0
         self.ev = self.cmd = None
         self.closed = False
+        self._fired = False
 
     def _open(self, timeout):
         end = time.time() + timeout
@@ -12131,7 +12220,28 @@ class MpvLink(object):
         self._send(self.cmd, {"command": ["disable_event", "all"]})
         self._send(self.ev, {"command": ["observe_property", 1, "playlist-pos"]})
         threading.Thread(target=self._listen, name="dsize-mpv", daemon=True).start()
+        threading.Thread(target=self._watch, name="dsize-mpv-exit", daemon=True).start()
         return self
+
+    def _watch(self):
+        """2.1.1: tell dsize as soon as the mpv window is closed (q, the X button), even when the pipe stays quiet."""
+        try:
+            self.proc.wait()
+        except Exception:
+            return
+        self._closed_event()
+
+    def _closed_event(self):
+        with _SIFT_LOCK:
+            if self._fired:
+                return
+            self._fired = True
+        self.closed = True
+        if self.on_event:
+            try:
+                self.on_event({"event": "dsize-closed"})
+            except Exception:
+                pass
 
     @staticmethod
     def _send(f, obj):
@@ -12154,12 +12264,7 @@ class MpvLink(object):
                         pass
         except (OSError, ValueError):
             pass
-        self.closed = True
-        if self.on_event:
-            try:
-                self.on_event({"event": "dsize-closed"})
-            except Exception:
-                pass
+        self._closed_event()
 
     def command(self, *args):
         """Send one command; returns mpv's answer dict (or None when mpv is gone)."""
@@ -12222,6 +12327,7 @@ def mpv_pair_test(exe):
         return None, "could not start it: %s" % ex
     link = MpvLink.__new__(MpvLink)
     link.name, link.proc, link.lock, link.req, link.closed, link.on_event = name, proc, threading.Lock(), 0, False, None
+    link._fired = False
     link.ev = None
     try:
         link.cmd = link._open(10)
@@ -13445,9 +13551,12 @@ class SiftSession(object):
                     sc = xmp_path(p)
                     if sc not in seen:
                         seen.add(sc)
-                        _, why = xmp_write(p, r)
+                        sc2, why = xmp_write(p, r)
                         if why:
                             self.notes.append(why)
+                        else:
+                            self.xmp_last = os.path.basename(sc2 or sc)
+                            self.xmp_count = getattr(self, "xmp_count", 0) + 1
             self.bump()
             return None if r == "-" else r
 
@@ -13520,7 +13629,7 @@ class SiftSession(object):
                         if it["pair"] else None, "size": hs(it["size"]), "date": fd(it["mtime"], ""),
                         "folder": os.path.dirname(p)})
         return {"v": self.version, "pos": self.pos, "auto": self.auto, "items": out, "desc": self.desc,
-                "mpv": bool(app_ready("mpv")), "dsize": VERSION}
+                "mpv": bool(app_ready("mpv")), "dsize": VERSION, "keys": load_settings().get("sift_keys") is not False}
 
     def close(self):
         self.closed = True
@@ -13544,25 +13653,47 @@ class SiftSession(object):
 SIFT_PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>dsize Darkroom</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><style>
 html,body{margin:0;height:100%;background:#0b0d10;color:#e5e7eb;font:15px system-ui,Segoe UI,sans-serif;overflow:hidden}
-#top,#bar{position:fixed;left:0;right:0;padding:8px 14px;background:rgba(15,18,24,.92);display:flex;gap:18px;
-align-items:center;z-index:2}#top{top:0}#bar{bottom:0}#name{font-weight:600}#info,#count,.keys{color:#9ca3af}
-#count{margin-left:auto}#stage{position:absolute;top:42px;bottom:42px;left:0;right:0;display:flex;align-items:center;
-justify-content:center;overflow:hidden}#stage img,#stage video{max-width:100%;max-height:100%;object-fit:contain}
+#top,#bar{position:fixed;left:0;right:0;padding:8px 14px;background:rgba(15,18,24,.94);display:flex;gap:10px 16px;
+align-items:center;z-index:2;flex-wrap:wrap}#top{top:0}#bar{bottom:0}#name{font-weight:600}#info,#count{color:#9ca3af}
+#count{margin-left:auto}#stage{position:absolute;top:42px;bottom:var(--bar,96px);left:0;right:0;display:flex;
+align-items:center;justify-content:center;overflow:hidden}#stage img,#stage video{max-width:100%;max-height:100%;object-fit:contain}
 #stage img.zoom{max-width:none;max-height:none;width:100%;height:100%;object-fit:none;cursor:zoom-out}
 .card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:28px 34px;max-width:640px;text-align:center}
 .card audio{width:100%;margin-top:16px}.big{font-size:1.4em;font-weight:600;word-break:break-all}
-#rate{font-weight:700;font-size:1.2em;min-width:4em}.r5,.r4{color:#86efac}.r3{color:#a5b4fc}.r2,.r1{color:#fcd34d}
-.r0,.rD{color:#f87171}.rK{color:#86efac}#msg{color:#7dd3fc}
-#help{position:fixed;inset:60px 20% auto 20%;background:#161b22;border:1px solid #30363d;border-radius:10px;
-padding:18px 26px;z-index:3}#help td{padding:3px 12px}#help kbd,.keys kbd{background:#30363d;border-radius:4px;
+#rate{font-weight:700;font-size:1.2em;min-width:5.5em}.r5,.r4{color:#86efac}.r3{color:#a5b4fc}.r2,.r1{color:#fcd34d}
+.r0,.rD{color:#f87171}.rK{color:#86efac}#msg{color:#7dd3fc;min-width:8em}
+.grp{display:flex;gap:4px;flex-wrap:wrap}button{background:#21262d;color:#e5e7eb;border:1px solid #3b434d;
+border-radius:6px;padding:6px 11px;font:inherit;cursor:pointer;min-height:34px}button:hover{background:#2d333b}
+button:focus-visible{outline:3px solid #7dd3fc;outline-offset:1px}button.on,button[aria-pressed=true]{border-color:#7dd3fc}
+button.keep{border-color:#2f7a4a}button.rej{border-color:#8b2f2f}
+#help{position:fixed;inset:60px 18% auto 18%;background:#161b22;border:1px solid #30363d;border-radius:10px;
+padding:18px 26px;z-index:3}#help td{padding:3px 12px}kbd{background:#30363d;border-radius:4px;
 padding:1px 6px;font:13px Consolas,monospace;color:#e5e7eb}.pair{color:#fcd34d;margin-left:8px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+#curtain{position:fixed;inset:0;background:rgba(5,6,8,.96);z-index:9;display:flex;align-items:center;justify-content:center}
 </style></head><body>
 <div id="top"><span id="name">dsize Darkroom</span><span id="info"></span><span id="count"></span></div>
-<div id="stage" aria-live="polite"></div>
-<div id="bar"><span id="rate" aria-live="polite"></span><span id="msg"></span>
-<span class="keys"><kbd>&larr;</kbd><kbd>&rarr;</kbd> move &middot; <kbd>1</kbd>-<kbd>5</kbd> rate &middot;
-<kbd>K</kbd> keep &middot; <kbd>X</kbd> reject &middot; <kbd>U</kbd> undo &middot; <kbd>?</kbd> all keys</span></div>
-<div id="help" hidden><b>Darkroom keys</b> (nothing is moved or deleted here - only rated)<table>
+<main id="stage"></main>
+<div id="bar" role="toolbar" aria-label="Darkroom rating buttons">
+<span id="rate"></span>
+<span class="grp"><button data-a="prev" aria-label="Previous item">&#9664; Prev</button>
+<button data-a="next" aria-label="Next item">Next &#9654;</button>
+<button data-a="unrated">Next unrated</button></span>
+<span class="grp" role="group" aria-label="Rate"><button data-r="1" aria-label="Rate 1 star">1</button>
+<button data-r="2" aria-label="Rate 2 stars">2</button><button data-r="3" aria-label="Rate 3 stars">3</button>
+<button data-r="4" aria-label="Rate 4 stars">4</button><button data-r="5" aria-label="Rate 5 stars">5</button>
+<button data-r="0" aria-label="Rate 0, worst">0</button>
+<button data-r="K" class="keep">Keep</button><button data-r="D" class="rej">Reject</button>
+<button data-r="-" aria-label="Take the rating off">Clear</button><button data-a="undo">Undo</button></span>
+<span class="grp"><button data-a="zoom" aria-pressed="false">Zoom 100%</button>
+<button data-a="auto" aria-pressed="true">Auto-advance</button><button data-a="mpv" hidden>Open in mpv</button>
+<button data-a="keys" aria-pressed="true">Keyboard keys</button><button data-a="help" aria-expanded="false">Help</button>
+<button data-a="pause">Pause</button></span>
+<span id="msg"></span></div>
+<div id="sr" class="sr" aria-live="polite" aria-atomic="true"></div>
+<div id="help" hidden role="dialog" aria-label="Darkroom help"><b>Darkroom</b> (nothing is moved or deleted here - only rated)
+<p>Every button has a key too, while <b>Keyboard keys</b> is on. Turn it off when the keys clash with your browser,
+an extension or your screen reader (dsize remembers it); the buttons always work.</p><table>
 <tr><td><kbd>&rarr;</kbd> <kbd>&larr;</kbd></td><td>next / previous</td></tr>
 <tr><td><kbd>1</kbd> &hellip; <kbd>5</kbd></td><td>rate *1 to *5</td></tr><tr><td><kbd>0</kbd></td><td>*0, worst</td></tr>
 <tr><td><kbd>K</kbd></td><td>keep (*K)</td></tr><tr><td><kbd>X</kbd> or <kbd>Del</kbd></td><td>reject (*D)</td></tr>
@@ -13570,22 +13701,31 @@ padding:1px 6px;font:13px Consolas,monospace;color:#e5e7eb}.pair{color:#fcd34d;m
 <tr><td><kbd>Shift</kbd>+<kbd>&rarr;</kbd></td><td>next item without a rating</td></tr>
 <tr><td><kbd>Z</kbd></td><td>zoom to 100% (move the mouse to look around)</td></tr>
 <tr><td><kbd>Space</kbd></td><td>play / pause a video or song</td></tr>
+<tr><td><kbd>J</kbd> <kbd>L</kbd></td><td>back / forward 10 seconds in a video or song</td></tr>
 <tr><td><kbd>M</kbd></td><td>open this one in mpv (if paired)</td></tr><tr><td><kbd>A</kbd></td><td>auto-advance after rating on / off</td></tr>
 <tr><td><kbd>Esc</kbd></td><td>pause the session (sift resume in dsize)</td></tr></table>
-Then in dsize: <b>sift split &lt;keepers folder&gt;</b> sorts keepers and rejects with the usual typed confirmation.</div>
+Then in dsize: <b>sift split &lt;keepers folder&gt;</b> sorts keepers and rejects with the usual typed confirmation.
+<p><button data-a="help">Close help</button></p></div>
 <script>
 "use strict";
-const T=location.pathname.split("/")[1],B="/"+T+"/";let S=null,zoom=false,posTimer=null,busy=false;
+const T=location.pathname.split("/")[1],B="/"+T+"/";let S=null,zoom=false,posTimer=null,busy=false,fails=0;
 const $=id=>document.getElementById(id);
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 async function api(p,body){const r=await fetch(B+p,{method:"POST",headers:{"X-Dsize":T,"Content-Type":"application/json"},
 body:JSON.stringify(body||{})});return r.json()}
 async function load(){S=await (await fetch(B+"state")).json();show()}
 function say(t){$("msg").textContent=t;clearTimeout(say.t);say.t=setTimeout(()=>$("msg").textContent="",2500)}
+function speak(t){const el=$("sr");el.textContent="";setTimeout(()=>{el.textContent=t},60)}
+function rtext(r){return r?(r==="K"?"keep":r==="D"?"reject":r+(r==="1"?" star":" stars")):"not rated"}
+function fit(){document.documentElement.style.setProperty("--bar",($("bar").offsetHeight||96)+"px")}
 function bar(){const it=S.items[S.pos];const r=it&&it.r;const el=$("rate");el.className=r?"r"+r:"";
 el.textContent=r?"*"+r:"not rated";let n=0;for(const x of S.items)if(x.r)n++;
-$("count").textContent=(S.pos+1)+" / "+S.items.length+"  \u00b7  "+n+" rated"+(S.auto?"":"  \u00b7  auto-advance off")}
-function show(){const st=$("stage");st.innerHTML="";zoom=false;if(!S.items.length){st.innerHTML='<div class="card">Nothing to show.</div>';return}
+$("count").textContent=(S.pos+1)+" / "+S.items.length+"  \u00b7  "+n+" rated"+(S.auto?"":"  \u00b7  auto-advance off");
+document.querySelector('[data-a=auto]').setAttribute("aria-pressed",S.auto?"true":"false");
+document.querySelector('[data-a=keys]').setAttribute("aria-pressed",S.keys?"true":"false");
+document.querySelector('[data-a=keys]').textContent="Keyboard keys: "+(S.keys?"on":"off");
+document.querySelector('[data-a=mpv]').hidden=!S.mpv;fit()}
+function show(pre){const st=$("stage");st.innerHTML="";zoom=false;if(!S.items.length){st.innerHTML='<div class="card">Nothing to show.</div>';return}
 const it=S.items[S.pos];$("name").textContent=it.name;$("info").innerHTML=esc(it.date+"  \u00b7  "+it.size)+
 (it.pair?'<span class="pair">'+esc(it.pair.join(" + "))+"</span>":"");
 if(it.view==="img"){const im=new Image();im.alt=it.name;im.src=B+"f/"+it.i;im.onerror=()=>{st.innerHTML=
@@ -13597,31 +13737,50 @@ else if(it.view==="audio"){const c=document.createElement("div");c.className="ca
 esc(it.name)+'</div><div>'+esc(it.folder)+'</div>';const a=document.createElement("audio");a.controls=true;a.autoplay=true;
 a.src=B+"f/"+it.i;c.append(a);st.append(c)}
 else{st.innerHTML='<div class="card"><div class="big">'+esc(it.name)+'</div><p>Your browser can\'t show or play this file.'+
-(S.mpv?' Press <kbd>M</kbd> to open it in mpv, then rate it here.':' Pair the free mpv player in dsize (sift apps) to open it.')+'</p></div>'}
-bar();for(let k=1;k<=3;k++){const n=S.items[S.pos+k];if(n&&n.view==="img"){const p=new Image();p.src=B+"f/"+n.i}}
+(S.mpv?' Use <b>Open in mpv</b>, then rate it here.':' Pair the free mpv player in dsize (sift apps) to open it.')+'</p></div>'}
+bar();speak((pre?pre+". ":"")+it.name+", "+(S.pos+1)+" of "+S.items.length+", "+rtext(it.r)+(it.pair?", "+it.pair.join(" and "):""));
+for(let k=1;k<=3;k++){const n=S.items[S.pos+k];if(n&&n.view==="img"){const p=new Image();p.src=B+"f/"+n.i}}
 clearTimeout(posTimer);posTimer=setTimeout(()=>api("pos",{i:S.pos}),300)}
-function go(i){if(!S||i<0||i>=S.items.length||i===S.pos)return;S.pos=i;show()}
-async function rate(r){if(busy)return;busy=true;try{const it=S.items[S.pos];const x=await api("rate",{i:it.i,r:r});
-if(x.error){say(x.error);return}it.r=x.r;S.v=x.v;say(r==="-"?"rating taken off":"*"+r+"  saved");
-if(S.auto&&r!=="-"&&S.pos<S.items.length-1)go(S.pos+1);else bar()}finally{busy=false}}
-document.addEventListener("keydown",async e=>{if(!S||e.ctrlKey||e.altKey||e.metaKey)return;const k=e.key;
-const media=document.querySelector("#stage video,#stage audio");
-if(k==="ArrowRight"&&e.shiftKey){const n=S.items.findIndex((x,j)=>j>S.pos&&!x.r);if(n>=0)go(n);else say("no unrated items after this one")}
-else if(k==="ArrowRight")go(S.pos+1);else if(k==="ArrowLeft")go(S.pos-1);
+function go(i,pre){if(!S||i<0||i>=S.items.length||i===S.pos){if(S&&i>=S.items.length)speak("That was the last item.");return}S.pos=i;show(pre)}
+async function rate(r){if(busy||!S)return;busy=true;try{const it=S.items[S.pos];const x=await api("rate",{i:it.i,r:r});
+if(x.error){say(x.error);speak(x.error);return}it.r=x.r;S.v=x.v;const t=(r==="-"?"rating taken off":rtext(x.r)+" saved")+
+(x.xmp?", sidecar "+x.xmp:"");say(t);
+if(S.auto&&r!=="-"&&S.pos<S.items.length-1)go(S.pos+1,t);else{bar();speak(t)}}finally{busy=false}}
+function seek(d){const m=document.querySelector("#stage video,#stage audio");if(m){m.currentTime=Math.max(0,m.currentTime+d);say((d>0?"+":"")+d+" s")}}
+async function act(a){if(!S)return;
+if(a==="next")go(S.pos+1);else if(a==="prev")go(S.pos-1);
+else if(a==="unrated"){const n=S.items.findIndex((x,j)=>j>S.pos&&!x.r);if(n>=0)go(n);else{say("no unrated items after this one");speak("No unrated items after this one")}}
+else if(a==="undo"){const x=await api("undo");if(x.i!=null){await load();go(x.i);say("undone");speak("Undone")}else{say("nothing to undo");speak("Nothing to undo")}}
+else if(a==="zoom"){const im=document.querySelector("#stage img");if(im){zoom=!zoom;im.classList.toggle("zoom",zoom);
+document.querySelector('[data-a=zoom]').setAttribute("aria-pressed",zoom?"true":"false")}}
+else if(a==="play"){const m=document.querySelector("#stage video,#stage audio");if(m){m.paused?m.play():m.pause()}}
+else if(a==="mpv"){const x=await api("mpv",{i:S.items[S.pos].i});say(x.msg||"");speak(x.msg||"")}
+else if(a==="auto"){const x=await api("auto",{on:!S.auto});S.auto=x.auto;bar();speak("Auto-advance "+(S.auto?"on":"off"))}
+else if(a==="keys"){const x=await api("keys",{on:!S.keys});S.keys=x.keys;bar();speak("Keyboard keys "+(S.keys?"on":"off"))}
+else if(a==="help"){const h=$("help");h.hidden=!h.hidden;document.querySelector('#bar [data-a=help]').setAttribute("aria-expanded",h.hidden?"false":"true");
+if(!h.hidden)h.querySelector("button").focus()}
+else if(a==="pause"){await api("bye");curtain("Paused. In dsize: <b>sift resume</b> to go on, <b>sift split</b> to sort.")}}
+document.addEventListener("click",e=>{const b=e.target.closest("button");if(!b)return;
+if(b.dataset.r)rate(b.dataset.r);else if(b.dataset.a)act(b.dataset.a)});
+document.addEventListener("keydown",e=>{if(!S||!S.keys||e.ctrlKey||e.altKey||e.metaKey)return;const k=e.key;
+if(e.target.closest&&e.target.closest("button,input,video,audio")&&(k===" "||k==="Enter"))return;
+if(k==="ArrowRight"&&e.shiftKey)act("unrated");else if(k==="ArrowRight")act("next");else if(k==="ArrowLeft")act("prev");
 else if(/^[0-5]$/.test(k))rate(k);else if(k==="k"||k==="K")rate("K");
 else if(k==="x"||k==="X"||k==="Delete")rate("D");else if(k==="-")rate("-");
-else if(k==="u"||k==="U"){const x=await api("undo");if(x.i!=null){await load();go(x.i);say("undone")}else say("nothing to undo")}
-else if(k==="z"||k==="Z"){const im=document.querySelector("#stage img");if(im){zoom=!zoom;im.classList.toggle("zoom",zoom)}}
-else if(k===" "&&media){media.paused?media.play():media.pause()}
-else if(k==="m"||k==="M"){const x=await api("mpv",{i:S.items[S.pos].i});say(x.msg||"")}
-else if(k==="a"||k==="A"){const x=await api("auto",{on:!S.auto});S.auto=x.auto;bar()}
-else if(k==="?"||k==="h"||k==="H"){$("help").hidden=!$("help").hidden}
-else if(k==="Escape"){if(!$("help").hidden){$("help").hidden=true}else{await api("bye");document.body.innerHTML=
-'<div class="card" style="margin:15% auto">Paused. You can close this tab.<br>In dsize: <b>sift resume</b> to go on, <b>sift split</b> to sort.</div>';S=null}}
+else if(k==="u"||k==="U")act("undo");else if(k==="z"||k==="Z")act("zoom");else if(k===" ")act("play");
+else if(k==="j"||k==="J")seek(-10);else if(k==="l"||k==="L")seek(10);
+else if(k==="m"||k==="M")act("mpv");else if(k==="a"||k==="A")act("auto");
+else if(k==="?"||k==="h"||k==="H")act("help");
+else if(k==="Escape"){if(!$("help").hidden)act("help");else act("pause")}
 else return;e.preventDefault()});
-setInterval(async()=>{if(!S)return;try{const p=await (await fetch(B+"ping")).json();if(p.v!==S.v){const keep=S.pos;
-const n=await (await fetch(B+"state")).json();const moved=n.pos!==keep&&p.from==="dsize";S=n;if(!moved)S.pos=keep;show()}}catch(e){}},1500);
-load();
+function curtain(html){S=null;try{window.close()}catch(e){}const c=document.createElement("div");c.id="curtain";
+c.innerHTML='<div class="card" role="alert">'+html+'<p>This page has stopped. You can close this tab; <b>sift resume</b> opens a fresh one.</p></div>';
+document.body.append(c)}
+setInterval(async()=>{if(!S)return;try{const p=await (await fetch(B+"ping")).json();fails=0;
+if(p.closed){curtain("Darkroom was closed in dsize (sift stop).");return}
+if(p.v!==S.v){const keep=S.pos;const n=await (await fetch(B+"state")).json();const moved=n.pos!==keep&&p.from==="dsize";S=n;
+if(!moved)S.pos=keep;show()}}catch(e){if(++fails>=2)curtain("Darkroom was closed in dsize (sift stop, or dsize ended).")}},1500);
+window.addEventListener("resize",fit);load();
 </script></body></html>
 """
 
@@ -13686,7 +13845,8 @@ def sift_server(session):
                 with _SIFT_LOCK:
                     return self._json(sess.state())
             if rest == "ping":
-                return self._json({"v": sess.version, "pos": sess.pos, "from": getattr(sess, "moved_by", "")})
+                return self._json({"v": sess.version, "pos": sess.pos, "from": getattr(sess, "moved_by", ""),
+                                   "closed": bool(sess.closed)})
             m = re.match(r"^f/(\d+)$", rest)
             if m and int(m.group(1)) < len(sess.items):
                 return self._file(int(m.group(1)))
@@ -13771,7 +13931,10 @@ def sift_server(session):
                 except OSError:
                     return self._json({"error": "the file is not there any more"})
                 sess.moved_by = "page"
-                return self._json({"i": i, "r": now, "v": sess.version})
+                ans = {"i": i, "r": now, "v": sess.version}
+                if sess.xmp and sess.items[i]["kind"] in ("image", "raw"):
+                    ans["xmp"] = getattr(sess, "xmp_last", "")
+                return self._json(ans)
             if rest == "pos" and ok_i:
                 sess.moved_by = "page"
                 sess.go(i)
@@ -13783,6 +13946,10 @@ def sift_server(session):
                 sess.auto = bool(body.get("on"))
                 save_setting("sift_auto", None if sess.auto else False)
                 return self._json({"auto": sess.auto})
+            if rest == "keys":                                  # 2.1.1: single-key shortcuts can clash with a
+                on = bool(body.get("on"))                       # screen reader or an extension - the buttons stay
+                save_setting("sift_keys", None if on else False)
+                return self._json({"keys": on})
             if rest == "mpv" and ok_i:
                 exe = app_ready("mpv")
                 if not exe:
@@ -13795,9 +13962,12 @@ def sift_server(session):
                 except OSError as ex:
                     return self._json({"msg": "mpv did not start: %s" % ex})
             if rest == "bye":
-                sess.notes.append("The Darkroom page was paused at %d of %d.  sift resume  goes on, sift split  sorts."
-                                  % (sess.pos + 1, len(sess.items)))
+                note = "The Darkroom page was paused at %d of %d.  sift resume  goes on, sift split  sorts." % (
+                    sess.pos + 1, len(sess.items))
                 sess.paused = True
+                say = getattr(sess, "announce", None)
+                if not (say and say(note)):
+                    sess.notes.append(note)
                 return self._json({"ok": True})
             self._send(404, b"not found", "text/plain")
 
@@ -13810,7 +13980,8 @@ def sift_server(session):
 
 
 MPV_HELP = ("Darkroom keys:  Right/Left next/previous  -  1-5 rate  -  0 worst  -  K keep  -  X reject  -  - take off"
-            "\nU undo  -  Shift+Right next unrated  -  Up/Down seek 10 s  -  Z 100%%  -  Esc pause  -  q close")
+            "\nU undo  -  Shift+Right next unrated  -  J/L or Up/Down: back/forward 10 s (Shift+Up/Down 60 s)"
+            "\nSpace play/pause  -  Z 100%  -  Esc pause  -  q close")
 
 
 def sift_mpv(session, exe):
@@ -13877,18 +14048,81 @@ def sift_mpv(session, exe):
                 session.mpv.show(MPV_HELP, 7000)
             elif a[1:2] == ["pause"]:
                 session.paused = True
-                session.notes.append("Darkroom paused at %d of %d.  sift resume  goes on, sift split  sorts."
-                                     % (session.pos + 1, len(session.items)))
+                note = "Darkroom paused at %d of %d.  sift resume  goes on, sift split  sorts." % (
+                    session.pos + 1, len(session.items))
+                say = getattr(session, "announce", None)
+                if not (say and say(note)):
+                    session.notes.append(note)
                 session.mpv.command("quit")
         elif ev == "dsize-closed":
+            note = None
             if not session.closed and not getattr(session, "paused", False):
-                session.notes.append("mpv was closed at %d of %d.  sift resume  goes on, sift split  sorts."
-                                     % (session.pos + 1, len(session.items)))
+                c = session.counts()
+                note = ("mpv was closed at %d of %d (%s rated). Darkroom closed.  sift resume  goes on,"
+                        "  sift split  sorts." % (session.pos + 1, len(session.items),
+                                                   "{:,}".format(len(session.items) - c.get("-", 0))))
             session.paused = True
             session.save()
+            if note:
+                say = getattr(session, "announce", None)
+                if not (say and say(note)):            # at the prompt: said now; busy: said after the command
+                    session.notes.append(note)
     session.mpv = MpvLink(exe, playlist, session.pos, on_event).connect()
-    session.mpv.show("dsize Darkroom - press ? for the keys", 3000)
+    session.mpv.show("dsize Darkroom - 1-5 rate, K keep, X reject, J/L 10 s back/forward - press ? for all keys", 4000)
     return session.mpv
+
+
+VERDICT_WORDS = {"l": "lossless", "lossless": "lossless", "ok": "lossless", "good": "lossless", "real": "lossless",
+                 "y": "lossy", "lossy": "lossy", "low": "lossy", "bad": "lossy", "fake": "lossy",
+                 "clear": "-", "-": "-", "none": "-"}
+
+
+def verdict_file():
+    return os.path.join(data_dir(), DARKROOM_DIR, "audio-verdicts.json")
+
+
+def verdicts_load():
+    try:
+        with open(verdict_file(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def verdict_get(path, d=None):
+    """2.1.1: your own verdict on an audio file after looking at its spectrum, or None (also when the file changed)."""
+    e = (verdicts_load() if d is None else d).get(os.path.normcase(os.path.abspath(path)))
+    if not isinstance(e, dict):
+        return None
+    try:
+        st = os.stat(lp(path))
+    except OSError:
+        return None
+    if e.get("size") != st.st_size or int(e.get("mtime") or 0) != int(st.st_mtime):
+        return None
+    return e
+
+
+def verdict_set(path, verdict, auto=None):
+    """Record (or with '-' take off) your verdict. -> True when saved."""
+    d = verdicts_load()
+    key = os.path.normcase(os.path.abspath(path))
+    if verdict == "-":
+        d.pop(key, None)
+    else:
+        st = os.stat(lp(path))
+        d[key] = {"path": os.path.abspath(path), "v": verdict, "auto": auto, "size": st.st_size,
+                  "mtime": int(st.st_mtime), "at": time.strftime("%Y-%m-%d %H:%M")}
+    try:
+        os.makedirs(os.path.dirname(verdict_file()), exist_ok=True)
+        fn = verdict_file()
+        with open(fn + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=1)
+        os.replace(fn + ".tmp", fn)
+    except OSError:
+        return False
+    return True
 
 
 SIFT_KIND_WORDS = {"photos": {"image", "raw"}, "photo": {"image", "raw"}, "images": {"image", "raw"},
@@ -13910,6 +14144,27 @@ class LabsMixin(object):
     LABS_FEATURES: none of this is reachable until the user switches it on with `labs on darkroom`."""
 
     sift = None                       # the running SiftSession (one per dsize window)
+    _labs_busy = False                # True while a command runs (then background news waits for the prompt)
+
+    def precmd(self, line):
+        self._labs_busy = True
+        return line
+
+    def postcmd(self, stop, line):
+        self._labs_busy = False
+        return stop
+
+    def _labs_announce(self, text):
+        """2.1.1: news from the Darkroom viewer (mpv closed, page paused) while dsize waits at its prompt:
+        print it at once and show the prompt again. -> False when a command is running (it waits)."""
+        if self._labs_busy or not interactive():
+            return False
+        try:
+            sys.__stdout__.write("\r\n" + T.hint("  Darkroom: %s" % text) + "\n" + (self.prompt or ""))
+            sys.__stdout__.flush()
+        except (OSError, ValueError):
+            return False
+        return True
 
     # --- routing: Labs commands are not do_ commands, so they stay out of help and Tab until switched on ---
     def _labs_route(self, line):
@@ -13945,7 +14200,7 @@ class LabsMixin(object):
 
     def complete_sift(self, text, line, begidx, endidx):
         subs = ["apps", "status", "stop", "resume", "next", "prev", "rate", "undo", "split", "rejects", "trueflac",
-                "spectrum", "xmp", "auto", "keys", "photos", "videos", "music", "all", "unrated", "here", "mem",
+                "spectrum", "spec", "xmp", "auto", "keys", "photos", "videos", "audio", "all", "unrated", "here", "mem",
                 "in mpv", "in browser", "name", "new", "old"]
         return [s for s in subs if s.startswith(text)]
 
@@ -13973,6 +14228,7 @@ class LabsMixin(object):
                 print("%s is already off." % name)
                 return
             if self.sift is not None:
+                self.sift.save()                        # 2.1.1: kept for when Darkroom is switched on again
                 self.sift.close()
                 self.sift = None
             labs_set(name, False)
@@ -14002,6 +14258,19 @@ class LabsMixin(object):
             return
         print("%sDarkroom is on. Start in a folder of photos with  sift  (help sift for everything; sift apps for"
               " the helper apps)." % _face_pre())
+        self._labs_welcome_back()
+
+    def _labs_welcome_back(self):
+        """2.1.1: switched on again - the saved session, ratings, verdicts and paired apps were all kept."""
+        s = SiftSession.load()
+        if s is not None and s.items:
+            here = sum(1 for it in s.items if os.path.exists(lp(it["show"])))
+            c = s.counts()
+            print("  Your last session is still saved: %s, item %d of %d, %s rated%s." % (
+                s.desc, s.pos + 1, len(s.items), "{:,}".format(len(s.items) - c.get("-", 0)),
+                "" if here == len(s.items) else "; %d of its files moved or were deleted since and will be left out"
+                % (len(s.items) - here)))
+            print(T.hint("  Carry on with  sift resume  (your ratings are kept in review either way)."))
 
     def _labs_help(self, name):
         if name in ("labs", "settings"):
@@ -14046,7 +14315,7 @@ class LabsMixin(object):
             return self._sift_rejects(rest)
         if w == "trueflac":
             return self._sift_trueflac(rest)
-        if w == "spectrum":
+        if w in ("spectrum", "spec"):
             return self._sift_spectrum(rest)
         if w in ("xmp", "auto"):
             return self._sift_toggle(w, rest)
@@ -14158,8 +14427,8 @@ class LabsMixin(object):
         files, desc, kinds, opt = got
         if not files:
             print("No %s found in %s." % ("/".join(sorted({"image": "photos", "raw": "photos", "video": "videos",
-                                                            "audio": "music"}[k] for k in kinds)), desc))
-            print(T.hint("Try another folder (cd), or say what:  sift photos | sift videos | sift music | sift D:\\Camera"))
+                                                            "audio": "audio files"}[k] for k in kinds)), desc))
+            print(T.hint("Try another folder (cd), or say what:  sift photos | sift videos | sift audio | sift D:\\Camera"))
             return
         items = sift_group(files)
         if opt["unrated"]:
@@ -14203,6 +14472,7 @@ class LabsMixin(object):
             url = sift_server(s)
             why = open_url(url)
             where = "your browser" if not why else "this address (%s): %s" % (why, url)
+        s.announce = self._labs_announce
         if not getattr(self, "_sift_atexit", False):
             atexit.register(lambda: self.sift and self.sift.close())
             self._sift_atexit = True
@@ -14254,6 +14524,7 @@ class LabsMixin(object):
             print("No Darkroom session is open. (sift resume  reopens the saved one.)")
             self.sift = None
             return
+        s.save()
         s.close()
         shutil.rmtree(os.path.join(data_dir(), DARKROOM_DIR, "previews"), ignore_errors=True)
         c = s.counts()
@@ -14277,8 +14548,9 @@ class LabsMixin(object):
                 print("  %s  %-26s %s" % (T.c("rating", "*" + r), RATING_SAY.get(r, ""), T.count(c[r])))
         print("  %s  %-26s %s" % ("  ", "not rated", T.count(c.get("-", 0))))
         st = load_settings()
-        print(T.c("meta", "  auto-advance %s | .xmp sidecars %s" % ("on" if st.get("sift_auto", True) is not False else
-                                                                   "off", "on" if st.get("sift_xmp") else "off")))
+        print(T.c("meta", "  auto-advance %s | .xmp sidecars %s%s" % (
+            "on" if st.get("sift_auto", True) is not False else "off", "on" if st.get("sift_xmp") else "off",
+            " (%d written this session, last %s)" % (s.xmp_count, s.xmp_last) if getattr(s, "xmp_count", 0) else "")))
         print(T.hint("Next: sift split <keepers folder> [rejects <folder>] | sift stop | review *D"))
 
     def _sift_drive(self, low):
@@ -14310,8 +14582,10 @@ class LabsMixin(object):
             except OSError:
                 print("That file is not there any more.")
                 return
-            print("%s %s  %s" % (T.c("rating", "*" + r if r != "-" else "(off)"), s.pos + 1,
-                                 os.path.basename(s.items[s.pos]["show"])))
+            print("%s %s  %s%s" % (T.c("rating", "*" + r if r != "-" else "(off)"), s.pos + 1,
+                                   os.path.basename(s.items[s.pos]["show"]),
+                                   "   (sidecar %s)" % s.xmp_last if s.xmp and s.items[s.pos]["kind"] in ("image", "raw")
+                                   and getattr(s, "xmp_last", "") else ""))
             i = s.pos + 1 if s.auto and r != "-" else s.pos
         else:
             print(T.hint("Use: sift next | sift prev | sift unrated | sift undo | sift rate <0-5|k|x|->"))
@@ -14331,12 +14605,14 @@ class LabsMixin(object):
         st = load_settings()
         now = bool(st.get(key)) if what == "xmp" else st.get(key, True) is not False
         w = rest.strip().lower()
+        if what == "xmp" and w in ("write", "all", "now"):
+            return self._sift_xmp_all()
         if w in ("on", "yes", "1"):
             now = True
         elif w in ("off", "no", "0"):
             now = False
         elif w:
-            print(T.hint("Use:  sift %s on | sift %s off" % (what, what)))
+            print(T.hint("Use:  sift %s on | sift %s off%s" % (what, what, " | sift xmp write" if what == "xmp" else "")))
             return
         if w:
             save_setting(key, (True if now else None) if what == "xmp" else (None if now else False))
@@ -14347,12 +14623,46 @@ class LabsMixin(object):
                     self.sift.auto = now
                 self.sift.bump()
         if what == "xmp":
-            print(".xmp sidecars are %s.%s" % ("on" if now else "off", " Each rating is also written to <photo name>.xmp"
-                                              " next to the photo (Lightroom, darktable, digiKam read it; *D = rejected)."
+            print(".xmp sidecars are %s.%s" % ("on" if now else "off", " From now on, each photo you rate also gets a"
+                                              " small file with the same name and .xmp at the end, next to it"
+                                              " (IMG_0001.CR3 -> IMG_0001.xmp). Lightroom, darktable and digiKam read"
+                                              " the stars from it; *D shows as rejected."
                                               if now else " Ratings stay only in dsize's review store."))
+            if now:
+                print(T.hint("  Photos rated before stay without one:  sift xmp write  adds them for this session."
+                             " Videos and music get none."))
         else:
             print("Auto-advance is %s: %s" % ("on" if now else "off", "after a rating the next item shows." if now else
                                               "you move on with the Right arrow yourself."))
+
+    def _sift_xmp_all(self):
+        """2.1.1: write sidecars for every rated photo of the session (also the ones rated before xmp was on)."""
+        s = self.sift if self.sift is not None else SiftSession.load()
+        if s is None:
+            print("No Darkroom session. Start one with  sift  in a folder of photos.")
+            return
+        st = review_store()
+        done, bad, seen = 0, [], set()
+        for it in s.items:
+            if it["kind"] not in ("image", "raw"):
+                continue
+            r = st.rating(it["show"])
+            if not r:
+                continue
+            for p in it["paths"]:
+                sc = xmp_path(p)
+                if sc in seen:
+                    continue
+                seen.add(sc)
+                _, why = xmp_write(p, r)
+                if why:
+                    bad.append(why)
+                else:
+                    done += 1
+        print("%s %d .xmp sidecar%s written next to the rated photos of this session (%s)." % (
+            T.mark("ok" if not bad else "warn"), done, "" if done == 1 else "s", s.desc))
+        for why in bad[:5]:
+            print(T.hint("  " + why))
 
     # --- sorting keepers and rejects (the usual move confirmations) ---
     def _sift_split(self, arg):
@@ -14427,7 +14737,11 @@ class LabsMixin(object):
             self.pick_desc = "Darkroom rejects (%s)" % s.desc
             before = set(x[0] for x in last_batches())
             self._collect(rej, {}, dest, "move", False, "", stamp, False)
-            new = [x[0] for x in last_batches() if x[0] not in before]
+            try:
+                origin = os.path.commonpath([os.path.dirname(r[3]) for r in rej])
+            except ValueError:
+                origin = ""
+            new = [x[0] + "\t" + origin for x in last_batches() if x[0] not in before]
             if new:
                 kept = [x for x in (load_settings().get("sift_rejects") or []) if isinstance(x, str)]
                 save_setting("sift_rejects", (kept + new)[-50:])
@@ -14435,20 +14749,54 @@ class LabsMixin(object):
                              " sift rejects perma   - each asks for the usual typed phrase."))
 
     def _sift_rejects(self, arg):
-        stamps = [x for x in (load_settings().get("sift_rejects") or []) if isinstance(x, str)]
-        rows, alive = [], []
-        for stp in stamps:
+        """2.1.1: the rejects of THIS folder and below - rated *D or *0 and still in place, and the ones a
+        sift split moved from here to a holding folder. bin / perma send them all on with the usual phrase."""
+        here = self.cur.path()
+
+        def under(p):
+            try:
+                return os.path.normcase(os.path.commonpath([os.path.abspath(p), here])) == os.path.normcase(here)
+            except ValueError:
+                return False
+        entries = [x for x in (load_settings().get("sift_rejects") or []) if isinstance(x, str)]
+        held, alive = [], []
+        for e in entries:
+            stp, _, origin = e.partition("\t")
             got = self._last_rows(stp)
-            if got:
-                rows.extend(got)
-                alive.append(stp)
-        if alive != stamps:
+            if not got:
+                continue
+            alive.append(e)
+            if origin and under(origin) or not origin and all(under(r[3]) for r in got[:1]):
+                held.extend(got)
+        if alive != entries:
             save_setting("sift_rejects", alive or None)
+        st = review_store()
+        st.load()
+        inplace, seen = [], set()
+        for e in list(st.items.values()):
+            if e.get("type") == "folder" or e.get("r") not in ("D", "0") or not under(e["path"]):
+                continue
+            for q in [e["path"], xmp_path(e["path"]), e["path"] + ".xmp"]:
+                k = os.path.normcase(q)
+                if k in seen:
+                    continue
+                try:
+                    stt = os.lstat(lp(q))
+                except OSError:
+                    continue
+                if stat.S_ISREG(stt.st_mode):
+                    seen.add(k)
+                    inplace.append(("file", stt.st_size, stt.st_mtime, q))
+        inplace.sort(key=lambda r: _natural(r[3]))
+        held = [r for r in held if os.path.normcase(r[3]) not in seen]
+        rows = inplace + held
         w = arg.strip().lower()
         if not rows:
-            print("No Darkroom rejects are waiting in a holding folder.")
+            print("No Darkroom rejects in %s or below: nothing rated *D or *0 here, and nothing waiting in a holding"
+                  " folder from here." % here)
+            print(T.hint("Reject with X (or 0) in  sift , then come back here."))
             return
-        self.remember("darkroom rejects", rows)
+        self.remember("darkroom rejects (%s)" % here, rows)
         if w in ("bin", "delete", "recycle"):
             if not IS_WIN:
                 print(T.hint("The Recycle Bin is only on Windows. Here:  sift rejects perma"))
@@ -14460,23 +14808,30 @@ class LabsMixin(object):
             print(T.hint("Use:  sift rejects | sift rejects bin | sift rejects perma"))
             return
         else:
-            print("%s  #   %s%-10s %-10s  %s%s" % (C["b"], self._rvh(), "Size", "Date", "Darkroom rejects (holding folder)",
-                                                 C["x"]))
-            for i, (t, sz, mt, p) in enumerate(rows[:self._cap(200)], 1):
-                print("%s  %s %s  %s" % (self._rn(i, p, 4), T.size(hs(sz or 0)), T.date(fd(mt, "-"), -10), p))
-            print("%s%s item%s, %s%s" % (C["b"], "{:,}".format(len(rows)), "" if len(rows) == 1 else "s",
-                                         hs(sum(r[1] or 0 for r in rows)), C["x"]))
+            i = 0
+            for title, part in (("Rejects still in place (rated *D or *0)", inplace),
+                                ("Rejects waiting in a holding folder (moved by sift split)", held)):
+                if not part:
+                    continue
+                print("%s  #   %s%-10s %-10s  %s%s" % (C["b"], self._rvh(), "Size", "Date", title, C["x"]))
+                for (t, sz, mt, p) in part:
+                    i += 1
+                    if i > self._cap(200):
+                        break
+                    print("%s  %s %s  %s" % (self._rn(i, p, 4), T.size(hs(sz or 0)), T.date(fd(mt, "-"), -10), p))
+            print("%s%s item%s, %s  (in %s and below)%s" % (C["b"], "{:,}".format(len(rows)), "" if len(rows) == 1 else "s",
+                                                          hs(sum(r[1] or 0 for r in rows)), here, C["x"]))
             print(T.hint("Next: sift rejects bin (Recycle Bin) | sift rejects perma (gone for good) | open 1 |"
-                         " move 3 D:\\Back (changed your mind)"))
+                         " rate 3 -  (not a reject after all)"))
             return
         if w:
-            for stp in alive:
-                left = self._last_rows(stp)
-                if not left:
+            for e in alive:
+                stp = e.partition("\t")[0]
+                if not self._last_rows(stp):
                     places = [p for b in last_batches() if b[0] == stp for p, _ in b[2]]
                     prune_holding(places)
-            stamps = [x for x in alive if self._last_rows(x)]
-            save_setting("sift_rejects", stamps or None)
+            left = [e for e in alive if self._last_rows(e.partition("\t")[0])]
+            save_setting("sift_rejects", left or None)
 
     # --- partner apps ---
     def _sift_apps(self, arg):
@@ -14519,12 +14874,21 @@ class LabsMixin(object):
             print("  %-9s %s" % (info["title"], state))
             print(T.c("meta", "            %s" % info["use"]))
         print(T.hint("mpv is the one Darkroom needs for video, music and HEIC; ExifTool and FFmpeg are optional."))
+        if any(not app_ready(n) for n in LAB_APPS):
+            print(T.c("warn", "  ! " + THIRD_PARTY_NOTE))
+            print(T.hint("  sift apps get <app>  says which download fits this PC."))
 
     def _sift_get(self, n):
         info = LAB_APPS[n]
+        prof = pc_profile()
         print("%s%s%s is free: %s." % (C["b"], info["title"], C["x"], info["use"]))
+        print(T.c("warn", "  ! " + THIRD_PARTY_NOTE))
+        print("  This PC: %s, %s processor%s." % (prof["os"], prof["arch"], ", AVX2" if prof["avx2"] else ""))
+        for line in app_advice(n, prof):
+            print("  " + line)
         print("  Official download page: %s" % info["page"])
-        print("  Or in a terminal (Windows):  winget install %s" % info["winget"])
+        if IS_WIN:
+            print("  Or in a terminal:  winget install %s" % info["winget"])
         print("  Portable dsize: unzip it into  %s" % os.path.join(app_dir(), "apps", n))
         print("  Then:  sift apps test %s   (dsize finds it and checks that it works with it)" % n)
         print(T.c("meta", "  dsize never downloads or installs anything itself."))
@@ -14594,20 +14958,24 @@ class LabsMixin(object):
                "upsampled": ("error", "UPSAMPLED"), "padded": ("warn", "PADDED"), "reencoded": ("error", "RE-ENCODED"),
                "unsure": ("warn", "UNSURE"), "error": ("warn", "ERROR")}
         print("%s  #   %s%-11s %-10s %s%s" % (C["b"], self._rvh(), "Verdict", "Format", "Path", C["x"]))
-        rows = []
+        rows, vd = [], verdicts_load()
         for i, r in enumerate(shown, 1):
             tok, word = tag.get(r["code"], ("warn", r["code"].upper()))
             fmt = "%s/%s" % (("%.1fk" % (r["sr"] / 1000.0)).replace(".0k", "k"), r.get("bits", "?")) if r.get("sr") else "-"
             print("%s  %s %-10s %s" % (self._rn(i, r["path"], 4), T.c(tok, "%-11s" % word), fmt, r["path"]))
             print(T.c("meta", "        %s" % r["words"]))
+            mine = verdict_get(r["path"], vd)
+            if mine:
+                print(T.c("ok" if mine["v"] == "lossless" else "error",
+                          "        Your verdict (%s, from the spectrum): %s" % (mine["at"][:10], mine["v"].upper())))
             rows.append(("file", r["size"], r["mtime"], r["path"]))
         c = collections.Counter(r["code"] for r in results)
         print("%s%d checked%s: %s%s" % (C["b"], len(results), " (%d shown)" % len(shown) if suspect else "",
                                          ", ".join("%d %s" % (n, tag.get(k, ("", k))[1].lower()) for k, n in c.most_common()),
                                          C["x"]))
         self.remember("sift trueflac %s" % got[1], rows)
-        print(T.hint("Next: sift spectrum <#> (see it) | rate 3 d | mem add 2 | move 1-3 D:\\Check   (a strong hint,"
-                     " not proof)"))
+        print(T.hint("Next: sift spec <#> (see it and give your own verdict) | rate 3 d | mem add 2 | move 1-3 D:\\Check"
+                     "   (a strong hint, not proof)"))
 
     @staticmethod
     def _tf_bitrate(res, p, ff):
@@ -14637,8 +15005,12 @@ class LabsMixin(object):
     def _sift_spectrum(self, arg):
         t = arg.strip()
         if not t:
-            print(T.hint("Use:  sift spectrum <#|path>   (a number from the sift trueflac list, or a file)"))
+            print(T.hint("Use:  sift spec <#|path> [lossless|lossy]   (a number from the sift trueflac list, or a file)"))
             return
+        words = t.split()
+        given = VERDICT_WORDS.get(words[-1].lower()) if len(words) > 1 else None
+        if given:
+            t = " ".join(words[:-1])
         if self.SEL_RE.match(t) and not os.path.exists(t):
             rows = self._pick(t.split()[0].split(",")[0], "sift spectrum")
             if not rows:
@@ -14649,6 +15021,8 @@ class LabsMixin(object):
         if not os.path.isfile(lp(p)):
             print("%s is not a file." % p)
             return
+        if given:                                       # sift spec 3 lossy: just record your verdict
+            return self._spec_verdict(p, given, None)
         ff = app_ready("ffmpeg")
         use_ff = ff if (ff and os.path.splitext(p)[1].lower() not in TF_BUILTIN) else None
         if not use_ff and os.path.splitext(p)[1].lower() not in TF_BUILTIN:
@@ -14671,35 +15045,73 @@ class LabsMixin(object):
         print(res["words"])
         why = open_report(out)
         print("Spectrum page: %s%s" % (out, "" if not why else "  (%s)" % why))
+        mine = verdict_get(p)
+        if mine:
+            print(T.hint("  Your verdict so far: %s (%s)" % (mine["v"].upper(), mine["at"][:10])))
+        try:
+            ans = input("After looking at it, your verdict?  L = lossless   Y = lossy / low quality   "
+                        "Enter = skip: ").strip().lower()
+        except EOFError:
+            ans = ""
+        v = VERDICT_WORDS.get(ans)
+        if v:
+            self._spec_verdict(p, v, res.get("code"))
+        else:
+            print(T.hint("  No verdict recorded. Later:  sift spec <#> lossless | lossy | clear"))
+
+    def _spec_verdict(self, p, v, auto):
+        try:
+            ok = verdict_set(p, v, auto)
+        except OSError as ex:
+            print("%s Could not record it: %s" % (T.mark("error"), ex))
+            return
+        if not ok:
+            print("%s Could not save the verdict in %s." % (T.mark("error"), verdict_file()))
+        elif v == "-":
+            print("%s Verdict taken off: %s" % (T.mark("ok"), os.path.basename(p)))
+        else:
+            print("%s Recorded: %s is %s (your verdict). sift trueflac shows it beside dsize's own." % (
+                T.mark("ok"), os.path.basename(p), v.upper()))
+            if v == "lossy":
+                print(T.hint("  To sort it out later:  rate <#> d  then  review *D  or  move ..."))
 
 
-SIFT_HELP = r"""sift [here|#s|mem|path] [photos|videos|music|all] [unrated] [old|new|name] [in mpv|in browser] [top]
+SIFT_HELP = r"""sift [here|#s|mem|path] [photos|videos|audio|all] [unrated] [old|new|name] [in mpv|in browser] [top]
                  Darkroom (Labs, experimental): step through the media there and rate each with one key.
                  Photos (JPEG, PNG, WebP ... and RAW: CR2 CR3 NEF ARW DNG RAF RW2 ORF PEF ...) show in a private page
                  in your browser (only this PC can open it). RAW files show the full-size JPEG the camera stored in them.
                  RAW + JPEG with the same name are one item: rated and moved together.
-                 Video, music and HEIC go to mpv when it is paired (you rate inside its window); MP4/MP3/FLAC also
+                 Video, audio and HEIC go to mpv when it is paired (you rate inside its window); MP4/MP3/FLAC also
                  play in the page. Default: everything in this folder and below, oldest first.
+   page          buttons for everything (Prev, Next, 1-5, 0, Keep, Reject, Clear, Undo, Zoom, Pause) and the
+                 screen reader hears the name and rating; Keyboard keys on/off when keys clash (remembered)
    keys          Right/Left move | 1-5 rate | 0 worst | K keep (*K) | X or Del reject (*D) | - take off | U undo
-                 Shift+Right next unrated | Z zoom 100% | Space play/pause | A auto-advance | ? keys | Esc pause
+                 Shift+Right next unrated | Z zoom 100% | Space play/pause | J/L back/forward 10 s (mpv: also
+                 Up/Down; Shift+Up/Down 60 s) | A auto-advance | ? keys | Esc pause | q closes mpv
                  Ratings go into review (rate / review / delete review *D ...): rating never changes a file.
 sift status      how far, how many of each rating          sift stop   close the viewer (the session is kept)
 sift resume      open the saved session where it stopped   sift next | prev | unrated | undo | rate <0-5|k|x|->
 sift split <keepers folder> [rejects <folder>] [min 3]
                  keepers (*K, *1-*5 or *min and up) move to that folder; rejects (*D, *0) to a holding folder
                  (<drive>\_dsize_moved\darkroom-rejects-<time>) - each with the usual typed MOVE phrase. Unrated stay.
-sift rejects     the rejects waiting in holding folders | sift rejects bin (typed DELETE) | sift rejects perma
+sift rejects     the rejects of this folder and below: rated *D / *0 and still in place, and the ones sift split
+                 moved from here to a holding folder | sift rejects bin (typed DELETE) | sift rejects perma
 sift trueflac [here|#s|path] [suspect]
                  is it really lossless? Looks for the shelf lossy files leave in the spectrum: LOSSLESS, LOSSY?
                  (with the MP3 bitrate it looks like), UPSAMPLED (fake hi-res), PADDED (24-bit holding 16), UNSURE.
                  FLAC and WAV are read by dsize itself; with FFmpeg paired also ALAC, APE, WavPack, MP3, AAC, Ogg
                  (MP3/AAC: RE-ENCODED when the sound stops lower than its bitrate should allow). A strong hint, not proof.
-sift spectrum <#|path>   the spectrogram and average spectrum as a page, with the shelf marked
-sift apps        helper apps: mpv (video, music, HEIC), ExifTool (more RAW previews), FFmpeg (more audio formats)
-                 sift apps test [app] | sift apps get <app> (opens its official page) | sift apps set <app> <path>
-sift xmp on|off  also write the rating to <photo>.xmp for Lightroom, darktable, digiKam (off by default)
+sift spec <#|path>   (also: sift spectrum) the spectrogram and average spectrum as a page, with the shelf
+                 marked; then dsize asks for your own verdict (L lossless / Y lossy), kept and shown in trueflac.
+                 sift spec <#> lossless | lossy | clear   records or takes off your verdict without the page
+sift apps        helper apps: mpv (video, audio, HEIC), ExifTool (more RAW previews), FFmpeg (more audio formats)
+                 sift apps test [app] | sift apps set <app> <path>
+                 sift apps get <app>   which download fits this PC (Windows version, x64 / ARM64), the official
+                 page and the WinGet line. dsize never downloads anything; check the source yourself.
+sift xmp on|off  also write each new rating to <photo name>.xmp next to the photo (IMG_0001.CR3 -> IMG_0001.xmp)
+                 for Lightroom, darktable, digiKam (off by default) | sift xmp write  for photos rated before
 sift auto on|off show the next item after each rating (on by default)
-labs off darkroom   switch Darkroom off again (ratings stay)"""
+labs off darkroom   switch Darkroom off again (ratings, the saved session and your verdicts stay for later)"""
 
 
 class Browser(TidyMixin, LabsMixin, cmd.Cmd):
@@ -24278,11 +24690,11 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
               % (", Tab completes commands, folders and drives" if T.tab else ""))
         if labs_on("darkroom"):            # 2.1: shown only after the user switched this Labs feature on
             builtins.print(T.c("meta", "-- Labs (experimental, switched on by you: labs) --"))
-            print("%sDarkroom%s  sift [here|#s|mem|path] [photos|videos|music] [unrated] [in mpv] (rate with one key) |"
+            print("%sDarkroom%s  sift [here|#s|mem|path] [photos|videos|audio] [unrated] [in mpv] (rate with one key) |"
                   " sift status | sift stop | sift resume" % (C["b"], C["x"]))
             print("          sift split <keepers folder> [rejects <folder>] [min 3] | sift rejects [bin|perma]"
                   " | sift xmp on|off | sift auto on|off")
-            print("          sift trueflac [here|#s] [suspect] (really lossless?) | sift spectrum <#> | sift apps"
+            print("          sift trueflac [here|#s] [suspect] (really lossless?) | sift spec <#> | sift apps"
                   " (mpv, ExifTool, FFmpeg)   (help sift)")
         print("Other names: big = offenders | colors = colours | ren, renames = rename | whouse, whousing = whouses"
               " | exit, q = quit | welcome (the first-run welcome again)")
