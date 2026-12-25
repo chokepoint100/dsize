@@ -4,6 +4,33 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.1.1] - 2026-12-25
+
+The first Windows test of 2.1 (Darkroom) was mostly OK. This release fixes the four X items and takes in the tester's notes. 2.1 itself was never released, so 2.1.1 is the first Darkroom release.
+
+### Added
+- **Clickable buttons on the Darkroom page**: Prev, Next, Next unrated, 1-5, 0, Keep, Reject, Clear, Undo, Zoom 100%, Auto-advance, Open in mpv, Help and Pause. The keys still work, but they can clash with the browser, an extension or a screen reader's own single-letter keys (in the test, K did nothing and X closed the tab). **Keyboard keys: on/off** switches them off; dsize remembers the choice (`sift_keys`). The buttons always work.
+- **Screen reader announcements** on the page: after each move or rating it says the name, "3 of 20" and the rating (for example "4 stars saved. IMG_0002.JPG, 3 of 20, not rated").
+- **J / L** go back / forward 10 seconds in a video or song, in mpv and on the page. In mpv, Up/Down still do 10 s and Shift+Up/Down 60 s. Ctrl+Left/Right do 10 s too. The keys show in mpv's first message and in `?`.
+- **Your own verdict from the spectrum**: after `sift spec <#>` opens the spectrogram, dsize asks "L lossless / Y lossy" and records your answer (`audio-verdicts.json` in the Darkroom data folder). `sift trueflac` shows it under dsize's own verdict. `sift spec <#> lossless|lossy|clear` records it without the page. A verdict lapses when the file changes.
+- **`sift spec`**, a short form of `sift spectrum`.
+- **Download advice for helper apps**: `sift apps get <app>` now says which download fits this PC (Windows version, x64 / ARM64 / x86, AVX2 for mpv's -v3 build; for ExifTool the Windows executable zip or Oliver Betz's installer; for FFmpeg the right Windows build) and recommends WinGet when it is there. It starts with a warning-coloured note: dsize has no control over other people's downloads, so check the source and download only from the original developer. `sift apps` repeats the note while any helper app is missing.
+- **`sift xmp write`** writes sidecars for photos rated before `sift xmp on`.
+
+### Changed
+- **`sift rejects`** now covers the folder you are in and everything below it. It lists files rated *D or *0 that are still in place, as well as the files `sift split` moved from here to a holding folder. `sift rejects bin` and `sift rejects perma` act on that list with the usual typed phrase, so rejects can go straight to the Recycle Bin without a split. In the test, rejects that had not been split showed "No Darkroom rejects are waiting".
+- **`sift music` is now `sift audio`.** `music` still works.
+- **`sift stop` puts a curtain over the page** ("Darkroom was closed in dsize ... sift resume opens a fresh one"), because a page opened by Windows can't be closed by the program. Pausing on the page and dsize ending do the same.
+- **`sift xmp on`** explains the sidecar name (IMG_0001.CR3 -> IMG_0001.xmp) and that only new ratings get one. The page message, `sift <rating>` at the prompt and `sift status` say which sidecar was written and how many.
+- **Labs off, then on again**: the saved session is kept, and switching Darkroom on says where you were ("item 12 of 80, 11 rated"), so `sift resume` carries on. Files that moved since are left out.
+
+### Fixed
+- **Closing mpv with q (or its X button) now tells dsize at once.** "mpv was closed at 5 of 12 (4 rated). Darkroom closed." appears at the prompt. Before, the note waited for the next command, and on Windows the control pipe may not report the close at all; dsize now also watches the mpv process itself.
+- The mpv key help showed "100%%".
+
+### Tested
+- 8 new tests (page buttons, keys switch, curtain flag, sidecar feedback, `sift xmp write`, rejects of this folder before a split, spectrum verdicts, `sift audio`, download advice for x64 / ARM64 / no AVX2, labs off and on, background news waiting for the prompt) and the mpv test now closes mpv with q. The page was checked in Chrome: buttons rate and move, the screen-reader text, the curtain after `sift stop`. Full suite: 414 passed, 5 skipped (Python 3.13), and all tests OK on Python 3.9. Windows retest: windows-retest-2.1.1.md.
+
 ## [2.1] - 2026-12-20
 
 Darkroom, the first **Labs** feature. Labs features are experimental and opt-in: they are off until you switch them on yourself, so they can be tried out before they become normal features. Nothing about them is secret: the code says so where they start, `docs/labs.md` describes them, and once a Labs feature is on, `help` and `help adv` list its commands.
@@ -1447,7 +1474,7 @@ A safety and testing release with no new search features, from the 2026-11-29 re
 - Initial version: a read-only, single-file, stdlib-only TreeSize-style disk auditor with an interactive browser: `ls`, `cd`, `up`, `tree`, `top`, `old`, `find`, `ext`, `age`, `hogs`, `info`, `print`, `export` and `open`.
 - Written and tested in a Linux sandbox. It had not been run on Windows.
 
-[Unreleased]: ../../compare/v2.1...HEAD
+[Unreleased]: ../../compare/v2.1.1...HEAD
 [1.8]: ../../compare/v1.7...v1.8
 [1.7]: ../../compare/v1.6...v1.7
 [1.6]: ../../compare/v1.5...v1.6

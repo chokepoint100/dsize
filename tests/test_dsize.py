@@ -6003,7 +6003,9 @@ class TestLabsDarkroom(Base):
             self.assertEqual(len(r.read()), 10)
         with urllib.request.urlopen(url, timeout=10) as r:
             page = r.read().decode()
-        self.assertIn("Darkroom keys", page)
+        self.assertIn('data-r="K"', page)                     # 2.1.1: clickable buttons
+        self.assertIn("Keyboard keys", page)
+        self.assertIn('aria-live="polite"', page)
         self.assertIn("X-Dsize", page)
         out = self.run_cmd(b, "sift status")
         self.assertIn("*4", out)
@@ -6218,5 +6220,170 @@ class TestLabsDarkroom(Base):
             self.assertTrue(key("u", lambda: s.rating(p) is None))
             q = s.pos
             self.assertTrue(key("x", lambda: s.rating(q) == "D"))
+            self.assertTrue(key("j", lambda: True))                          # 2.1.1: seek keys are bound
+            self.assertTrue(key("q", lambda: any("Darkroom closed" in n for n in s.notes)))   # closing mpv tells dsize
             c.close()
-            self.run_cmd(b, "sift stop")
+            out = self.run_cmd(b, "sift status")
+            self.assertIn("mpv was closed at", out)
+            self.assertIn("saved (sift resume)", out)
+
+    # --- 2.1.1 (Windows test notes) ---
+    def test_page_keys_switch_and_curtain(self):
+        import json as _j
+        import urllib.request
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift photos name")
+        s = b.sift
+        url = s.url
+        tok = url.rstrip("/").rsplit("/", 1)[1]
+
+        def post(path, body):
+            req = urllib.request.Request(url + path, data=_j.dumps(body).encode(), method="POST",
+                                         headers={"X-Dsize": tok, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return _j.loads(r.read().decode())
+        self.assertTrue(s.state()["keys"])
+        self.assertEqual(post("keys", {"on": False}), {"keys": False})
+        self.assertIs(dsize.load_settings().get("sift_keys"), False)
+        self.assertFalse(s.state()["keys"])
+        post("keys", {"on": True})
+        self.assertIsNone(dsize.load_settings().get("sift_keys"))
+        with urllib.request.urlopen(url + "ping", timeout=10) as r:
+            self.assertFalse(_j.loads(r.read().decode())["closed"])
+        self.run_cmd(b, "sift xmp on")
+        ans = post("rate", {"i": 0, "r": "4"})
+        self.assertTrue(ans["xmp"].endswith(".xmp"))                           # the page says which sidecar
+        self.assertIn("1 written this session", self.run_cmd(b, "sift status"))
+        out = self.run_cmd(b, "sift stop")
+        self.assertIn("Darkroom closed", out)
+        self.assertTrue(s.closed)
+
+    def test_xmp_write_for_photos_rated_before(self):
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift photos name")
+        names = [os.path.basename(it["show"]) for it in b.sift.items]
+        b.sift.rate(names.index("IMG_2.jpg"), "3")
+        self.assertFalse(os.path.exists(os.path.join(self.pics, "IMG_2.xmp")))
+        out = self.run_cmd(b, "sift xmp on")
+        self.assertIn("IMG_0001.CR3 -> IMG_0001.xmp", out)
+        self.assertIn("sift xmp write", out)
+        out = self.run_cmd(b, "sift xmp write")
+        self.assertIn("1 .xmp sidecar written", out)
+        with open(os.path.join(self.pics, "IMG_2.xmp"), encoding="utf-8") as f:
+            self.assertIn('xmp:Rating="3"', f.read())
+
+    def test_rejects_of_this_folder_before_split(self):
+        b = self.on()
+        other = os.path.join(self.root, "other")
+        os.makedirs(other)
+        shutil.copy(os.path.join(self.pics, "IMG_2.jpg"), os.path.join(other, "o.jpg"))
+        b.sift = None
+        st = dsize.review_store()
+        dsize.review_put_file(st, os.path.join(self.pics, "IMG_2.jpg"), "D")
+        dsize.review_put_file(st, os.path.join(self.pics, "clip.mp4"), "0")
+        dsize.review_put_file(st, os.path.join(self.pics, "IMG_1.JPG"), "5")
+        dsize.review_put_file(st, os.path.join(other, "o.jpg"), "D")
+        st.save()
+        self.run_cmd(b, "cd pics")
+        out = self.run_cmd(b, "sift rejects")
+        self.assertIn("still in place", out)
+        self.assertEqual(sorted(os.path.basename(r[3]) for r in b.last_rows[1]), ["IMG_2.jpg", "clip.mp4"])
+        self.assertNotIn("o.jpg", out)                                         # only this folder and below
+        out = self.run_cmd(b, "sift rejects perma", "PERMANENTLY DELETE 2")
+        self.assertFalse(os.path.exists(os.path.join(self.pics, "IMG_2.jpg")))
+        self.assertTrue(os.path.exists(os.path.join(self.pics, "IMG_1.JPG")))
+        self.assertTrue(os.path.exists(os.path.join(other, "o.jpg")))
+        self.run_cmd(b, "cd ..")
+        self.run_cmd(b, "cd other")
+        self.assertIn("o.jpg", self.run_cmd(b, "sift rejects"))               # its own reject shows there
+        self.run_cmd(b, "cd ..")
+        self.run_cmd(b, "cd pics")
+        self.assertIn("No Darkroom rejects in", self.run_cmd(b, "sift rejects"))
+
+    def test_spec_verdict_recorded_and_shown(self):
+        b = self.on()
+        music = os.path.join(self.root, "music")
+        os.makedirs(music)
+        shutil.copy(os.path.join(DARK, "from-mp3.flac"), music)
+        f = os.path.join(music, "from-mp3.flac")
+        with mock.patch.object(dsize, "app_ready", lambda n, quiet=True: None):
+            self.run_cmd(b, "cd music")
+            self.run_cmd(b, "sift trueflac")
+            out = self.run_cmd(b, "sift spec 1", "y")                          # short form + your verdict
+            self.assertIn("Spectrum page:", out)
+            self.assertIn("Recorded: from-mp3.flac is LOSSY", out)
+            self.assertEqual(dsize.verdict_get(f)["v"], "lossy")
+            out = self.run_cmd(b, "sift trueflac")
+            self.assertIn("Your verdict", out)
+            out = self.run_cmd(b, "sift spec 1 lossless")
+            self.assertEqual(dsize.verdict_get(f)["v"], "lossless")
+            self.run_cmd(b, "sift spec 1 clear")
+            self.assertIsNone(dsize.verdict_get(f))
+            self.run_cmd(b, "sift spec 1 lossy")
+            with open(f, "ab") as fh:                                          # the file changed: the verdict lapses
+                fh.write(b"x")
+            os.utime(f, (1000000000, 1000000000))
+            self.assertIsNone(dsize.verdict_get(f))
+
+    def test_audio_word_and_help(self):
+        b = self.on()
+        music = os.path.join(self.root, "music")
+        os.makedirs(music)
+        shutil.copy(os.path.join(DARK, "lossless.flac"), music)
+        self.run_cmd(b, "cd music")
+        out = self.run_cmd(b, "sift audio")
+        self.assertIn("Darkroom open", out)
+        self.run_cmd(b, "sift stop")
+        h = self.run_cmd(b, "help sift")
+        self.assertIn("photos|videos|audio", h)
+        self.assertIn("sift spec", h)
+
+    def test_download_advice_and_note(self):
+        b = self.on()
+        prof = {"os": "Windows 11 (build 22631)", "arch": "x64", "avx2": True, "winget": True}
+        txt = "\n".join(dsize.app_advice("mpv", prof))
+        self.assertIn("mpv-x86_64-v3", txt)
+        self.assertIn("winget install shinchiro.mpv", txt)
+        self.assertIn("mpv-x86_64-<date>", "\n".join(dsize.app_advice("mpv", dict(prof, avx2=False))))
+        self.assertIn("mpv-aarch64", "\n".join(dsize.app_advice("mpv", dict(prof, arch="ARM64"))))
+        self.assertIn("_64.zip", "\n".join(dsize.app_advice("exiftool", prof)))
+        self.assertIn("oliverbetz.de", "\n".join(dsize.app_advice("exiftool", prof)))
+        self.assertIn("winarm64", "\n".join(dsize.app_advice("ffmpeg", dict(prof, arch="ARM64", winget=False))))
+        p = dsize.pc_profile()
+        self.assertIn(p["arch"], ("x64", "ARM64", "x86"))
+        with mock.patch.object(dsize, "pc_profile", lambda: prof):
+            out = self.run_cmd(b, "sift apps get exiftool", "n")
+        self.assertIn("no control over", out)
+        self.assertIn("original developer", out)
+        self.assertIn("This PC: Windows 11", out)
+        with mock.patch.object(dsize, "app_ready", lambda n, quiet=True: None):
+            self.assertIn("no control over", self.run_cmd(b, "sift apps"))
+
+    def test_labs_off_and_on_again_keeps_the_session(self):
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift photos name")
+        b.sift.rate(0, "4")
+        self.run_cmd(b, "sift next")
+        self.run_cmd(b, "labs off darkroom")
+        self.assertIsNone(b.sift)
+        out = self.run_cmd(b, "labs on darkroom", "ENABLE DARKROOM")
+        self.assertIn("Your last session is still saved", out)
+        self.assertIn("item 2 of", out)
+        out = self.run_cmd(b, "sift resume")
+        self.assertIn("Darkroom open", out)
+        self.assertEqual(b.sift.pos, 1)
+        self.assertEqual(b.sift.rating(0), "4")
+        self.run_cmd(b, "sift stop")
+
+    def test_announce_waits_while_a_command_runs(self):
+        b = self.on()
+        b._labs_busy = True
+        self.assertFalse(b._labs_announce("x"))
+        b._labs_busy = False
+        with mock.patch.object(dsize, "interactive", lambda: True), \
+                mock.patch.object(sys, "__stdout__", io.StringIO()) as fake:
+            self.assertTrue(b._labs_announce("mpv was closed"))
+            self.assertIn("Darkroom: mpv was closed", fake.getvalue())
