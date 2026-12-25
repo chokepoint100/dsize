@@ -83,6 +83,8 @@ LOOK AND FEEL
     plain on | plain off       plain text, no colour (good for screen readers)
     glyphs ascii | unicode     Dee as (o_o) or with round eyes
     colours                    every colour dsize uses, and how to change them
+    zebra on | light | off     faint shading on every other row of a list
+    apps                       optional helper apps (7-Zip for .7z / .rar)
     theme                      what this window supports
   Options after dsize, or kept for double-clicks with
     setx DSIZE_OPTIONS "--no-splash"

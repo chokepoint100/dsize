@@ -5840,6 +5840,141 @@ def _cr3(jpeg):
     return head + build(off) + box(b"mdat", jpeg)
 
 
+class TestZip(Base):
+    """2.1.2: zip (plain .zip built in, .7z through 7-Zip) and 7-Zip in unzip."""
+    NO_BIN = True
+
+    def setUp(self):
+        Base.setUp(self)
+        self.trip = os.path.join(self.root, "Trip")
+        os.makedirs(os.path.join(self.trip, "sub"))
+        os.makedirs(os.path.join(self.trip, "empty"))
+        write(os.path.join(self.trip, "a.txt"), text="hello")
+        write(os.path.join(self.trip, "sub", "b.jpg"), 3000)
+        write(os.path.join(self.root, "one.txt"), text="single")
+
+    def names(self, zp):
+        import zipfile
+        with zipfile.ZipFile(zp) as zf:
+            return sorted(zf.namelist())
+
+    def test_zip_folder_checked_then_originals_can_go(self):
+        b = self.browser()
+        out = self.run_cmd(b, "zip %s" % self.trip, "y", "PERMANENTLY DELETE 1")
+        zp = os.path.join(self.root, "Trip.zip")
+        self.assertIn("checked", out)
+        self.assertEqual(self.names(zp), ["Trip/a.txt", "Trip/empty/", "Trip/sub/b.jpg"])
+        self.assertFalse(os.path.exists(self.trip))                        # gone only after the check + phrase
+        self.assertFalse([n for n in os.listdir(self.root) if ".dsize-partial-" in n])
+        self.run_cmd(b, "unzip", "PERMANENTLY DELETE 1")                    # and back again
+        with open(os.path.join(self.trip, "a.txt")) as f:
+            self.assertEqual(f.read(), "hello")
+
+    def test_zip_keeps_originals_unless_the_phrase_and_never_overwrites(self):
+        b = self.browser()
+        write(os.path.join(self.root, "Trip.zip"), text="someone else's")
+        out = self.run_cmd(b, "zip %s" % self.trip, "y", "no")
+        self.assertIn("Trip (2).zip", out)
+        self.assertTrue(os.path.isdir(self.trip))
+        with open(os.path.join(self.root, "Trip.zip")) as f:
+            self.assertEqual(f.read(), "someone else's")
+        out = self.run_cmd(b, "zip %s" % os.path.join(self.root, "one.txt"), "n")
+        self.assertIn("Nothing was made", out)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "one.zip")))
+
+    def test_zip_several_to_a_named_file_and_refuse_inside(self):
+        b = self.browser()
+        self.run_cmd(b, "cd Trip")
+        out = self.run_cmd(b, "zip here to %s" % os.path.join(self.trip, "sub", "x.zip"), "y")
+        self.assertIn("Refusing", out)
+        out_zip = os.path.join(self.tmp, "out.zip")
+        self.run_cmd(b, "cd ..")
+        self.run_cmd(b, "zip %s to %s" % (self.trip, out_zip), "y", "no")
+        self.assertIn("Trip/a.txt", self.names(out_zip))
+
+    def test_zip_check_catches_a_bad_archive(self):
+        import zipfile
+        b = self.browser()
+        real = zipfile.ZipFile.testzip
+        with mock.patch.object(zipfile.ZipFile, "testzip", lambda zf: "Trip/a.txt"):
+            out = self.run_cmd(b, "zip %s" % self.trip, "y")
+        self.assertIn("Not made", out)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Trip.zip")))
+        self.assertFalse([n for n in os.listdir(self.root) if ".dsize-partial-" in n])
+        self.assertTrue(os.path.isdir(self.trip))
+        self.assertIsNotNone(real)
+
+    @unittest.skipUnless(shutil.which("7z") and not dsize.IS_WIN, "needs 7-Zip")
+    def test_7z_with_7zip_paired(self):
+        b = self.browser()
+        out = self.run_cmd(b, "zip %s 7z" % self.trip, "y")
+        self.assertIn("not paired", out)
+        with mock.patch.object(dsize, "app_candidates", lambda n: [(shutil.which("7z"), "PATH")] if n == "7zip"
+                               else []):
+            out = self.run_cmd(b, "apps test 7zip")
+        self.assertIn("7-Zip", out)
+        self.assertIn("paired", out)
+        out = self.run_cmd(b, "zip %s 7z" % self.trip, "y", "PERMANENTLY DELETE 1")
+        p7 = os.path.join(self.root, "Trip.7z")
+        self.assertTrue(os.path.isfile(p7))
+        self.assertFalse(os.path.exists(self.trip))
+        names = [n for n, sz, d, e in dsize.archive_list_7z(shutil.which("7z"), p7) if not d]
+        self.assertEqual(sorted(names), ["Trip/a.txt", "Trip/sub/b.jpg"])
+        out = self.run_cmd(b, "unzip", "PERMANENTLY DELETE 1")
+        self.assertIn("Trip.7z", out)
+        with open(os.path.join(self.trip, "a.txt")) as f:                  # not Trip\Trip\a.txt
+            self.assertEqual(f.read(), "hello")
+        self.assertFalse(os.path.exists(p7))
+
+    def test_apps_lists_7zip_without_labs(self):
+        b = self.browser()
+        with mock.patch.object(dsize, "app_ready", lambda n, quiet=True: None):
+            out = self.run_cmd(b, "apps")
+        self.assertIn("7-Zip", out)
+        self.assertNotIn("mpv", out)                                         # Darkroom's apps only when it is on
+        self.assertIn("no control over", out)
+        prof = {"os": "Windows 11 (build 22631)", "arch": "ARM64", "avx2": None, "winget": True}
+        self.assertIn("arm64.exe", "\n".join(dsize.app_advice("7zip", prof)))
+        self.assertIn("winget install 7zip.7zip", "\n".join(dsize.app_advice("7zip", prof)))
+
+
+class TestZebra(Base):
+    def test_every_second_row_shaded_only_with_colour(self):
+        old = (dsize.T.color, dsize.T.plain, dsize.T.zebra_mode)
+        try:
+            dsize.T.color, dsize.T.plain, dsize.T.zebra_mode = "true", False, "on"
+            buf = io.StringIO()
+            cap = dsize._Capture(buf)
+            cap.write("%s  first\n" % dsize.T.num(1))
+            row = "%s  second %s" % (dsize.T.num(2), dsize.T.c("value", "1 MB"))
+            cap.write(row)
+            cap.write("\n")
+            lines = buf.getvalue().splitlines()
+            self.assertNotIn("\033[48;", lines[0])
+            self.assertTrue(lines[1].startswith("\033[48;2;30;33;40m"))
+            self.assertEqual(lines[1].count("\033[48;2;30;33;40m"), 3)      # kept after each colour reset
+            self.assertTrue(lines[1].endswith("\033[K\033[0m"))
+            dsize.T.zebra_mode = "off"
+            buf2 = io.StringIO()
+            dsize._Capture(buf2).write("%s  x\n" % dsize.T.num(4))
+            self.assertNotIn("\033[48;", buf2.getvalue())
+            dsize.T.zebra_mode, dsize.T.color = "on", "none"
+            self.assertEqual(dsize.T.shade_code(), "")
+        finally:
+            dsize.T.color, dsize.T.plain, dsize.T.zebra_mode = old
+            dsize.T.shade_pending = None
+
+    def test_zebra_command_remembers(self):
+        b = self.browser()
+        out = self.run_cmd(b, "zebra light")
+        self.assertEqual(dsize.load_settings().get("zebra"), "light")
+        self.run_cmd(b, "zebra on")
+        self.assertIsNone(dsize.load_settings().get("zebra"))
+        self.assertIn("Use:", self.run_cmd(b, "zebra purple"))
+        self.assertTrue(out)
+        dsize.T.zebra_mode = None
+
+
 class TestLabsDarkroom(Base):
     NO_BIN = True
 
