@@ -4,6 +4,27 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.1.2] - 2026-12-25
+
+The Windows retest of 2.1.1 was mostly OK. This release takes in the retest notes and adds two requested features: `zip` and faint row shading.
+
+### Added
+- **`zip <#s|here|path> [to <file or folder>] [7z]`** makes one archive from picked files and folders (plain .zip by default, built in, nothing to install). Before it is given its name, the archive is checked: every file is there with the right size and CRC, and nothing changed while it was written. Only then does dsize offer to delete the originals, with the usual list and typed phrase (Recycle Bin by default). It never overwrites: an existing Trip.zip makes Trip (2).zip. Photos, videos and other compressed files are stored, not squeezed again. It refuses to write the archive inside a folder it zips, and stops before the disk would fill.
+- **7-Zip as an optional helper app**, for `.7z` and `.rar`: `zip <#s> 7z` makes a .7z, and `unzip` opens .7z and .rar files the same safe way as .zip (temporary folder, size check against 7-Zip's own list, password-protected or unsafe paths refused). Plain .zip never needs it.
+- **`apps`** (outside Labs) lists, pairs and tests helper apps (`apps test 7zip`, `apps get 7zip`). The download step shows the same warning-coloured note as Darkroom's apps (dsize has no control over other people's downloads; use the original developer's site) and which installer fits this PC (x64 / ARM64 / x86, WinGet `7zip.7zip`).
+- **Row shading**: every other row of a numbered list gets a very faint background so the number lines up with its name. `zebra on` (default, dark windows), `zebra light` (for a light background) or `zebra off`; the choice is remembered. It is off with `--plain`, with colours off and in 16-colour consoles.
+
+### Changed
+- **`sift trueflac`**: a file you judged yourself in `sift spec` now shows **LOSSLESS\*** or **LOSSY\*** instead of UNSURE. The explanation stays (without the "Unsure" words), with a line "Your verdict (date, from the spectrum)" and what dsize said on its own.
+- **dsize's Keys lines list every mpv control** when Darkroom opens in mpv: next/previous, ratings, keep/reject/clear/undo, next unrated, J/L and Up/Down seek, Shift+Up/Down, Space, volume (/ and *), M mute, F full screen, Z zoom, ? help, Esc and q. mpv also gets M, F, Space and the volume keys bound the same way.
+- **`sift stop` closes the page tab** (as in the test). The covering notice is only a fallback when a browser won't let a page close itself; the message says so.
+- **Darkroom sessions are kept per folder.** `sift status`, `sift resume` and bare `sift` use the session of the folder you are in (or the nearest one above it). When there is none, `sift status` shows the last one and says so. `sift status` shows the sidecar count again ("N .xmp written this session, last IMG_0001.xmp").
+- **`sift rejects`** says it includes files rated *D or *0 with `rate` (not only in Darkroom). Rated folders are not listed.
+
+### Tested
+- 427 tests (Linux, Python 3.13 and 3.9), 5 skipped. New: zip round trip and delete offer, no overwrite, refuse inside, failed check leaves nothing, 7-Zip zip/unzip (with 7-Zip 23.01), apps without Labs, shading codes and settings.
+- By hand: zip and unzip of folders with a photo, a .7z made and opened with 7-Zip, shading in a 24-bit terminal, trueflac with a saved verdict, mpv Keys lines.
+
 ## [2.1.1] - 2026-12-25
 
 The first Windows test of 2.1 (Darkroom) was mostly OK. This release fixes the four X items and takes in the tester's notes. 2.1 itself was never released, so 2.1.1 is the first Darkroom release.
@@ -1474,7 +1495,8 @@ A safety and testing release with no new search features, from the 2026-11-29 re
 - Initial version: a read-only, single-file, stdlib-only TreeSize-style disk auditor with an interactive browser: `ls`, `cd`, `up`, `tree`, `top`, `old`, `find`, `ext`, `age`, `hogs`, `info`, `print`, `export` and `open`.
 - Written and tested in a Linux sandbox. It had not been run on Windows.
 
-[Unreleased]: ../../compare/v2.1.1...HEAD
+[Unreleased]: ../../compare/v2.1.2...HEAD
+[2.1.2]: ../../compare/v2.1.1...v2.1.2
 [1.8]: ../../compare/v1.7...v1.8
 [1.7]: ../../compare/v1.6...v1.7
 [1.6]: ../../compare/v1.5...v1.6

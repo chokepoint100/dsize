@@ -1,9 +1,15 @@
-# dsize – project handover (v2.1.1, 2026-12-25)
+# dsize – project handover (v2.1.2, 2026-12-25)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
 **Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 2.1.2 (2.1.1 retest + zip + shading)
+- `do_zip` -> `_zip_make` (stdlib, ZIP_STORED for `ZIP_STORED_EXT`) / `_zip_make_7z`, into `dest + UNZIP_TAG + xxxx`, then `_zip_check` / `_zip_check_7z`, rename, then the originals go through `do_delete`. `unzip` takes .7z/.rar via `_zip_plan_7z` (`archive_list_7z`, `_ArcEntry`) + `_zip_extract_7z` when `app_ready("7zip")`.
+- `LAB_APPS["7zip"]` has `general: True` (shown by `apps` without Labs; `_sift_apps(arg, general)`).
+- Zebra: `T.num` marks even rows (`T.shade_pending`), `_Capture.write` calls `T.shade_row`; setting `zebra` (on/light/off), command `zebra`.
+- Darkroom sessions per folder: `sift_session_file(folder)`, `SiftSession.load(folder)` walks up, `_sift_saved()`. trueflac codes `mine-lossless` / `mine-lossy` from `verdict_get`.
 
 ## New in 2.1.1 (2.1 Windows test)
 - Page: buttons (`data-r` / `data-a`, one `act()` for keys and clicks), `#sr` live region, `sift_keys` setting via POST `keys`, ping `closed` -> curtain (also after 2 failed pings).

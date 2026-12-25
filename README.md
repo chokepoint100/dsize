@@ -81,7 +81,7 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 
 | Area | Commands |
 |---|---|
-| Change | `delete <#s>`, `perma <#s>` (no Recycle Bin), `move <#s> <folder>`, `copy <#s> <folder>`, `cut` / `copy` then `paste`, `mkdir <name>`, `rename <#> <new name>`, `unzip` (every zip in the folder into its own folder, then the zips can go) |
+| Change | `delete <#s>`, `perma <#s>` (no Recycle Bin), `move <#s> <folder>`, `copy <#s> <folder>`, `cut` / `copy` then `paste`, `mkdir <name>`, `rename <#> <new name>`, `zip <#s>` (one checked archive, then the originals can go), `unzip` (every zip in the folder into its own folder, then the zips can go; .7z / .rar with 7-Zip, optional) |
 | Basket | `mem add <#s\|path>` collects items from anywhere and keeps them until cleared; `mem`, `mem paste`, `mem move`, `mem trace`, `mem label <#s> <word>`; `mem` works as input of any command (`hash mem`, `collect mem`) |
 | Gather | `collect <mem\|#s> [to <folder>] [move] [by type\|date\|source]`, `keep <mem\|#s> [to <folder>]` (copy, check, originals to the Bin), `bridge` / `unbridge` (links instead of copies) |
 | Tidy | `rename <#s\|all> <rules>` for many items (replace, number, upper/lower, templates like `{date} {name}`; preview first), `tweak <#s>` dates and attributes, `props <#s>`, `longpaths` |
@@ -113,7 +113,7 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 
 **Settings**
 
-`anim on|off`, `plain on|off`, `glyphs unicode|ascii|auto`, `colours`, `wt on|off` (open in Windows Terminal), `console` (classic window presets), `admin`, `welcome`, `version`, `quit` (asks first; `quit y` doesn't). dsize remembers these between runs.
+`anim on|off`, `plain on|off`, `glyphs unicode|ascii|auto`, `colours`, `zebra on|light|off` (faint shading on every other row), `apps` (optional helper apps such as 7-Zip), `wt on|off` (open in Windows Terminal), `console` (classic window presets), `admin`, `welcome`, `version`, `quit` (asks first; `quit y` doesn't). dsize remembers these between runs.
 
 **Labs (experimental, opt-in)**
 

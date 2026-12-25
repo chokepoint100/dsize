@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.1.1"
+VERSION = "2.1.2"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -278,10 +278,10 @@ for _fam, _words in (
                  " info diff mem meta media docs play open show limit bin sort lookup props"),
         ("clean", "scour inactive empty dupes similar longpaths"),
         ("change", "delete perma move restore mkdir md rename ren renames collect bridge unbridge keep close end hunt seal"
-                   " unseal copy cut paste undo tweak lock unlock relock locks unzip"),
+                   " unseal copy cut paste undo tweak lock unlock relock locks unzip zip"),
         ("tools", "match print ticked import export hash diskinfo bench threads whouses whouse whousing snap compare"
                   " rate review history safepoint"),
-        ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout welcome")):
+        ("settings", "colours colors anim glyphs zebra apps plain theme wt admin console version quit exit q help layout welcome")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
 HINT_ALIASES = ("same", "big", "more", "all")       # aliases that are everyday words: never coloured as commands in hints
@@ -615,8 +615,37 @@ class Theme(object):
         return "%s%s\033[0m" % (code, text) if code else text
 
     def num(self, n, width=3):
-        """A list row number, right-aligned, in the row colour."""
-        return self.c("row", "%*d" % (width, n))
+        """A list row number, right-aligned, in the row colour. 2.1.2: every second row is marked for a very
+        faint background shade (zebra), so the number lines up with its name; _Capture shades the printed row."""
+        s = self.c("row", "%*d" % (width, n))
+        if n % 2 == 0 and self.shade_code():
+            self.shade_pending = s
+        return s
+
+    zebra_mode = None                 # 2.1.2: on (dark terminals) | light | off - settings "zebra"
+    shade_pending = None
+    ZEBRA = {"on": ((30, 33, 40), 235), "light": ((238, 240, 244), 255)}
+
+    def shade_code(self):
+        if self.color in ("none", "16") or self.plain:
+            return ""
+        if self.zebra_mode is None:
+            try:
+                self.zebra_mode = load_settings().get("zebra") or "on"
+            except Exception:
+                self.zebra_mode = "on"
+        z = self.ZEBRA.get(self.zebra_mode)
+        if not z:
+            return ""
+        return "\033[48;2;%d;%d;%dm" % z[0] if self.color == "true" else "\033[48;5;%dm" % z[1]
+
+    def shade_row(self, text):
+        """The row with the zebra background kept through its colour resets, filled to the window's edge."""
+        code = self.shade_code()
+        if not code:
+            return text
+        head, nl, tail = text.partition("\n")
+        return code + head.replace("\033[0m", "\033[0m" + code) + "\033[K\033[0m" + nl + tail
 
     def size(self, text, width=-10):
         """A size column (already formatted with hs), padded, in the size colour."""
@@ -1698,7 +1727,7 @@ def data_dir():
 
 SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
                  "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu", "welcomed",
-                 "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys")     # 2.1: Labs (opt-in) + Darkroom   # chosen with anim / glyphs / plain / wt / threads
+                 "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys", "zebra")     # 2.1: Labs (opt-in) + Darkroom   # chosen with anim / glyphs / plain / wt / threads
 
 
 def load_settings():
@@ -10510,6 +10539,10 @@ class _Capture(object):
         self.asked = False            # a question went to the console (not copied): line counts are off
 
     def write(self, text):
+        sp = T.shade_pending
+        if sp and text and sp in text and "\r" not in text and threading.current_thread() is threading.main_thread():
+            T.shade_pending = None
+            text = T.shade_row(text)
         if text and "\r" not in text and not _MOTION_RE.search(text) and \
                 threading.current_thread() is threading.main_thread():
             if self.size + len(text) <= self.MAX:
@@ -11872,6 +11905,11 @@ LAB_APPS = collections.OrderedDict([
                 "use": "faster sift trueflac, and MP3/M4A/ALAC/APE/WavPack checks (optional)",
                 "page": "https://ffmpeg.org/download.html", "winget": "Gyan.FFmpeg",
                 "folders": ("ffmpeg", "FFmpeg")}),
+    # 2.1.2: not a Labs app - zip / unzip use it (optional) for .7z and .rar; plain .zip never needs it
+    ("7zip", {"exe": ("7z.exe",) if IS_WIN else ("7zz", "7z"), "title": "7-Zip", "general": True,
+              "use": ".7z and .rar for zip / unzip (optional; plain .zip needs nothing)",
+              "page": "https://www.7-zip.org/download.html", "winget": "7zip.7zip",
+              "folders": ("7-Zip",)}),
 ])
 
 
@@ -11944,6 +11982,10 @@ def app_advice(n, prof):
         out.append("or the Windows installer by Oliver Betz (linked from exiftool.org):"
                    " https://oliverbetz.de/pages/Artikel/ExifTool-for-Windows")
         out.append("Not the  Image-ExifTool-<version>.tar.gz  (that one needs Perl).")
+    elif n == "7zip":
+        out.append("Look for:  7z<version>-%s.exe   (the .exe installer, %s)." % (
+            {"ARM64": "arm64", "x86": "x86"}.get(a, "x64"), {"ARM64": "ARM64", "x86": "32-bit"}.get(a, "64-bit x64")))
+        out.append("Not the  7-Zip Extra  or  LZMA SDK  files (those are for programmers).")
     elif n == "ffmpeg":
         if a == "ARM64":
             out.append("Look for:  a  winarm64  build (BtbN builds, linked from ffmpeg.org under Windows).")
@@ -12049,10 +12091,10 @@ def app_candidates(name):
     return out
 
 
-def _run_out(args, timeout=20):
+def _run_out(args, timeout=20, cwd=None):
     """Run a program (no window, no input) -> (exit code, first lines of its output) or (None, error)."""
     import subprocess
-    kw = {}
+    kw = {"cwd": cwd} if cwd else {}
     if IS_WIN:
         kw["creationflags"] = 0x08000000           # CREATE_NO_WINDOW
     try:
@@ -12065,12 +12107,49 @@ def _run_out(args, timeout=20):
     return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
+class _ArcEntry(object):
+    """One file of a 7-Zip listing, shaped like zipfile's ZipInfo where unzip needs it."""
+    __slots__ = ("filename", "file_size")
+
+    def __init__(self, name, size):
+        self.filename, self.file_size = name, size
+
+
+def archive_list_7z(exe, path):
+    """2.1.2: what a .7z / .rar / .zip holds, from 7-Zip's technical listing -> [(name, size, is folder,
+    encrypted)] or None when 7-Zip can't read it. Nothing is unpacked."""
+    code, out = _run_out([exe, "l", "-slt", "-p", lp(path)], timeout=600)
+    if code != 0 or not out:
+        return None
+    body = out.split("\n----------\n", 1)[-1] if "\n----------\n" in out else out
+    items, cur = [], {}
+    for line in body.splitlines() + [""]:
+        line = line.strip()
+        if not line:
+            if "Path" in cur:
+                attrs = cur.get("Attributes", "")
+                items.append((cur["Path"], int(cur.get("Size") or 0),
+                              cur.get("Folder") == "+" or attrs.startswith("D"), cur.get("Encrypted") == "+"))
+            cur = {}
+            continue
+        k, sep, v = line.partition(" = ")
+        if sep:
+            cur[k] = v
+        elif line.endswith(" ="):
+            cur[line[:-2]] = ""
+    return items
+
+
 def app_version(name, path):
     """(version text, None) or (None, why) from asking the program itself."""
     if name == "exiftool":
         code, out = _run_out([path, "-ver"])
         m = re.search(r"\d+\.\d+", out or "")
         return (m.group(0), None) if m else (None, (out or "no answer").strip()[:200])
+    if name == "7zip":
+        code, out = _run_out([path, "i"])
+        m = re.search(r"7-Zip(?: \(\w\))?\s+(\d+\.\d+)", out or "")
+        return (m.group(1), None) if m else (None, (out or "no answer").strip()[:200] or "no answer")
     code, out = _run_out([path, "--version" if name == "mpv" else "-version"])
     first = (out or "").strip().splitlines()[:1]
     m = re.search(r"(mpv|ffmpeg) version\s+(\S+)|^(mpv)\s+(\S+)", first[0] if first else "", re.I)
@@ -12100,7 +12179,7 @@ def app_ready(name, quiet=True):
     p = e["path"]
     if not os.path.isfile(p):
         if not quiet:
-            print("  %s %s was paired at %s, but it is not there any more:  sift apps test %s"
+            print("  %s %s was paired at %s, but it is not there any more:  apps test %s"
                   % (T.mark("warn"), LAB_APPS[name]["title"], p, name))
         return None
     if app_fp(p) != e.get("fp"):
@@ -12158,6 +12237,13 @@ DEL script-message dsize rate D
 u script-message dsize undo
 U script-message dsize undo
 z cycle video-unscaled
+/ add volume -5
+* add volume 5
+m cycle mute
+M cycle mute
+f cycle fullscreen
+F cycle fullscreen
+SPACE cycle pause
 Z cycle video-unscaled
 ? script-message dsize keys
 h script-message dsize keys
@@ -13427,8 +13513,12 @@ def open_url(url):
     return "no browser here - open the address yourself"
 
 
-def sift_session_file():
-    return os.path.join(data_dir(), DARKROOM_DIR, "session.json")
+def sift_session_file(folder=None):
+    """The last session (session.json), or 2.1.2 the saved session of one folder (sessions/<key>.json)."""
+    if folder is None:
+        return os.path.join(data_dir(), DARKROOM_DIR, "session.json")
+    key = hashlib.sha1(os.path.normcase(os.path.abspath(folder)).encode("utf-8", "replace")).hexdigest()[:16]
+    return os.path.join(data_dir(), DARKROOM_DIR, "sessions", key + ".json")
 
 
 def _natural(s):
@@ -13481,33 +13571,53 @@ class SiftSession(object):
     # --- state ---
     def to_json(self):
         return {"desc": self.desc, "engine": self.engine, "pos": self.pos, "created": int(time.time()),
+                "xmp_count": getattr(self, "xmp_count", 0), "xmp_last": getattr(self, "xmp_last", ""),
                 "items": [{"paths": it["paths"], "show": it["show"], "kind": it["kind"], "pair": it["pair"],
                            "size": it["size"], "mtime": it["mtime"]} for it in self.items]}
 
     def save(self, force=True):
         if not force and time.time() - self.saved_at < 2:
             return
-        p = sift_session_file()
-        try:
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p + ".tmp", "w", encoding="utf-8") as f:
-                json.dump(self.to_json(), f)
-            os.replace(p + ".tmp", p)
-            self.saved_at = time.time()
-        except OSError:
-            pass
+        files = [sift_session_file()]
+        if self.desc and os.path.isabs(self.desc):              # 2.1.2: each folder keeps its own session too
+            files.append(sift_session_file(self.desc))
+        data = self.to_json()
+        for p in files:
+            try:
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+                os.replace(p + ".tmp", p)
+                self.saved_at = time.time()
+            except OSError:
+                pass
 
     @classmethod
-    def load(cls):
-        try:
-            with open(sift_session_file(), encoding="utf-8") as f:
-                d = json.load(f)
-            items = [it for it in d["items"] if isinstance(it, dict) and it.get("paths")]
-            s = cls(items, d.get("desc", ""), d.get("engine", "browser"))
-            s.pos = max(0, min(int(d.get("pos") or 0), len(items) - 1))
-            return s
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
+    def load(cls, folder=None):
+        """The last session; with folder, 2.1.2: the session of that folder or the nearest folder above it
+        (None when there is none - other folders' sessions are left alone)."""
+        if folder is None:
+            files = [sift_session_file()]
+        else:
+            files, f = [], os.path.abspath(folder)
+            while True:
+                files.append(sift_session_file(f))
+                up = os.path.dirname(f)
+                if up == f:
+                    break
+                f = up
+        for fn in files:
+            try:
+                with open(fn, encoding="utf-8") as fh:
+                    d = json.load(fh)
+                items = [it for it in d["items"] if isinstance(it, dict) and it.get("paths")]
+                s = cls(items, d.get("desc", ""), d.get("engine", "browser"))
+                s.pos = max(0, min(int(d.get("pos") or 0), len(items) - 1))
+                s.xmp_count, s.xmp_last = int(d.get("xmp_count") or 0), str(d.get("xmp_last") or "")
+                return s
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return None
 
     def rating(self, i):
         return review_store().rating(self.items[i]["show"])
@@ -13981,7 +14091,7 @@ def sift_server(session):
 
 MPV_HELP = ("Darkroom keys:  Right/Left next/previous  -  1-5 rate  -  0 worst  -  K keep  -  X reject  -  - take off"
             "\nU undo  -  Shift+Right next unrated  -  J/L or Up/Down: back/forward 10 s (Shift+Up/Down 60 s)"
-            "\nSpace play/pause  -  Z 100%  -  Esc pause  -  q close")
+            "\nSpace play/pause  -  / * volume  -  M mute  -  F full screen  -  Z 100%  -  Esc pause  -  q close")
 
 
 def sift_mpv(session, exe):
@@ -14291,10 +14401,10 @@ class LabsMixin(object):
         if not words:
             if live:
                 return self._sift_status()
-            old = SiftSession.load()
-            if old and os.path.exists(sift_session_file()):
-                print(T.hint("A Darkroom session is saved (%s, %d items, at %d).  sift resume  goes on;  sift here  starts"
-                             " a new one here." % (old.desc, len(old.items), old.pos + 1)))
+            old = SiftSession.load(self.cur.path())
+            if old:
+                print(T.hint("This folder has a saved Darkroom session (%s, %d items, at %d).  sift resume  goes on;"
+                             "  sift here  starts a new one." % (old.desc, len(old.items), old.pos + 1)))
                 return
             return self._sift_start("")
         w = low[0]
@@ -14493,14 +14603,34 @@ class LabsMixin(object):
             if need:
                 print(T.hint("  %d item%s can't play in a browser: they show a card; pair mpv to open them (sift apps)."
                              % (need, "" if need == 1 else "s")))
-        print(T.hint("Keys: Right/Left move | 1-5 rate | K keep | X reject | U undo | ? all keys.   Here: sift status |"
-                     " sift stop | sift split <keepers folder>"))
+        if s.engine == "mpv":                           # 2.1.2: every key of the helper app, named here too
+            print(T.hint("Keys in mpv: Right/Left next/previous | 1-5 rate | 0 worst | K keep | X or Del reject |"
+                         " - take off | U undo"))
+            print(T.hint("             Shift+Right next unrated | J/L or Up/Down back/forward 10 s | Shift+Up/Down 60 s"
+                         " | Space play/pause"))
+            print(T.hint("             / and * volume down/up | M mute | F full screen | Z zoom 100% | ? or H all keys"
+                         " | Esc pause | q close mpv"))
+        else:
+            print(T.hint("Page: buttons for everything; keys: Right/Left move | 1-5 rate | 0 worst | K keep | X reject |"
+                         " - take off | U undo | Shift+Right next unrated"))
+            print(T.hint("      Z zoom | Space play/pause | J/L back/forward 10 s | M open in mpv | A auto-advance | ? all"
+                         " keys | Esc pause"))
+        print(T.hint("Here: sift status | sift stop | sift split <keepers folder>"))
+
+    def _sift_saved(self, quiet=False):
+        """2.1.2: the saved session of the folder you are in (or above it); else the last one, said plainly."""
+        s = SiftSession.load(self.cur.path())
+        if s is None:
+            s = SiftSession.load()
+            if s is not None and not quiet:
+                print(T.hint("  (no Darkroom session for %s - this is the last one, for %s)" % (self.cur.path(), s.desc)))
+        return s
 
     def _sift_resume(self):
         if self.sift is not None and not self.sift.closed:
             print("A Darkroom session is open already:  sift status")
             return
-        s = SiftSession.load()
+        s = self._sift_saved()
         if s is None:
             print("No saved Darkroom session. Start one with  sift  in a folder of photos, videos or music.")
             return
@@ -14528,13 +14658,15 @@ class LabsMixin(object):
         s.close()
         shutil.rmtree(os.path.join(data_dir(), DARKROOM_DIR, "previews"), ignore_errors=True)
         c = s.counts()
-        print("%s Darkroom closed at %d of %d. %s rated." % (T.mark("ok"), s.pos + 1, len(s.items),
-                                                           "{:,}".format(len(s.items) - c.get("-", 0))))
+        print("%s Darkroom closed at %d of %d. %s rated.%s" % (
+            T.mark("ok"), s.pos + 1, len(s.items), "{:,}".format(len(s.items) - c.get("-", 0)),
+            " The page closes itself in a moment (where the browser won't allow that, it shows a notice instead)."
+            if s.engine != "mpv" else ""))
         print(T.hint("Next: sift split <keepers folder> | sift resume | review *D"))
         self.sift = None
 
     def _sift_status(self):
-        s = self.sift if self.sift is not None else SiftSession.load()
+        s = self.sift if self.sift is not None and not self.sift.closed else self._sift_saved()
         if s is None:
             print("No Darkroom session yet. Start one with  sift  in a folder (help sift).")
             return
@@ -14637,7 +14769,7 @@ class LabsMixin(object):
 
     def _sift_xmp_all(self):
         """2.1.1: write sidecars for every rated photo of the session (also the ones rated before xmp was on)."""
-        s = self.sift if self.sift is not None else SiftSession.load()
+        s = self.sift if self.sift is not None and not self.sift.closed else self._sift_saved()
         if s is None:
             print("No Darkroom session. Start one with  sift  in a folder of photos.")
             return
@@ -14666,7 +14798,7 @@ class LabsMixin(object):
 
     # --- sorting keepers and rejects (the usual move confirmations) ---
     def _sift_split(self, arg):
-        s = self.sift if self.sift is not None else SiftSession.load()
+        s = self.sift if self.sift is not None and not self.sift.closed else self._sift_saved()
         if s is None:
             print("No Darkroom session to split. Rate first:  sift  in a folder.")
             return
@@ -14809,7 +14941,7 @@ class LabsMixin(object):
             return
         else:
             i = 0
-            for title, part in (("Rejects still in place (rated *D or *0)", inplace),
+            for title, part in (("Rejects still in place (rated *D or *0, in Darkroom or with rate)", inplace),
                                 ("Rejects waiting in a holding folder (moved by sift split)", held)):
                 if not part:
                     continue
@@ -14834,11 +14966,12 @@ class LabsMixin(object):
             save_setting("sift_rejects", left or None)
 
     # --- partner apps ---
-    def _sift_apps(self, arg):
+    def _sift_apps(self, arg, general=False):
         words = re.findall(r'"[^"]*"|\S+', arg)
-        low = [w.lower() for w in words]
+        low = [{"7z": "7zip", "7-zip": "7zip", "7za": "7zip"}.get(w.lower(), w.lower()) for w in words]
+        shown = [n for n in LAB_APPS if not general or LAB_APPS[n].get("general") or labs_on("darkroom")]
         if low[:1] in (["test"], ["pair"], ["check"]):
-            names = [n for n in low[1:] if n in LAB_APPS] or [n for n in LAB_APPS if app_candidates(n)]
+            names = [n for n in low[1:] if n in LAB_APPS] or [n for n in shown if app_candidates(n)]
             if not names:
                 print("None of the helper apps was found on this PC.  sift apps  shows where to get them.")
             for n in names:
@@ -14856,27 +14989,31 @@ class LabsMixin(object):
             print("%s forgotten (the program itself is untouched)." % LAB_APPS[low[1]]["title"])
             return
         if low:
-            print(T.hint("Use: sift apps | sift apps test [mpv|exiftool|ffmpeg] | sift apps get <app> |"
-                         " sift apps set <app> <path> | sift apps forget <app>"))
+            print(T.hint("Use: apps | apps test [mpv|exiftool|ffmpeg|7zip] | apps get <app> |"
+                         " apps set <app> <path> | apps forget <app>"))
             return
-        print("%sDarkroom helper apps%s (free; you install them, dsize checks and pairs them)" % (C["b"], C["x"]))
+        print("%s%s%s (free; you install them, dsize checks and pairs them)" % (
+            C["b"], "Helper apps" if general else "Darkroom helper apps", C["x"]))
         paired = paired_apps()
-        for n, info in LAB_APPS.items():
+        for n in shown:
+            info = LAB_APPS[n]
             ready = app_ready(n)
             if ready:
                 state = T.c("ok", "paired") + " %s  %s" % (paired[n].get("version", ""), ready)
             elif paired.get(n):
-                state = T.c("warn", "changed or missing") + "  sift apps test %s" % n
+                state = T.c("warn", "changed or missing") + "  apps test %s" % n
             else:
                 c = app_candidates(n)
-                state = (T.c("warn", "found, not paired") + "  %s   ->  sift apps test %s" % (c[0][0], n)) if c else \
-                    (T.c("meta", "not found") + "   ->  sift apps get %s" % n)
+                state = (T.c("warn", "found, not paired") + "  %s   ->  apps test %s" % (c[0][0], n)) if c else \
+                    (T.c("meta", "not found") + "   ->  apps get %s" % n)
             print("  %-9s %s" % (info["title"], state))
             print(T.c("meta", "            %s" % info["use"]))
-        print(T.hint("mpv is the one Darkroom needs for video, music and HEIC; ExifTool and FFmpeg are optional."))
-        if any(not app_ready(n) for n in LAB_APPS):
+        if not general or labs_on("darkroom"):
+            print(T.hint("mpv is the one Darkroom needs for video, music and HEIC; ExifTool and FFmpeg are optional."))
+        print(T.hint("7-Zip is optional too: only for .7z and .rar in zip / unzip."))
+        if any(not app_ready(n) for n in shown):
             print(T.c("warn", "  ! " + THIRD_PARTY_NOTE))
-            print(T.hint("  sift apps get <app>  says which download fits this PC."))
+            print(T.hint("  apps get <app>  says which download fits this PC."))
 
     def _sift_get(self, n):
         info = LAB_APPS[n]
@@ -14890,7 +15027,7 @@ class LabsMixin(object):
         if IS_WIN:
             print("  Or in a terminal:  winget install %s" % info["winget"])
         print("  Portable dsize: unzip it into  %s" % os.path.join(app_dir(), "apps", n))
-        print("  Then:  sift apps test %s   (dsize finds it and checks that it works with it)" % n)
+        print("  Then:  apps test %s   (dsize finds it and checks that it works with it)" % n)
         print(T.c("meta", "  dsize never downloads or installs anything itself."))
         if input("Open the download page in your browser now? (y/N) ").strip().lower() in ("y", "yes"):
             why = open_url(info["page"])
@@ -14901,7 +15038,7 @@ class LabsMixin(object):
         if path is None:
             c = app_candidates(n)
             if not c:
-                print("%s %s not found on this PC.  sift apps get %s  shows where to get it." % (
+                print("%s %s not found on this PC.  apps get %s  shows where to get it." % (
                     T.mark("warn"), info["title"], n))
                 return
             path, where = c[0]
@@ -14953,26 +15090,38 @@ class LabsMixin(object):
         self._tf = getattr(self, "_tf", {})
         for r in results:
             self._tf[os.path.normcase(r["path"])] = r
-        shown = [r for r in results if not suspect or r["code"] not in ("lossless", "fits")]
-        tag = {"lossless": ("ok", "LOSSLESS"), "fits": ("ok", "FITS"), "lossy": ("error", "LOSSY?"),
+        vd = verdicts_load()
+        for r in results:                               # 2.1.2: your own verdict from the spectrum wins (with a *)
+            mine = verdict_get(r["path"], vd)
+            if mine:
+                r["mine"] = mine
+                r["dsize_code"] = r["code"]
+                r["code"] = "mine-" + mine["v"]
+                w = re.sub(r"^Unsure:\s*", "", r["words"]).replace(" Look at the spectrum.", "")
+                r["words"] = w[:1].upper() + w[1:]
+        shown = [r for r in results if not suspect or r["code"] not in ("lossless", "fits", "mine-lossless")]
+        tag = {"mine-lossless": ("ok", "LOSSLESS*"), "mine-lossy": ("error", "LOSSY*"), "lossless": ("ok", "LOSSLESS"), "fits": ("ok", "FITS"), "lossy": ("error", "LOSSY?"),
                "upsampled": ("error", "UPSAMPLED"), "padded": ("warn", "PADDED"), "reencoded": ("error", "RE-ENCODED"),
                "unsure": ("warn", "UNSURE"), "error": ("warn", "ERROR")}
         print("%s  #   %s%-11s %-10s %s%s" % (C["b"], self._rvh(), "Verdict", "Format", "Path", C["x"]))
-        rows, vd = [], verdicts_load()
+        rows = []
         for i, r in enumerate(shown, 1):
             tok, word = tag.get(r["code"], ("warn", r["code"].upper()))
             fmt = "%s/%s" % (("%.1fk" % (r["sr"] / 1000.0)).replace(".0k", "k"), r.get("bits", "?")) if r.get("sr") else "-"
             print("%s  %s %-10s %s" % (self._rn(i, r["path"], 4), T.c(tok, "%-11s" % word), fmt, r["path"]))
             print(T.c("meta", "        %s" % r["words"]))
-            mine = verdict_get(r["path"], vd)
+            mine = r.get("mine")
             if mine:
                 print(T.c("ok" if mine["v"] == "lossless" else "error",
-                          "        Your verdict (%s, from the spectrum): %s" % (mine["at"][:10], mine["v"].upper())))
+                          "        * Your verdict (%s, from the spectrum): %s.  dsize on its own said: %s" % (
+                              mine["at"][:10], mine["v"].upper(), tag.get(r["dsize_code"], ("", r["dsize_code"]))[1])))
             rows.append(("file", r["size"], r["mtime"], r["path"]))
         c = collections.Counter(r["code"] for r in results)
         print("%s%d checked%s: %s%s" % (C["b"], len(results), " (%d shown)" % len(shown) if suspect else "",
                                          ", ".join("%d %s" % (n, tag.get(k, ("", k))[1].lower()) for k, n in c.most_common()),
                                          C["x"]))
+        if any(r.get("mine") for r in shown):
+            print(T.hint("  * = your own verdict after looking at the spectrum (sift spec <#> clear takes it off)"))
         self.remember("sift trueflac %s" % got[1], rows)
         print(T.hint("Next: sift spec <#> (see it and give your own verdict) | rate 3 d | mem add 2 | move 1-3 D:\\Check"
                      "   (a strong hint, not proof)"))
@@ -15094,7 +15243,8 @@ sift resume      open the saved session where it stopped   sift next | prev | un
 sift split <keepers folder> [rejects <folder>] [min 3]
                  keepers (*K, *1-*5 or *min and up) move to that folder; rejects (*D, *0) to a holding folder
                  (<drive>\_dsize_moved\darkroom-rejects-<time>) - each with the usual typed MOVE phrase. Unrated stay.
-sift rejects     the rejects of this folder and below: rated *D / *0 and still in place, and the ones sift split
+sift rejects     the rejects of this folder and below: rated *D / *0 (in Darkroom or with  rate ) and still in
+                 place - files only, a rated folder is not listed - and the ones sift split
                  moved from here to a holding folder | sift rejects bin (typed DELETE) | sift rejects perma
 sift trueflac [here|#s|path] [suspect]
                  is it really lossless? Looks for the shelf lossy files leave in the spectrum: LOSSLESS, LOSSY?
@@ -15104,7 +15254,8 @@ sift trueflac [here|#s|path] [suspect]
 sift spec <#|path>   (also: sift spectrum) the spectrogram and average spectrum as a page, with the shelf
                  marked; then dsize asks for your own verdict (L lossless / Y lossy), kept and shown in trueflac.
                  sift spec <#> lossless | lossy | clear   records or takes off your verdict without the page
-sift apps        helper apps: mpv (video, audio, HEIC), ExifTool (more RAW previews), FFmpeg (more audio formats)
+sift apps        (also: apps) helper apps: mpv (video, audio, HEIC), ExifTool (more RAW previews), FFmpeg (more
+                 audio formats), 7-Zip (.7z / .rar in zip and unzip)
                  sift apps test [app] | sift apps set <app> <path>
                  sift apps get <app>   which download fits this PC (Windows version, x64 / ARM64), the official
                  page and the WinGet line. dsize never downloads anything; check the source yourself.
@@ -15508,6 +15659,40 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         else:
             print("  Animation off: progress is one plain line, results still show Dee's verdict.")
 
+    def do_apps(self, arg):
+        """apps [test [app] | get <app> | set <app> <path> | forget <app>]   free helper apps dsize can work with
+                 (2.1.2). 7-Zip (optional): .7z and .rar in zip / unzip - plain .zip needs nothing. With Darkroom
+                 on (Labs) also mpv, ExifTool and FFmpeg. dsize finds them, checks they work and pairs them.
+                 apps get <app>  says which download fits this PC and opens the official page after you say y.
+                 dsize never downloads or installs anything itself, and it has no control over other people's
+                 downloads: check the source and download only from the original developer (or with WinGet)."""
+        return self._sift_apps(arg, general=True)
+
+    def do_zebra(self, arg):
+        """zebra [on|light|off]   a very faint shade behind every second row of numbered lists, so the number
+                 lines up with its name (on: for dark windows, the default; light: for light windows). Remembered.
+                 Never with plain or no colour; the old 16-colour console gets none."""
+        a = arg.strip().lower()
+        if a in ("dark", "yes", "1"):
+            a = "on"
+        if a in ("no", "0"):
+            a = "off"
+        if a not in ("on", "light", "off"):
+            print(T.hint("Now: %s.  Use:  zebra on  |  zebra light (light window)  |  zebra off" % (
+                T.zebra_mode or load_settings().get("zebra") or "on")))
+            return
+        save_setting("zebra", None if a == "on" else a)
+        T.zebra_mode = a
+        if a != "off" and not T.shade_code():
+            print("Row shading is saved as %s, but this window can't show it (%s)." % (
+                a, "plain mode" if T.plain else "no colour" if T.color == "none" else "only 16 colours"))
+            return
+        print("Row shading %s." % ("off" if a == "off" else "on (%s)" % ("for light windows" if a == "light" else
+                                                                         "for dark windows")))
+        if a != "off":
+            for i in range(1, 5):
+                print("%s  example row %d" % (T.num(i, 4), i))
+
     def do_glyphs(self, arg):
         """glyphs [unicode|ascii|auto]   Dee's look: round eyes (◕‿◕) or ASCII (o_o). Remembered for next time.
                  auto: let dsize choose (ASCII only in a classic console whose font lacks the round eyes)."""
@@ -15839,11 +16024,11 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
 
     # --- 1.12.5: limit for every list (Chokepoint Labs) ---
     LIMIT_REFUSE = ("delete", "perma", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
-                    "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
+                    "quit", "exit", "admin", "anim", "glyphs", "zebra", "apps", "plain", "wt", "threads", "bench", "theme", "console",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
                     "sort", "lookup", "whouses", "whouse", "whousing", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
                     "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames", "import",
-                    "relock", "props", "unzip", "sift", "labs")
+                    "relock", "props", "unzip", "zip", "apps", "zebra", "sift", "labs")
 
     MORE_STEP = 20
 
@@ -22317,6 +22502,48 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         return plan
 
     @staticmethod
+    def _zip_plan_7z(zp, exe):
+        """2.1.2: the same plan for a .7z / .rar, from 7-Zip's listing (checked the same way)."""
+        stem = os.path.splitext(os.path.basename(zp))[0].rstrip(" .")
+        plan = {"zip": zp, "stem": stem, "files": [], "dirs": [], "size": 0, "strip": False, "problem": None,
+                "seven": exe}
+        items = archive_list_7z(exe, zp)
+        if items is None:
+            plan["problem"] = "7-Zip can't read it (damaged, or a password protects even its list)"
+            return plan
+        tops = set()
+        for name, size, isdir, enc in items:
+            n = name.replace("\\", "/")
+            parts = [p for p in n.split("/") if p not in ("", ".")]
+            if n.startswith("/") or re.match(r"^[A-Za-z]:", n) or ".." in parts:
+                plan["problem"] = "unsafe path inside (%s) - it would write outside its folder" % name
+                return plan
+            if enc:
+                plan["problem"] = "password protected - open it with 7-Zip itself"
+                return plan
+            for p in parts:
+                why = name_problem(p)
+                if why:
+                    plan["problem"] = "a name Windows can't use inside (%s: %s)" % (p, why)
+                    return plan
+            if not parts:
+                continue
+            tops.add(parts[0].lower())
+            if isdir:
+                plan["dirs"].append(parts)
+            else:
+                plan["files"].append((_ArcEntry(name, size), parts))
+                plan["size"] += size
+        if not plan["files"] and not plan["dirs"]:
+            plan["problem"] = "empty archive"
+            return plan
+        if len(tops) == 1 and tops == {stem.lower()} and all(len(p) > 1 for _, p in plan["files"]):
+            plan["strip"] = True
+            plan["files"] = [(i, p[1:]) for i, p in plan["files"]]
+            plan["dirs"] = [p[1:] for p in plan["dirs"] if len(p) > 1]
+        return plan
+
+    @staticmethod
     def _zip_matches(plan, folder):
         """How many of the zip's files are already in folder with the same size."""
         n = 0
@@ -22334,6 +22561,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         import zipfile
         tmp = os.path.join(os.path.dirname(target), "%s%s%s" % (os.path.basename(target), self.UNZIP_TAG,
                                                                  base64.b32encode(os.urandom(3)).decode().lower()[:4]))
+        if plan.get("seven"):
+            return self._zip_extract_7z(plan, target, tmp, job, done)
         try:
             os.makedirs(lp(tmp))
             with zipfile.ZipFile(lp(plan["zip"])) as zf:
@@ -22369,11 +22598,315 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             raise
 
     @staticmethod
+    def _zip_extract_7z(plan, target, tmp, job, done):
+        """7-Zip unpacks into the partial folder (it checks every CRC itself); dsize then checks that every file
+        of the listing is there with its size, and only then gives the folder its name."""
+        try:
+            os.makedirs(lp(tmp))
+            job.set(extra="7-Zip is unpacking %s" % hs(plan["size"]))
+            code, out = _run_out([plan["seven"], "x", "-y", "-bso0", "-bsp0", "-p", "-o" + lp(tmp), lp(plan["zip"])],
+                                 timeout=86400)
+            if code != 0:
+                raise OSError("7-Zip stopped: %s" % (((out or "").strip().splitlines() or ["code %s" % code])[-1][:200]))
+            root = tmp
+            if plan["strip"]:
+                subs = [d for d in os.listdir(lp(tmp)) if d.lower() == plan["stem"].lower()]
+                if len(subs) != 1:
+                    raise OSError("its top folder is not where 7-Zip's list said")
+                root = os.path.join(tmp, subs[0])
+            for info, parts in plan["files"]:
+                f = os.path.join(root, *parts)
+                if not inside(f, root) or os.path.getsize(lp(f)) != info.file_size:
+                    raise OSError("%s came out missing or the wrong size" % info.filename)
+            done[0] += plan["size"]
+            os.rename(lp(root), lp(target))
+            if root != tmp:
+                shutil.rmtree(lp(tmp), ignore_errors=True)
+            return None
+        except OSError as ex:
+            shutil.rmtree(lp(tmp), ignore_errors=True)
+            return str(ex) or ex.__class__.__name__
+        except KeyboardInterrupt:
+            shutil.rmtree(lp(tmp), ignore_errors=True)
+            raise
+
+    @staticmethod
     def _free_name(path):
         k = 2
         while os.path.lexists(lp("%s (%d)" % (path, k))):
             k += 1
         return "%s (%d)" % (path, k)
+
+    # --- 2.1.2: zip (Chokepoint Labs) - plain .zip built in, .7z through 7-Zip when it is paired ---
+    ZIP_STORED_EXT = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".mp4", ".mkv", ".mov", ".avi", ".webm",
+                      ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".zip", ".7z", ".rar", ".gz", ".bz2", ".xz",
+                      ".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".rw2", ".orf", ".pdf", ".docx", ".xlsx", ".pptx"}
+
+    def do_zip(self, arg):
+        r"""zip <#s|mem|here|path> [to <file or folder>] [7z]   pack files and folders into one archive
+                 One item: Trip\ -> Trip.zip next to it. Several: one zip named after the folder you are in
+                 (or  to D:\Backup\photos.zip ). Plain .zip is built in (opens anywhere, also in Windows Explorer);
+                 7z  makes a .7z through 7-Zip (optional helper app:  apps ). An existing archive is never
+                 overwritten ("Trip (2).zip").
+                 Safe: it is written as Name.dsize-partial-xxxx first, then read back and checked - every file is
+                 there with the right size and its checksum (CRC) tests OK - and only then given its name.
+                 Afterwards the originals can go: the usual delete list with its typed phrase (Recycle Bin; anything
+                 else keeps them). Undo takes the new archive back. Links are left out."""
+        words = re.findall(r'"[^"]*"|\S+', arg)
+        seven = any(w.lower() in ("7z", "7zip", "7-zip") for w in words)
+        words = [w for w in words if w.lower() not in ("7z", "7zip", "7-zip", "delete", "tidy")]
+        dest_txt = None
+        low = [w.lower() for w in words]
+        if "to" in low:
+            k = low.index("to")
+            dest_txt, words = " ".join(words[k + 1:]).strip('"'), words[:k]
+        sel = " ".join(words).strip()
+        if not sel:
+            print(T.hint("Use:  zip <#s|mem|here|path> [to <file or folder>] [7z]    e.g.  zip 3   zip 2,5 to D:\\Out.zip"))
+            return
+        if sel.lower() in ("here", "."):
+            rows = [("folder", 0, 0, self.cur.path())]
+        elif self._mem_word(sel) is not None or all(self.SEL_TOKEN.match(t) for t in sel.split()):
+            try:
+                rows = self._pick(sel, "zip")
+            except ValueError as ex:
+                print("%s." % str(ex).capitalize())
+                return
+            if not rows:
+                return
+        else:
+            p = self._abs_path(sel.strip('"'))
+            if not os.path.lexists(lp(p)):
+                print("%s is not there." % p)
+                return
+            rows = [("folder" if os.path.isdir(lp(p)) else "file", 0, 0, p)]
+        exe7 = None
+        if seven:
+            exe7 = app_ready("7zip", quiet=False)
+            if not exe7:
+                print("7-Zip is not paired, so dsize can't make a .7z.  apps  finds or pairs it (apps get 7zip"
+                      " shows where to get it), or leave out  7z  for a plain .zip.")
+                return
+        ext = ".7z" if seven else ".zip"
+        # what goes in: (source path, name inside, size); folders add their empty sub-folders too
+        entries, dirs, used, links, srcs = [], [], set(), 0, []
+        for t, _, _, p in rows:
+            p = disp(p)
+            if os.path.islink(lp(p)):
+                links += 1
+                continue
+            top = os.path.basename(p.rstrip("\\/")) or p
+            base, k = top, 2
+            while base.lower() in used:
+                stem, e = os.path.splitext(top)
+                base = "%s (%d)%s" % (stem, k, e if os.path.isfile(lp(p)) else "")
+                k += 1
+            used.add(base.lower())
+            srcs.append((p, base))
+            if os.path.isdir(lp(p)):
+                for d, subs, files in os.walk(lp(p)):
+                    rel = os.path.relpath(d, lp(p))
+                    keep_subs = []
+                    for sd in subs:
+                        if os.path.islink(os.path.join(d, sd)):
+                            links += 1
+                        else:
+                            keep_subs.append(sd)
+                    subs[:] = keep_subs
+                    arc_dir = base if rel == "." else base + "/" + rel.replace(os.sep, "/")
+                    if not files and not subs:
+                        dirs.append(arc_dir + "/")
+                    for f in files:
+                        fp = os.path.join(d, f)
+                        try:
+                            st = os.lstat(fp)
+                        except OSError:
+                            continue
+                        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                            links += 1
+                            continue
+                        entries.append((disp(fp), arc_dir + "/" + f, st.st_size))
+            else:
+                try:
+                    entries.append((p, base, os.path.getsize(lp(p))))
+                except OSError as ex:
+                    print("Can't read %s: %s" % (p, ex))
+                    return
+        if not entries and not dirs:
+            print("Nothing to zip (no files%s)." % (", links are left out" if links else ""))
+            return
+        # where it goes
+        if len(srcs) == 1:
+            name = (os.path.splitext(srcs[0][1])[0] if os.path.isfile(lp(srcs[0][0])) else srcs[0][1]) + ext
+            folder = os.path.dirname(srcs[0][0].rstrip("\\/"))
+        else:
+            name = (os.path.basename(self.cur.path().rstrip("\\/")) or "dsize") + ext
+            folder = self.cur.path()
+        if dest_txt:
+            d = self._dest_path(dest_txt)
+            if os.path.isdir(lp(d)):
+                folder = d
+            else:
+                folder, name = os.path.dirname(d), os.path.basename(d)
+                if not name.lower().endswith(ext):
+                    name += ext
+        if not os.path.isdir(lp(folder)):
+            print("The folder %s is not there." % folder)
+            return
+        dest = unique_path(folder, name)
+        for p, _ in srcs:
+            if os.path.isdir(lp(p)) and inside(dest, p):
+                print("Refusing: the archive would be written inside %s, which is being zipped. Use  to <another"
+                      " folder>." % p)
+                return
+        total = sum(e[2] for e in entries)
+        free = free_space(folder)
+        if free is not None and total > free - 64 * 1024 * 1024:
+            print("%s Not enough space: up to %s may be needed, %s is free there. Nothing was made." % (
+                T.mark("error"), hs(total), hs(free)))
+            return
+        print("%sZip%s %s item%s: %s file%s, %s%s" % (
+            C["b"], C["x"], T.count(len(srcs)), "" if len(srcs) == 1 else "s", T.count(len(entries)),
+            "" if len(entries) == 1 else "s", T.size(hs(total), 0),
+            T.c("meta", "  (%d link%s left out)" % (links, "" if links == 1 else "s")) if links else ""))
+        for p, base in srcs[:self._cap(20)]:
+            print("   %s" % p)
+        if len(srcs) > 20:
+            print(T.c("meta", "   ... and %d more" % (len(srcs) - 20)))
+        print("  %s %s%s" % (T.g("arrow"), dest, "   (" + os.path.basename(dest) + " was free; the name you"
+                                                 " asked for is taken)" if os.path.basename(dest) != name else ""))
+        try:
+            ok = input("Make it? [y/N] ").strip().lower() in ("y", "yes")
+        except (EOFError, KeyboardInterrupt):
+            ok = False
+        if not ok:
+            print("Nothing was made.")
+            return
+        tmp = dest + self.UNZIP_TAG + base64.b32encode(os.urandom(3)).decode().lower()[:4]
+        job = Job("zipping", total=len(entries)).start()
+        try:
+            err = (self._zip_make_7z(exe7, srcs, tmp, job) if seven else self._zip_make(entries, dirs, tmp, job))
+            if not err:
+                job.set(len(entries), "checking the archive")
+                err = (self._zip_check_7z(exe7, tmp, entries) if seven else self._zip_check(tmp, entries, dirs))
+        except KeyboardInterrupt:
+            err = "stopped"
+        finally:
+            job.close()
+        if err:
+            try:
+                os.remove(lp(tmp))
+            except OSError:
+                pass
+            print("%s Not made: %s (nothing was left behind; the originals are untouched)." % (T.mark("error"), err))
+            return
+        try:
+            os.rename(lp(tmp), lp(dest))
+        except OSError as ex:
+            print("%s Made and checked, but it could not be given its name: %s (it is %s)" % (T.mark("error"), ex, tmp))
+            return
+        size = os.path.getsize(lp(dest))
+        log_action("zip", size, dest, "%d files" % len(entries))
+        hist_add("make", "", dest, "file", size)
+        try:
+            self._tree_add_file(dest, size, os.path.getmtime(lp(dest)))
+        except OSError:
+            pass
+        if self.cache_file:
+            try:
+                save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+            except Exception:
+                pass
+        print("%s%s %s: %s file%s, %s -> %s%s, checked (every file there, sizes and CRC OK)." % (
+            _face_pre(), T.mark("done"), dest, T.count(len(entries)), "" if len(entries) == 1 else "s", hs(total),
+            hs(size), " (%d%%)" % round(100.0 * size / total) if total else ""))
+        rows2 = []
+        for p, _ in srcs:
+            try:
+                st = os.lstat(lp(p))
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                now = folder_now(p)[1]
+                rows2.append(("folder", now.size, now.newest, p))
+            else:
+                rows2.append(("file", st.st_size, st.st_mtime, p))
+        if not rows2:
+            return
+        print("\nThe original%s can go now (all %s in the archive, checked)." % (
+            "" if len(rows2) == 1 else "s", "of it is" if len(rows2) == 1 else "of them are"))
+        self.last_rows = ("zipped OK into %s" % os.path.basename(dest), rows2)
+        self.nav_desc = None
+        self.do_delete("all" + ("" if IS_WIN else " --permanent"))
+
+    def _zip_make(self, entries, dirs, tmp, job):
+        import zipfile
+        try:
+            with zipfile.ZipFile(lp(tmp), "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                for d in dirs:
+                    zf.writestr(zipfile.ZipInfo(d), b"")
+                for k, (src, arc, size) in enumerate(entries, 1):
+                    job.set(k - 1, arc)
+                    ct = zipfile.ZIP_STORED if os.path.splitext(arc)[1].lower() in self.ZIP_STORED_EXT \
+                        else zipfile.ZIP_DEFLATED
+                    try:
+                        zf.write(lp(src), arc, compress_type=ct)
+                    except ValueError:              # a date before 1980: zip can't hold it - store 1980
+                        zi = zipfile.ZipInfo(arc, (1980, 1, 1, 0, 0, 0))
+                        zi.compress_type = ct
+                        with open(lp(src), "rb") as fh, zf.open(zi, "w", force_zip64=True) as out:
+                            shutil.copyfileobj(fh, out, 1 << 20)
+        except (OSError, zipfile.LargeZipFile, RuntimeError) as ex:
+            return str(ex) or ex.__class__.__name__
+        return None
+
+    @staticmethod
+    def _zip_check(tmp, entries, dirs):
+        """Read the new zip back: every file there, right size, CRC tests OK, and the originals didn't change."""
+        import zipfile
+        try:
+            with zipfile.ZipFile(lp(tmp)) as zf:
+                bad = zf.testzip()
+                if bad:
+                    return "%s did not test OK inside the archive" % bad
+                got = {i.filename: i.file_size for i in zf.infolist() if not i.is_dir()}
+        except (zipfile.BadZipFile, OSError, RuntimeError, zlib.error) as ex:
+            return "the archive did not read back (%s)" % (str(ex) or ex.__class__.__name__)
+        for src, arc, size in entries:
+            if got.get(arc) != size:
+                return "%s is missing or the wrong size inside" % arc
+            try:
+                if os.path.getsize(lp(src)) != size:
+                    return "%s changed while it was zipped" % src
+            except OSError:
+                return "%s went away while it was zipped" % src
+        if len(got) != len(entries):
+            return "the archive holds %d files, %d were expected" % (len(got), len(entries))
+        return None
+
+    def _zip_make_7z(self, exe, srcs, tmp, job):
+        for k, (p, base) in enumerate(srcs, 1):
+            job.set(k - 1, base)
+            parent, name = os.path.dirname(p.rstrip("\\/")), os.path.basename(p.rstrip("\\/"))
+            code, out = _run_out([exe, "a", "-t7z", "-y", "-bso0", "-bsp0", lp(tmp), name], timeout=86400,
+                                 cwd=parent)
+            if code != 0:
+                return "7-Zip stopped (%s)" % ((out or "").strip().splitlines() or ["code %s" % code])[-1][:200]
+        return None
+
+    @staticmethod
+    def _zip_check_7z(exe, tmp, entries):
+        code, out = _run_out([exe, "t", "-bso0", "-bsp0", lp(tmp)], timeout=86400)
+        if code != 0:
+            return "7-Zip's own test of the archive failed (%s)" % ((out or "").strip()[:200] or code)
+        listing = archive_list_7z(exe, tmp)
+        if listing is None:
+            return "7-Zip could not list the archive"
+        got = {a.replace("\\", "/"): sz for a, sz, isdir, enc in listing if not isdir}
+        for src, arc, size in entries:
+            if got.get(arc) != size:
+                return "%s is missing or the wrong size inside" % arc
+        return None
 
     def do_unzip(self, arg):
         r"""unzip [<#s>] [skip|replace|new]   unzip every .zip in the folder you are in, each into its own folder
@@ -22386,7 +22919,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                  can't use are refused; each zip is unpacked into a temporary folder (Name.dsize-partial-xxxx), checked (CRC and size),
                  and only then given its name; it stops before the disk would fill.
                  Afterwards it offers to delete the zips that unzipped OK - with the usual list and typed phrase
-                 (anything else keeps them). Undo takes back the new folders."""
+                 (anything else keeps them). Undo takes back the new folders.
+                 2.1.2: .7z and .rar too, through 7-Zip when it is paired (apps); checked the same way."""
         words = arg.split()
         answer_all = None
         for w in list(words):
@@ -22395,6 +22929,10 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 answer_all = "new" if lw == "again" else lw
                 words.remove(w)
         here = self.cur.path()
+        words = [w for w in words if w.lower() not in ("delete", "tidy")]   # the zips are always offered for delete
+        exe7 = app_ready("7zip")                         # 2.1.2: .7z and .rar through 7-Zip when it is paired
+        exts = (".zip", ".7z", ".rar") if exe7 else (".zip",)
+        what = "a .zip, .7z or .rar file" if exe7 else "a .zip file"
         if words:
             if words[0].lower() in ("here", "all", "."):
                 words = words[1:]
@@ -22402,22 +22940,29 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             rows = self._pick(" ".join(words), "unzip")
             if not rows:
                 return
-            zips = [r[3] for r in rows if r[0] == "file" and r[3].lower().endswith(".zip")]
+            zips = [r[3] for r in rows if r[0] == "file" and r[3].lower().endswith(exts)]
             if len(zips) < len(rows):
-                print(T.c("meta", "  (%d picked item%s not a .zip file - left out)" % (
-                    len(rows) - len(zips), " is" if len(rows) - len(zips) == 1 else "s are")))
+                print(T.c("meta", "  (%d picked item%s not %s - left out)" % (
+                    len(rows) - len(zips), " is" if len(rows) - len(zips) == 1 else "s are", what)))
         else:
             try:
-                zips = sorted((e.path for e in os.scandir(lp(here)) if e.is_file() and e.name.lower().endswith(".zip")),
+                zips = sorted((e.path for e in os.scandir(lp(here)) if e.is_file() and e.name.lower().endswith(exts)),
                               key=lambda p: p.lower())
+                if not exe7:
+                    other = [e.name for e in os.scandir(lp(here)) if e.is_file() and
+                             e.name.lower().endswith((".7z", ".rar"))]
+                    if other:
+                        print(T.c("meta", "  (%d .7z / .rar file%s here: dsize opens those through 7-Zip - apps)" % (
+                            len(other), "" if len(other) == 1 else "s")))
             except OSError as ex:
                 print("Can't read %s: %s" % (here, ex))
                 return
             zips = [disp(p) for p in zips]
         if not zips:
-            print("No .zip files %s." % ("picked" if words else "in %s (unzip <#s> picks them from a list)" % here))
+            print("No %s files %s." % ("/".join(e[1:] for e in exts), "picked" if words else
+                                         "in %s (unzip <#s> picks them from a list)" % here))
             return
-        plans = [self._zip_plan(z) for z in zips]
+        plans = [self._zip_plan_7z(z, exe7) if not z.lower().endswith(".zip") else self._zip_plan(z) for z in zips]
         print("%s%d zip file%s%s" % (C["b"], len(plans), "" if len(plans) == 1 else "s", C["x"]))
         todo = []
         for i, pl in enumerate(plans, 1):
@@ -24635,6 +25180,7 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         print("          last | last list | last <batch>  (where the last copy/move/paste/keep put things, numbered)"
               " | move last <folder>")
         print("          mkdir <name> | rename <#> <new name> | unzip [<#s>] [skip|replace|new] (every zip here into its own folder)")
+        print("          zip <#s|here> [to <file>] [7z] (one checked archive; then the originals can go)")
         print("%sMemory  %s  mem | mem add <#s|path> | mem cd <#> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
               % (C["b"], C["x"]))
         print("          basket (kept until cleared): mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s>"
@@ -24684,6 +25230,7 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
               % (C["b"], C["x"]))
         print("%sSettings%s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"
               % (C["b"], C["x"]))
+        print("          zebra [on|light|off] (faint shade behind every second row of a numbered list) | apps (helper apps)")
         print("          wt [on|off|test|now] (double-click opens Windows Terminal) | admin (reopen as Administrator)")
         print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
         print("          version | quit       (help <command> for details%s)"
