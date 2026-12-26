@@ -2028,7 +2028,7 @@ def term_settings(look="deepsea", size=12):
                                     "Windows.Terminal.VisualStudio", "Windows.Terminal.SSH"]),
         ("newTabMenu", [{"type": "profile", "profile": TERM_PROFILE}]),
         ("theme", TERM_LOOKS[look]["title"]),
-        ("initialCols", 124), ("initialRows", 36), ("centerOnLaunch", True),
+        ("initialCols", 110), ("initialRows", 30), ("centerOnLaunch", True),
         ("tabWidthMode", "titleLength"), ("showTabsInTitlebar", True), ("alwaysShowTabs", True),
         ("useAcrylicInTabRow", False), ("copyFormatting", "none"),
         ("profiles", {"defaults": {}, "list": [collections.OrderedDict((
@@ -2162,6 +2162,22 @@ def own_arrived(ident):
     return True
 
 
+def own_cells(size, area=None):
+    """(columns, rows) for a new window: 124 x 36, less where the screen (its work area, in 96-dpi pixels) is
+    smaller, so the window never opens partly off the screen."""
+    if area is None:
+        try:
+            import ctypes
+            r = (ctypes.c_long * 4)()
+            if not ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, r, 0):       # SPI_GETWORKAREA
+                return 110, 30
+            area = r[2] - r[0], r[3] - r[1]
+        except Exception:
+            return 110, 30
+    cw, ch = 9.4 * size / 12.0, 19.0 * size / 12.0              # one Cascadia Mono cell at 12 pt is 9.4 x 19
+    return max(60, min(124, int((area[0] - 60) / cw))), max(15, min(36, int((area[1] - 70) / ch)))
+
+
 def start_own(exe, argv, cwd=None, wait=None):
     """Open dsize in its own window and wait until it reports from there. '' when it did, else why not."""
     import subprocess
@@ -2176,7 +2192,7 @@ def start_own(exe, argv, cwd=None, wait=None):
     title = TERM_TITLE + (" (Administrator)" if is_elevated() else "")
     inner = [sys.executable] + (["-I"] if sys.flags.isolated else []) + [os.path.abspath(__file__)] + list(argv) + \
         ["--no-wt", "--own-term", ident]
-    line = subprocess.list2cmdline([exe, "-w", "new", "new-tab", "-p", TERM_PROFILE, "--title", title,
+    line = subprocess.list2cmdline([exe, "-w", "new", "--size", "%d,%d" % own_cells(term_size()), "new-tab", "-p", TERM_PROFILE, "--title", title,
                                     "-d", cwd or os.getcwd()]) + " " + \
         subprocess.list2cmdline(inner).replace(";", "\\;")
     try:

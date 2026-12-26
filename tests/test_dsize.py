@@ -2377,6 +2377,20 @@ class TestOwnTerminal213(Base):
         self.assertIn(dsize.TERM_PROFILE, seen[0])
         self.assertEqual([f for f in os.listdir(dsize.data_dir()) if f.startswith("term-")], [])
 
+    def test_window_fits_the_screen(self):
+        self.assertEqual(dsize.own_cells(12, (1920, 1040)), (124, 36))
+        for area in ((1024, 720), (1093, 574), (1280, 680)):
+            c, r = dsize.own_cells(12, area)
+            self.assertLessEqual(c * 9.4 + 40, area[0])
+            self.assertLessEqual(r * 19 + 50, area[1])
+        self.assertLess(dsize.own_cells(24, (1366, 728))[0], 80)
+
+    def test_launchers_check_a_copy_of_cmdcmdline(self):
+        folder = os.path.join(os.path.dirname(HERE), "packaging", "windows")
+        for f in glob.glob(os.path.join(folder, "*.cmd")):
+            with open(f, encoding="utf-8") as h:
+                self.assertNotIn("!cmdcmdline:", h.read(), f)       # replacing in it changes it for good
+
     def test_window_that_comes_too_late_closes_again(self):
         ids = []
         seen, p = self.fake_window(ids.append)

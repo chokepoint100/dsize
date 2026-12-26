@@ -64,6 +64,9 @@ $w = Wait-For "dsize's own window opens" { Find-Window }
 Wait-For "dsize runs in it, and a screen reader can read it" { (Window-Text) -match "Old backups" } | Out-Null
 if ($w.Current.Name -notmatch "DSIZE - disk space auditor") { throw "FAILED: title is '$($w.Current.Name)'" }
 Write-Host "OK   title: $($w.Current.Name)"
+$r = $w.Current.BoundingRectangle; $area = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+if ($r.Left -lt -10 -or $r.Top -lt -10 -or $r.Right -gt $area.Right + 10 -or $r.Bottom -gt $area.Bottom + 10) { throw "FAILED: window $r is partly off the screen $area" }
+Write-Host "OK   the window fits the screen: $r in $area"
 Wait-For "the first console closes" { $start.HasExited } | Out-Null
 Start-Sleep 2
 Type-Line "terminal test"
