@@ -14446,7 +14446,7 @@ def sift_server(session):
 
 MPV_HELP = ("Darkroom keys:  Right/Left next/previous  -  1-5 rate  -  0 worst  -  K keep  -  X reject  -  - take off"
             "\nU undo  -  Shift+Right next unrated  -  J/L or Up/Down: back/forward 10 s (Shift+Up/Down 60 s)"
-            "\nSpace play/pause  -  / * volume  -  M mute  -  F full screen  -  Z 100%  -  Esc pause  -  q close")
+            "\nSpace play/pause  -  / * volume  -  M mute  -  F full screen  -  Z 100%  -  Esc or q close")
 
 
 def sift_mpv(session, exe):
@@ -14964,7 +14964,7 @@ class LabsMixin(object):
             print(T.hint("             Shift+Right next unrated | J/L or Up/Down back/forward 10 s | Shift+Up/Down 60 s"
                          " | Space play/pause"))
             print(T.hint("             / and * volume down/up | M mute | F full screen | Z zoom 100% | ? or H all keys"
-                         " | Esc pause | q close mpv"))
+                         " | Esc or q close mpv (sift resume goes on)"))
         else:
             print(T.hint("Page: buttons for everything; keys: Right/Left move | 1-5 rate | 0 worst | K keep | X reject |"
                          " - take off | U undo | Shift+Right next unrated"))
@@ -15468,7 +15468,7 @@ class LabsMixin(object):
             mine = r.get("mine")
             if mine:
                 print(T.c("ok" if mine["v"] == "lossless" else "error",
-                          "        * Your verdict (%s, from the spectrum): %s.  dsize on its own said: %s" % (
+                          "        * User verdict (%s, from the spectrum): %s.  dsize on its own said: %s" % (
                               mine["at"][:10], mine["v"].upper(), tag.get(r["dsize_code"], ("", r["dsize_code"]))[1])))
             rows.append(("file", r["size"], r["mtime"], r["path"]))
         c = collections.Counter(r["code"] for r in results)
@@ -15476,7 +15476,7 @@ class LabsMixin(object):
                                          ", ".join("%d %s" % (n, tag.get(k, ("", k))[1].lower()) for k, n in c.most_common()),
                                          C["x"]))
         if any(r.get("mine") for r in shown):
-            print(T.hint("  * = your own verdict after looking at the spectrum (sift spec <#> clear takes it off)"))
+            print(T.hint("  * = user verdict after looking at the spectrum (sift spec <#> clear takes it off)"))
         self.remember("sift trueflac %s" % got[1], rows)
         print(T.hint("Next: sift spec <#> (see it and give your own verdict) | rate 3 d | mem add 2 | move 1-3 D:\\Check"
                      "   (a strong hint, not proof)"))
@@ -15551,7 +15551,7 @@ class LabsMixin(object):
         print("Spectrum page: %s%s" % (out, "" if not why else "  (%s)" % why))
         mine = verdict_get(p)
         if mine:
-            print(T.hint("  Your verdict so far: %s (%s)" % (mine["v"].upper(), mine["at"][:10])))
+            print(T.hint("  User verdict so far: %s (%s)" % (mine["v"].upper(), mine["at"][:10])))
         try:
             ans = input("After looking at it, your verdict?  L = lossless   Y = lossy / low quality   "
                         "Enter = skip: ").strip().lower()
@@ -15574,7 +15574,7 @@ class LabsMixin(object):
         elif v == "-":
             print("%s Verdict taken off: %s" % (T.mark("ok"), os.path.basename(p)))
         else:
-            print("%s Recorded: %s is %s (your verdict). sift trueflac shows it beside dsize's own." % (
+            print("%s Recorded: %s is %s (user verdict). sift trueflac shows it beside dsize's own." % (
                 T.mark("ok"), os.path.basename(p), v.upper()))
             if v == "lossy":
                 print(T.hint("  To sort it out later:  rate <#> d  then  review *D  or  move ..."))
@@ -15591,7 +15591,8 @@ SIFT_HELP = r"""sift [here|#s|mem|path] [photos|videos|audio|all] [unrated] [old
                  screen reader hears the name and rating; Keyboard keys on/off when keys clash (remembered)
    keys          Right/Left move | 1-5 rate | 0 worst | K keep (*K) | X or Del reject (*D) | - take off | U undo
                  Shift+Right next unrated | Z zoom 100% | Space play/pause | J/L back/forward 10 s (mpv: also
-                 Up/Down; Shift+Up/Down 60 s) | A auto-advance | ? keys | Esc pause | q closes mpv
+                 Up/Down; Shift+Up/Down 60 s) | A auto-advance | ? keys | Esc pauses the page
+                 session; in mpv Esc or q closes the window (sift resume goes on)
                  Ratings go into review (rate / review / delete review *D ...): rating never changes a file.
 sift status      how far, how many of each rating          sift stop   close the viewer (the session is kept)
 sift resume      open the saved session where it stopped   sift next | prev | unrated | undo | rate <0-5|k|x|->

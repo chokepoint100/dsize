@@ -26,7 +26,11 @@ Mark OK or X, and for X note what you saw. If the window doesn't open, type `ter
 - [ ] In a PowerShell window that is already open, run `.\dsize.cmd D:\` (any folder): dsize stays in that window.
 - [ ] Your normal Windows Terminal looks as before: same colours, profiles and settings.
 
-## 5. Choosing another window, and the backup
+## 5. Your two notes from 2.1.2
+- [ ] `sift videos` (Darkroom on): the last Keys line says "Esc or q close mpv". Press Esc in mpv: it closes, and `sift resume` goes on.
+- [ ] `sift trueflac` in your audio test folder: the line under your marked file says "User verdict".
+
+## 6. Choosing another window, and the backup
 - [ ] `terminal pc`, quit, double-click: dsize opens in the PC's own Windows Terminal.
 - [ ] `terminal classic`, quit, double-click: it stays in the window that opens first.
 - [ ] `terminal own`, quit. Rename the `terminal` folder to `terminal-off`, double-click `dsize.cmd`: dsize still opens, in the PC's Windows Terminal. Rename the folder back.

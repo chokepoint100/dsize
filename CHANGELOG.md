@@ -17,6 +17,8 @@ dsize now brings its own window. Until now it opened in whatever terminal the PC
 
 ### Changed
 - `wt on` now means "this PC's own Windows Terminal instead of dsize's own window". An earlier `wt off` still counts: dsize stays in the classic console until you type `terminal own`.
+- `sift trueflac` and `sift spec` say **User verdict** instead of "Your verdict", so it is clear who gave it.
+- The mpv key lines say that **Esc closes the window**, like q (they said "pause"). Space plays and pauses. `sift resume` carries on.
 - The window opens at 124 x 36 characters, or smaller when the screen is smaller.
 - The portable zip grows from 10 MB to about 21 MB. `tools/build_portable.py --no-terminal` builds the small one.
 

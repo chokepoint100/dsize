@@ -32,7 +32,7 @@ Start in a folder: `sift` (or `sift photos`, `sift videos`, `sift audio`, `sift 
 
 **Keys:** Right/Left move, 1-5 rate, 0 worst, K keep, X or Del reject, `-` take off, U undo,
 Shift+Right next unrated, Z zoom 100%, Space play/pause, J/L back/forward 10 seconds (in mpv also Up/Down),
-A auto-advance, ? all keys, Esc pause. Closing mpv (q) closes the session; dsize says where you got to.
+A auto-advance, ? all keys, Esc pauses (on the page) or closes the window (in mpv). Closing mpv (Esc or q) closes the session; dsize says where you got to.
 
 **Safety**
 - Rating never changes a file. Ratings go into dsize's review ratings.

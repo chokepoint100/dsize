@@ -6621,7 +6621,7 @@ class TestLabsDarkroom(Base):
             self.assertIn("Recorded: from-mp3.flac is LOSSY", out)
             self.assertEqual(dsize.verdict_get(f)["v"], "lossy")
             out = self.run_cmd(b, "sift trueflac")
-            self.assertIn("Your verdict", out)
+            self.assertIn("User verdict", out)
             out = self.run_cmd(b, "sift spec 1 lossless")
             self.assertEqual(dsize.verdict_get(f)["v"], "lossless")
             self.run_cmd(b, "sift spec 1 clear")
