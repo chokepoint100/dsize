@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-24.04]
         python: ["3.9", "3.11"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -18,6 +18,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Unit tests
+        # Keep test folders out of C:\Users\...\AppData\Local\Temp: dsize treats AppData as
+        # app data and leaves it out of dupes, empty, hunt, lock and so on, as it should.
+        # (runner.temp is only available at step level.)
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
         run: python -m unittest discover -s tests -v
       - name: Starts and prints its version
         run: python dsize.py --version

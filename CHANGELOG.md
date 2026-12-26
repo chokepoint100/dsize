@@ -4,6 +4,14 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [Unreleased]
+
+### Fixed
+- **Copying a folder failed on Python 3.9 and 3.10** (running `dsize.py` from source; the portable zip uses Python 3.11 and was not affected): `keep`, `collect`, `copy` and other folder copies stopped with "The filename, directory name, or volume label syntax is incorrect" because the top folder's path ended in `\.`, which older Python leaves in a `\\?\` long path. Found by the first GitHub test run.
+
+### Tests
+- The automated tests now run on GitHub for Windows and Linux with Python 3.9 and 3.11. They needed Windows-aware fixes: test folders outside AppData (which dsize rightly leaves out), no real browser, Explorer or registry use, names Windows can store, and the no-Recycle-Bin phrases where a test types them.
+
 ## [2.0.3] - 2026-12-20
 
 Chokepoint Labs' 2.0.2 sheet was all OK except `help more` / `help all`. This release fixes that and adds his `print help` request.

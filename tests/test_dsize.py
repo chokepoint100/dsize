@@ -44,6 +44,14 @@ def slurp(path, mode="r"):
         return f.read()
 
 
+# Names with HTML characters for the escaping tests. Windows can't store < > in a name, so there the
+# names keep only the characters it allows (& ' and brackets).
+EVIL_DIR = "x&y 'b' (i)" if dsize.IS_WIN else "<b>x&y<i>"
+EVIL_FILE = "alert(1) & 'img' x.bin" if dsize.IS_WIN else "<script>alert(1)<img src=x>.bin"
+LONG = "\\\\?\\"     # Windows extended-length path prefix
+EVIL_DIR_ESC = "x&amp;y" if dsize.IS_WIN else "&lt;b&gt;x&amp;y&lt;i&gt;"
+
+
 def age(path, seconds):
     """Make a file look older, so a later change is clearly newer than the scan."""
     t = time.time() - seconds
@@ -51,6 +59,10 @@ def age(path, seconds):
 
 
 class Base(unittest.TestCase):
+    # On Windows, classes whose tests type the no-Recycle-Bin phrases (as on Linux) set this, so the runner's
+    # drive is treated as one without a Recycle Bin; the Recycle Bin itself has its own Windows-only tests.
+    NO_BIN = False
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="dsize_test_")
         self.root = os.path.join(self.tmp, "disk")
@@ -61,6 +73,14 @@ class Base(unittest.TestCase):
         self.patches = [mock.patch.dict(os.environ, {"LOCALAPPDATA": self.data}),
                         mock.patch.object(dsize, "documents_dir", lambda: self.docs),
                         mock.patch.object(dsize, "_cloud_roots", [])]
+        if dsize.IS_WIN:
+            # never offer to register .dee files in the PC's registry during tests
+            self.patches.append(mock.patch.object(dsize, "dee_registered", lambda: True))
+            # never start a real browser, player or Explorer window (they keep test files open)
+            self.patches.append(mock.patch.object(dsize, "launch", lambda p: None))
+            self.patches.append(mock.patch.object(dsize, "explorer_select", lambda p: None))
+            if self.NO_BIN:
+                self.patches.append(mock.patch.object(dsize, "no_recycle_bin", lambda p: "test drive"))
         for p in self.patches:
             p.start()
         # sample tree
@@ -81,7 +101,15 @@ class Base(unittest.TestCase):
         def onerr(func, path, *_):
             os.chmod(path, stat.S_IWRITE)
             func(path)
-        shutil.rmtree(self.tmp, onerror=onerr)
+        # the \\?\ prefix lets Windows remove names it can't normally handle (trailing dot, over 260 characters)
+        for attempt in range(5):        # Windows can hold a just-closed file for a moment (virus scan)
+            try:
+                shutil.rmtree(LONG + self.tmp if dsize.IS_WIN else self.tmp, onerror=onerr)
+                break
+            except OSError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.5)
 
     def browser(self, root=None):
         sc = dsize.Scanner(root or self.root, quiet=True)
@@ -731,6 +759,7 @@ class TestTheme(Base):
                 self.assertNotIn(ch, line)
         j = dsize.Job("comparing", total=4)
         j.n = 2
+        j.t0 = time.time() - 0.5                                  # a measurable rate on any clock
         frames = {dsize._ANSI_RE.sub("", j._render(k)[0]) for k in range(8)}
         self.assertEqual(len(frames), 1, frames)
         self.assertRegex(frames.pop(), r"^  comparing 2/4 \(50%\) · elapsed 00:00 · ETA \d\d:\d\d$")
@@ -2155,7 +2184,8 @@ class TestWt1127(Base):
         la = os.path.join(self.tmp, "la")
         alias = write(os.path.join(la, "Microsoft", "WindowsApps", "wt.exe"), 0)
         with mock.patch.object(dsize.shutil, "which", lambda n: None), \
-                mock.patch.dict(os.environ, {"LOCALAPPDATA": la}):
+                mock.patch.object(dsize, "IS_WIN", False), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": la}):     # no App Paths registry lookup
             self.assertEqual(dsize.find_wt(), (alias, "app execution alias"))
             os.remove(alias)
             self.assertEqual(dsize.find_wt(), (None, ""))
@@ -2550,7 +2580,7 @@ class TestGather113(Base):
         n = self.ls_index(b, "b")
         dest = os.path.join(self.tmp, "Gathered")
         out = self.run_cmd(b, "collect %d to %s flat" % (n, dest), "y")
-        self.assertTrue(os.path.exists(os.path.join(dest, "b", "deep", "y.bin")))
+        self.assertTrue(os.path.exists(os.path.join(dest, "b", "deep", "y.bin")), out)
         self.run_cmd(b, "ls")
         out = self.run_cmd(b, "collect %d to %s" % (n, os.path.join(self.folder_b, "inner")), "y")
         self.assertIn("into itself", out)
@@ -2903,6 +2933,8 @@ class TestRecycleBin114(Base):
 
 # ---------- 1.14.1: folders + labels in mem, layout, keep ----------
 class TestKeep1141(Base):
+    NO_BIN = True
+
     def mem_add(self, b, *paths):
         for p in paths:
             self.run_cmd(b, 'mem add "%s"' % p)
@@ -3382,6 +3414,8 @@ class TestWhoUses1147(Base):
 
 # ---------------- 1.15: seal / unseal (.dee) ----------------
 class TestSeal115(Base):
+    NO_BIN = True
+
     PW = "correct horse battery staple"
 
     def setUp(self):
@@ -3613,7 +3647,7 @@ class TestReports115(Base):
         Base.tearDown(self)
 
     def test_export_html_report(self):
-        evil = write(os.path.join(self.root, "<b>x&y<i>", "<script>alert(1)<img src=x>.bin"), 11 * MB)
+        evil = write(os.path.join(self.root, EVIL_DIR, EVIL_FILE), 11 * MB)
         b = self.browser()
         out = self.run_cmd(b, "export html")
         self.assertIn("report saved", out)
@@ -3625,13 +3659,13 @@ class TestReports115(Base):
         self.assertIn("Chokepoint Labs", page)
         self.assertNotIn("<img src=x>", page)             # names are escaped everywhere
         self.assertNotIn("<script>alert", page)
-        self.assertIn("&lt;b&gt;x&amp;y&lt;i&gt;", page)
+        self.assertIn(EVIL_DIR_ESC, page)
         data = re.search(r'id="tm-data">(.*?)</script>', page, re.S).group(1)
         tree = dsize.json.loads(data)
         self.assertEqual(tree["s"], b.top_node.size)
         names = [c["n"] for c in tree["c"]]
         self.assertIn("a", names)
-        self.assertIn("<b>x&y<i>", names)
+        self.assertIn(EVIL_DIR, names)
         self.assertNotIn("http", page)                    # self-contained: nothing loaded from the internet
         self.assertIn("export html", self.run_cmd(b, "export"))      # plain export stays CSV, hints html
         self.assertTrue(glob.glob(os.path.join(self.docs, "dsize_reports", "export_*.csv")))
@@ -4151,6 +4185,8 @@ class TestSpeed116(Base):
 
     def test_extension_table_matches_splitext(self):
         names = [".bashrc", "..x", "a.", "a.b.c", "...", "x..y", ".a.b", "README", "..z", "Photo.JPG", "v.Mp4"]
+        if dsize.IS_WIN:
+            names = [n for n in names if not n.endswith(".")]    # Windows drops a trailing dot from a name
         for n in names:
             write(os.path.join(self.root, "names", n), 10)
         sc = dsize.Scanner(os.path.join(self.root, "names"), quiet=True)
@@ -4844,6 +4880,8 @@ class TestHuntProfileWord1166(TestHunt115):
 
 # ---------- 1.17 tidy: history / undo, rename for many, tweak, safepoint, lock / unlock, longpaths ----------
 class TestTidy117(Base):
+    NO_BIN = True
+
     PW = "correct horse battery staple"
 
     def setUp(self):
@@ -5048,7 +5086,8 @@ class TestTidy117(Base):
         b = self.browser()
         deep = os.path.join(self.root, "L", "x" * 120, "y" * 120)
         write(os.path.join(deep, "f.txt"), 1)
-        write(os.path.join(self.root, "L", "ends with dot."), 1)
+        dot = os.path.join(self.root, "L", "ends with dot.")
+        write(LONG + dot if dsize.IS_WIN else dot, 1)             # Windows needs the prefix to keep the dot
         out = self.run_cmd(b, 'longpaths "%s"' % os.path.join(self.root, "L"))
         self.assertIn("over 260", out)
         self.assertIn("space or a dot", out)
@@ -5057,7 +5096,8 @@ class TestTidy117(Base):
 
     def test_safepoint_off_windows_and_auto_setting(self):
         b = self.browser()
-        self.assertIn("Windows feature", self.run_cmd(b, "safepoint"))
+        with mock.patch.object(dsize, "IS_WIN", False):
+            self.assertIn("Windows feature", self.run_cmd(b, "safepoint"))
         self.assertIn("off", self.run_cmd(b, "safepoint auto"))
         self.assertIn("ON", self.run_cmd(b, "safepoint auto on"))
         self.assertTrue(dsize.load_settings().get("safepoint_auto"))
@@ -5131,7 +5171,7 @@ class TestTree118(Base):
         return out
 
     def test_export_tree_page(self):
-        evil = write(os.path.join(self.root, "<b>x&y<i>", "<script>alert(1)<img src=x>.bin"), 3000)
+        evil = write(os.path.join(self.root, EVIL_DIR, EVIL_FILE), 3000)
         b = self.browser()
         self.run_cmd(b, "ls")
         self.run_cmd(b, "rate 1 d")                       # biggest folder (a) gets *D
@@ -5499,7 +5539,7 @@ class TestFeedback1182(Base):
         self.run_cmd(b, "cd a")
         self.run_cmd(b, "ls files")
         out = self.run_cmd(b, "props all")
-        self.assertIn("TXT file", out)
+        self.assertRegex(out, "TXT file|Text Document")   # Windows gives its own type name
         self.assertIn("opens with", out)
         self.assertEqual(dsize.file_type_info("x", True)[0], "File folder")
 
@@ -5522,7 +5562,7 @@ class TestFeedback1182(Base):
             code = b.view_code
             self.assertIn("\0337\033[", out)                       # up to the first line and back
             self.assertIn(code, out)
-            self.assertNotIn(code, b.prompt)
+            self.assertNotIn(code, b.prompt.replace(b.cur.path(), ""))   # the folder name may hold the 3 letters
             with mock.patch.dict(dsize.C, {"x": "\033[0m"}), mock.patch.object(dsize.shutil, "get_terminal_size",
                                                                              lambda *a: os.terminal_size((100, 3))):
                 out = self.run_cmd(b, "ls")                        # the list is taller than the window
@@ -5683,6 +5723,8 @@ class TestPrintHelp(Base):
 
 # ---------- 2.0.2: unzip every zip in a folder ----------
 class TestUnzip(Base):
+    NO_BIN = True
+
     def setUp(self):
         Base.setUp(self)
         import zipfile
