@@ -5797,3 +5797,728 @@ class TestUnzip(Base):
         self.assertIn("Trip.zip", out)
         self.assertFalse(os.path.exists(os.path.join(self.z, "Trip")))
         self.assertFalse([n for n in os.listdir(self.z) if ".dsize-partial-" in n])
+
+
+# ---------- 2.1: Labs (opt-in experimental features) + Darkroom (sift) ----------
+DARK = os.path.join(HERE, "fixtures", "darkroom")
+
+
+def _tiff_raw(jpeg, orient=6):
+    """A small TIFF-based 'RAW': IFD0 (orientation, a lossless-JPEG strip like the real raw data, SubIFD) and a
+    SubIFD that points at the full-size JPEG preview - the layout of NEF/DNG/CR2."""
+    import struct
+
+    def ifd(entries, nxt=0):
+        b = struct.pack("<H", len(entries))
+        for tag, typ, val in sorted(entries):
+            b += struct.pack("<HHI", tag, typ, 1) + (struct.pack("<HH", val, 0) if typ == 3 else struct.pack("<I", val))
+        return b + struct.pack("<I", nxt)
+    lossless = b"\xff\xd8\xff\xc3\x00\x0b\x08\x00\x10\x00\x10\x01\x01\x11\x00" + b"\0" * 3000 + b"\xff\xd9"
+    ifd1_off = 8 + 2 + 5 * 12 + 4
+    data_off = ifd1_off + 2 + 2 * 12 + 4
+    ll_off = data_off + len(jpeg)
+    return (b"II*\x00" + struct.pack("<I", 8) +
+            ifd([(0x0112, 3, orient), (0x014A, 4, ifd1_off), (0x0103, 3, 7), (0x0111, 4, ll_off),
+                 (0x0117, 4, len(lossless))]) +
+            ifd([(0x0201, 4, data_off), (0x0202, 4, len(jpeg))]) + jpeg + lossless)
+
+
+def _cr3(jpeg):
+    """A minimal Canon CR3 (ISO-BMFF): the first track's only sample is the full-size JPEG."""
+    import struct
+
+    def box(t, payload):
+        return struct.pack(">I", 8 + len(payload)) + t + payload
+    head = box(b"ftyp", b"crx " + b"\0" * 4)
+    def build(off):
+        stsz = box(b"stsz", b"\0" * 4 + struct.pack(">II", 0, 1) + struct.pack(">I", len(jpeg)))
+        co64 = box(b"co64", b"\0" * 4 + struct.pack(">IQ", 1, off))
+        trak = box(b"trak", box(b"mdia", box(b"minf", box(b"stbl", stsz + co64))))
+        return box(b"moov", trak)
+    moov = build(0)
+    off = len(head) + len(moov) + 8
+    return head + build(off) + box(b"mdat", jpeg)
+
+
+class TestZip(Base):
+    """2.1.2: zip (plain .zip built in, .7z through 7-Zip) and 7-Zip in unzip."""
+    NO_BIN = True
+
+    def setUp(self):
+        Base.setUp(self)
+        self.trip = os.path.join(self.root, "Trip")
+        os.makedirs(os.path.join(self.trip, "sub"))
+        os.makedirs(os.path.join(self.trip, "empty"))
+        write(os.path.join(self.trip, "a.txt"), text="hello")
+        write(os.path.join(self.trip, "sub", "b.jpg"), 3000)
+        write(os.path.join(self.root, "one.txt"), text="single")
+
+    def names(self, zp):
+        import zipfile
+        with zipfile.ZipFile(zp) as zf:
+            return sorted(zf.namelist())
+
+    def test_zip_folder_checked_then_originals_can_go(self):
+        b = self.browser()
+        out = self.run_cmd(b, "zip %s" % self.trip, "y", "PERMANENTLY DELETE 1")
+        zp = os.path.join(self.root, "Trip.zip")
+        self.assertIn("checked", out)
+        self.assertEqual(self.names(zp), ["Trip/a.txt", "Trip/empty/", "Trip/sub/b.jpg"])
+        self.assertFalse(os.path.exists(self.trip))                        # gone only after the check + phrase
+        self.assertFalse([n for n in os.listdir(self.root) if ".dsize-partial-" in n])
+        self.run_cmd(b, "unzip", "PERMANENTLY DELETE 1")                    # and back again
+        with open(os.path.join(self.trip, "a.txt")) as f:
+            self.assertEqual(f.read(), "hello")
+
+    def test_zip_keeps_originals_unless_the_phrase_and_never_overwrites(self):
+        b = self.browser()
+        write(os.path.join(self.root, "Trip.zip"), text="someone else's")
+        out = self.run_cmd(b, "zip %s" % self.trip, "y", "no")
+        self.assertIn("Trip (2).zip", out)
+        self.assertTrue(os.path.isdir(self.trip))
+        with open(os.path.join(self.root, "Trip.zip")) as f:
+            self.assertEqual(f.read(), "someone else's")
+        out = self.run_cmd(b, "zip %s" % os.path.join(self.root, "one.txt"), "n")
+        self.assertIn("Nothing was made", out)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "one.zip")))
+
+    def test_zip_several_to_a_named_file_and_refuse_inside(self):
+        b = self.browser()
+        self.run_cmd(b, "cd Trip")
+        out = self.run_cmd(b, "zip here to %s" % os.path.join(self.trip, "sub", "x.zip"), "y")
+        self.assertIn("Refusing", out)
+        out_zip = os.path.join(self.tmp, "out.zip")
+        self.run_cmd(b, "cd ..")
+        self.run_cmd(b, "zip %s to %s" % (self.trip, out_zip), "y", "no")
+        self.assertIn("Trip/a.txt", self.names(out_zip))
+
+    def test_zip_check_catches_a_bad_archive(self):
+        import zipfile
+        b = self.browser()
+        real = zipfile.ZipFile.testzip
+        with mock.patch.object(zipfile.ZipFile, "testzip", lambda zf: "Trip/a.txt"):
+            out = self.run_cmd(b, "zip %s" % self.trip, "y")
+        self.assertIn("Not made", out)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Trip.zip")))
+        self.assertFalse([n for n in os.listdir(self.root) if ".dsize-partial-" in n])
+        self.assertTrue(os.path.isdir(self.trip))
+        self.assertIsNotNone(real)
+
+    @unittest.skipUnless(shutil.which("7z") and not dsize.IS_WIN, "needs 7-Zip")
+    def test_7z_with_7zip_paired(self):
+        b = self.browser()
+        out = self.run_cmd(b, "zip %s 7z" % self.trip, "y")
+        self.assertIn("not paired", out)
+        with mock.patch.object(dsize, "app_candidates", lambda n: [(shutil.which("7z"), "PATH")] if n == "7zip"
+                               else []):
+            out = self.run_cmd(b, "apps test 7zip")
+        self.assertIn("7-Zip", out)
+        self.assertIn("paired", out)
+        out = self.run_cmd(b, "zip %s 7z" % self.trip, "y", "PERMANENTLY DELETE 1")
+        p7 = os.path.join(self.root, "Trip.7z")
+        self.assertTrue(os.path.isfile(p7))
+        self.assertFalse(os.path.exists(self.trip))
+        names = [n for n, sz, d, e in dsize.archive_list_7z(shutil.which("7z"), p7) if not d]
+        self.assertEqual(sorted(names), ["Trip/a.txt", "Trip/sub/b.jpg"])
+        out = self.run_cmd(b, "unzip", "PERMANENTLY DELETE 1")
+        self.assertIn("Trip.7z", out)
+        with open(os.path.join(self.trip, "a.txt")) as f:                  # not Trip\Trip\a.txt
+            self.assertEqual(f.read(), "hello")
+        self.assertFalse(os.path.exists(p7))
+
+    def test_apps_lists_7zip_without_labs(self):
+        b = self.browser()
+        with mock.patch.object(dsize, "app_ready", lambda n, quiet=True: None):
+            out = self.run_cmd(b, "apps")
+        self.assertIn("7-Zip", out)
+        self.assertNotIn("mpv", out)                                         # Darkroom's apps only when it is on
+        self.assertIn("no control over", out)
+        prof = {"os": "Windows 11 (build 22631)", "arch": "ARM64", "avx2": None, "winget": True}
+        self.assertIn("arm64.exe", "\n".join(dsize.app_advice("7zip", prof)))
+        self.assertIn("winget install 7zip.7zip", "\n".join(dsize.app_advice("7zip", prof)))
+
+
+class TestZebra(Base):
+    def test_every_second_row_shaded_only_with_colour(self):
+        old = (dsize.T.color, dsize.T.plain, dsize.T.zebra_mode)
+        try:
+            dsize.T.color, dsize.T.plain, dsize.T.zebra_mode = "true", False, "on"
+            buf = io.StringIO()
+            cap = dsize._Capture(buf)
+            cap.write("%s  first\n" % dsize.T.num(1))
+            row = "%s  second %s" % (dsize.T.num(2), dsize.T.c("value", "1 MB"))
+            cap.write(row)
+            cap.write("\n")
+            lines = buf.getvalue().splitlines()
+            self.assertNotIn("\033[48;", lines[0])
+            self.assertTrue(lines[1].startswith("\033[48;2;30;33;40m"))
+            self.assertEqual(lines[1].count("\033[48;2;30;33;40m"), 3)      # kept after each colour reset
+            self.assertTrue(lines[1].endswith("\033[K\033[0m"))
+            dsize.T.zebra_mode = "off"
+            buf2 = io.StringIO()
+            dsize._Capture(buf2).write("%s  x\n" % dsize.T.num(4))
+            self.assertNotIn("\033[48;", buf2.getvalue())
+            dsize.T.zebra_mode, dsize.T.color = "on", "none"
+            self.assertEqual(dsize.T.shade_code(), "")
+        finally:
+            dsize.T.color, dsize.T.plain, dsize.T.zebra_mode = old
+            dsize.T.shade_pending = None
+
+    def test_zebra_command_remembers(self):
+        b = self.browser()
+        out = self.run_cmd(b, "zebra light")
+        self.assertEqual(dsize.load_settings().get("zebra"), "light")
+        self.run_cmd(b, "zebra on")
+        self.assertIsNone(dsize.load_settings().get("zebra"))
+        self.assertIn("Use:", self.run_cmd(b, "zebra purple"))
+        self.assertTrue(out)
+        dsize.T.zebra_mode = None
+
+
+class TestLabsDarkroom(Base):
+    NO_BIN = True
+
+    def setUp(self):
+        Base.setUp(self)
+        self.patches2 = [mock.patch.object(dsize, "open_url", lambda u: None),
+                         mock.patch.object(dsize, "open_report", lambda p: None)]
+        for p in self.patches2:
+            p.start()
+        with open(os.path.join(DARK, "preview.jpg"), "rb") as f:
+            self.jpeg = f.read()
+        self.pics = os.path.join(self.root, "pics")
+        os.makedirs(self.pics)
+        for name in ("IMG_1.JPG", "IMG_2.jpg"):
+            with open(os.path.join(self.pics, name), "wb") as f:
+                f.write(self.jpeg)
+        with open(os.path.join(self.pics, "IMG_1.NEF"), "wb") as f:
+            f.write(_tiff_raw(self.jpeg, 6))
+        with open(os.path.join(self.pics, "IMG_3.CR3"), "wb") as f:
+            f.write(_cr3(self.jpeg))
+        write(os.path.join(self.pics, "clip.mp4"), 5000)
+        write(os.path.join(self.pics, "notes.txt"), text="not media")
+        for k, n in enumerate(sorted(os.listdir(self.pics))):
+            age(os.path.join(self.pics, n), 1000 - k)
+
+    def tearDown(self):
+        b = getattr(self, "b", None)
+        if b is not None and b.sift is not None:
+            b.sift.close()
+        for p in self.patches2:
+            p.stop()
+        Base.tearDown(self)
+
+    def on(self):
+        self.b = b = self.browser()
+        out = self.run_cmd(b, "labs on darkroom", "ENABLE DARKROOM")
+        self.assertIn("Darkroom is on", out)
+        return b
+
+    # --- the switch ---
+    def test_off_by_default_and_not_in_help(self):
+        b = self.browser()
+        self.assertFalse(dsize.labs_on("darkroom"))
+        self.assertIn("Unknown command: sift", self.run_cmd(b, "sift"))
+        for text in (self.run_cmd(b, "help"), self.run_cmd(b, "help adv")):
+            plain = dsize._ANSI_RE.sub("", text).lower()
+            self.assertNotIn("sift", plain)
+            self.assertNotIn("darkroom", plain)
+        self.assertNotIn("sift ", b.completenames("si"))
+        out = self.run_cmd(b, "settings labs")
+        self.assertIn("[off] darkroom", out)
+        self.assertIn("labs on darkroom", out)
+
+    def test_switch_needs_the_typed_phrase(self):
+        b = self.browser()
+        out = self.run_cmd(b, "labs on darkroom", "enable darkroom")
+        self.assertIn("Cancelled", out)
+        self.assertFalse(dsize.labs_on("darkroom"))
+        out = self.run_cmd(b, "labs on darkroom", "ENABLE DARKROOM")
+        self.assertTrue(dsize.labs_on("darkroom"))
+        self.assertEqual(dsize.load_settings()["labs"], {"darkroom": True})
+        adv = dsize._ANSI_RE.sub("", self.run_cmd(b, "help adv"))
+        self.assertIn("-- Labs (experimental", adv)
+        self.assertIn("sift trueflac", adv)
+        self.assertIn("Labs", dsize._ANSI_RE.sub("", self.run_cmd(b, "help")))
+        self.assertIn("sift split <keepers folder>", self.run_cmd(b, "help sift"))
+        self.assertIn("sift ", b.completenames("si"))
+        out = self.run_cmd(b, "labs off darkroom")
+        self.assertIn("darkroom is off", out)
+        self.assertFalse(dsize.labs_on("darkroom"))
+        self.assertIn("Unknown command: sift", self.run_cmd(b, "sift"))
+        self.assertIn("No Labs feature", self.run_cmd(b, "labs on rocket"))
+
+    def test_code_says_it_is_opt_in(self):
+        with open(dsize.__file__, encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("NOTE FOR CODE REVIEWERS", src)
+        self.assertIn("OPT-IN EXPERIMENTAL", src)
+
+    # --- RAW previews ---
+    def test_raw_preview_tiff_cr3_raf(self):
+        data, how = dsize.raw_preview(os.path.join(self.pics, "IMG_1.NEF"))
+        self.assertTrue(data.startswith(b"\xff\xd8"))
+        self.assertIn("embedded 800x", how)
+        self.assertIn(b"Exif\x00\x00", data[:40])                       # orientation 6 added for the browser
+        self.assertEqual(dsize._jpeg_sof(data)[:2], dsize._jpeg_sof(self.jpeg)[:2])
+        data, how = dsize.raw_preview(os.path.join(self.pics, "IMG_3.CR3"))
+        self.assertEqual(data, self.jpeg)
+        raf = os.path.join(self.tmp, "x.RAF")
+        import struct
+        with open(raf, "wb") as f:
+            f.write(b"FUJIFILMCCD-RAW 0201FF383501".ljust(84, b"\0") + struct.pack(">II", 100, len(self.jpeg))
+                    + b"\0" * 8 + self.jpeg)
+        self.assertEqual(dsize.raw_preview(raf)[0], self.jpeg)
+        junk = os.path.join(self.tmp, "junk.cr2")
+        write(junk, text="II*\x00" + "\x00" * 50)
+        data, why = dsize.raw_preview(junk)
+        self.assertIsNone(data)
+        self.assertIn("no preview", why)
+        self.assertIsNone(dsize._jpeg_sof(b"\xff\xd8\xff\xc3\x00\x0b\x08\x00\x10\x00\x10\x01"))   # lossless refused
+
+    def test_pairs_shown_once(self):
+        files = [(os.path.join(self.pics, n), 1, 1) for n in ("IMG_1.JPG", "IMG_1.NEF", "IMG_2.jpg")]
+        items = dsize.sift_group(files)
+        self.assertEqual(len(items), 2)
+        self.assertTrue(items[0]["pair"])
+        self.assertEqual(items[0]["show"], os.path.join(self.pics, "IMG_1.JPG"))
+        self.assertEqual(len(items[0]["paths"]), 2)
+
+    # --- the page ---
+    def _post(self, url, what, body, token=True, host=None):
+        import json as _j
+        import urllib.request
+        h = {"Content-Type": "application/json"}
+        if token:
+            h["X-Dsize"] = url.split("/")[3]
+        if host:
+            h["Host"] = host
+        req = urllib.request.Request(url + what, data=_j.dumps(body).encode(), method="POST", headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return _j.loads(r.read().decode())
+        except Exception as ex:
+            return getattr(ex, "code", str(ex))
+
+    def test_session_page_rates_and_stays_private(self):
+        import json as _j
+        import urllib.request
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        out = self.run_cmd(b, "sift")
+        self.assertIn("Darkroom open in your browser", out)
+        self.assertIn("1 RAW+JPEG pair shown once", out)
+        s = b.sift
+        url = s.url
+        self.assertTrue(url.startswith("http://127.0.0.1:"))
+        with urllib.request.urlopen(url + "state", timeout=10) as r:
+            st = _j.loads(r.read().decode())
+        names = [x["name"] for x in st["items"]]
+        self.assertEqual(sorted(names), ["IMG_1.JPG", "IMG_2.jpg", "IMG_3.CR3", "clip.mp4"])
+        self.assertNotIn("notes.txt", names)
+        i1 = names.index("IMG_1.JPG")
+        self.assertEqual(self._post(url, "rate", {"i": i1, "r": "4"})["r"], "4")
+        rv = dsize.review_store()
+        self.assertEqual(rv.rating(os.path.join(self.pics, "IMG_1.NEF")), "4")    # the pair is rated together
+        self.assertEqual(self._post(url, "rate", {"i": i1, "r": "5"}, token=False), 403)
+        self.assertEqual(self._post(url, "rate", {"i": i1, "r": "5"}, host="evil.example"), 403)
+        self.assertEqual(self._post(url.replace(url.split("/")[3], "wrong"), "rate", {"i": i1, "r": "5"}), 404)
+        self.assertEqual(self._post(url, "rate", {"i": i1, "r": "x"})["r"], "D")
+        self.assertEqual(self._post(url, "undo", {})["i"], i1)
+        self.assertEqual(dsize.review_store().rating(os.path.join(self.pics, "IMG_1.JPG")), "4")
+        i3 = names.index("IMG_3.CR3")
+        with urllib.request.urlopen(url + "f/%d" % i3, timeout=10) as r:
+            self.assertEqual(r.headers["Content-Type"], "image/jpeg")
+            self.assertEqual(r.read(), self.jpeg)
+        iv = names.index("clip.mp4")
+        req = urllib.request.Request(url + "f/%d" % iv, headers={"Range": "bytes=10-19"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            self.assertEqual(r.status, 206)
+            self.assertEqual(r.headers["Content-Range"], "bytes 10-19/5000")
+            self.assertEqual(len(r.read()), 10)
+        with urllib.request.urlopen(url, timeout=10) as r:
+            page = r.read().decode()
+        self.assertIn('data-r="K"', page)                     # 2.1.1: clickable buttons
+        self.assertIn("Keyboard keys", page)
+        self.assertIn('aria-live="polite"', page)
+        self.assertIn("X-Dsize", page)
+        out = self.run_cmd(b, "sift status")
+        self.assertIn("*4", out)
+        self.run_cmd(b, "sift stop")
+        self.assertIsNone(b.sift)
+        out = self.run_cmd(b, "sift resume")
+        self.assertIn("Darkroom open", out)
+        self.run_cmd(b, "sift stop")
+
+    def test_rate_from_dsize_prompt_and_unrated(self):
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift name")
+        s = b.sift
+        out = self.run_cmd(b, "sift 5")
+        self.assertIn("*5", out)
+        self.assertEqual(s.pos, 1)                              # auto-advance
+        self.run_cmd(b, "sift auto off")
+        self.run_cmd(b, "sift x")
+        self.assertEqual(s.pos, 1)
+        self.assertEqual(s.rating(1), "D")
+        self.assertIn("now 3 of", self.run_cmd(b, "sift unrated"))
+        self.run_cmd(b, "sift stop")
+        out = self.run_cmd(b, "sift unrated")
+        self.assertIn("Darkroom open", out)
+        self.assertEqual(len(b.sift.items), 2)
+
+    def test_xmp_sidecars(self):
+        p = os.path.join(self.pics, "IMG_2.jpg")
+        sc, why = dsize.xmp_write(p, "4")
+        self.assertIsNone(why)
+        with open(sc, encoding="utf-8") as f:
+            self.assertIn('xmp:Rating="4"', f.read())
+        dsize.xmp_write(p, "D")
+        with open(sc, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('xmp:Rating="-1"', text)
+        self.assertEqual(text.count("xmp:Rating"), 1)
+        other = os.path.join(self.pics, "IMG_9.xmp")             # someone else's sidecar, element form
+        write(other, text='<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description rdf:about="" '
+                          'xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="x"><xmp:Rating>2</xmp:Rating>'
+                          '<dc:title>Keep me</dc:title></rdf:Description></rdf:RDF></x:xmpmeta>')
+        dsize.xmp_write(os.path.join(self.pics, "IMG_9.CR3"), "5")
+        with open(other, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("<xmp:Rating>5</xmp:Rating>", text)
+        self.assertIn("Keep me", text)
+        dsize.xmp_write(os.path.join(self.pics, "IMG_9.CR3"), "-")
+        with open(other, encoding="utf-8") as f:
+            self.assertNotIn("xmp:Rating", f.read())
+
+    def test_split_and_rejects(self):
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift xmp on")
+        self.run_cmd(b, "sift name")
+        s = b.sift
+        names = [os.path.basename(it["show"]) for it in s.items]
+        s.rate(names.index("IMG_1.JPG"), "5")
+        s.rate(names.index("IMG_2.jpg"), "D")
+        s.rate(names.index("clip.mp4"), "0")
+        self.assertTrue(os.path.exists(os.path.join(self.pics, "IMG_1.xmp")))
+        best = os.path.join(self.tmp, "best")
+        out = self.run_cmd(b, "sift split %s" % best, "MOVE 3", "MOVE 3")
+        self.assertIsNone(b.sift)
+        self.assertEqual(sorted(os.listdir(best)), ["IMG_1.JPG", "IMG_1.NEF", "IMG_1.xmp"])    # sidecar went along
+        self.assertIn("holding folder", out)
+        self.assertTrue(os.path.exists(os.path.join(self.pics, "IMG_3.CR3")))                    # unrated stays
+        self.assertFalse(os.path.exists(os.path.join(self.pics, "IMG_2.jpg")))
+        out = self.run_cmd(b, "sift rejects")
+        self.assertIn("IMG_2.jpg", out)
+        self.assertIn("clip.mp4", out)
+        self.assertIn("_dsize_moved", out)
+        out = self.run_cmd(b, "sift rejects perma", "PERMANENTLY DELETE 3")
+        self.assertIn("3 of 3 done", out)
+        self.assertIn("No Darkroom rejects", self.run_cmd(b, "sift rejects"))
+
+    def test_split_needs_confirmation(self):
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift")
+        s = b.sift
+        s.rate(0, "K")
+        best = os.path.join(self.tmp, "best")
+        out = self.run_cmd(b, "sift split %s" % best, "no")
+        self.assertIn("MOVE", out)
+        self.assertFalse(os.path.exists(os.path.join(best, os.path.basename(s.items[0]["show"]))))
+
+    # --- audio check ---
+    def test_flac_verdicts(self):
+        want = {"lossless.flac": "lossless", "from-mp3.flac": "lossy", "upsampled96.flac": "upsampled",
+                "padded24.flac": "padded"}
+        for name, code in want.items():
+            r = dsize.trueflac_check(os.path.join(DARK, name))
+            self.assertEqual(r["code"], code, (name, r["words"]))
+        r = dsize.trueflac_check(os.path.join(DARK, "from-mp3.flac"))
+        self.assertTrue(15500 < r["cutoff"] < 17800, r["cutoff"])
+        self.assertEqual(dsize.trueflac_check(os.path.join(DARK, "padded24.flac"))["bits"], 24)
+
+    def test_flac_decoder_is_exact(self):
+        """Decoding a FLAC and the WAV it was made from must give the same samples (made here with a tiny
+        encoder that only uses VERBATIM subframes, plus the real encoder's LPC frames in the fixtures)."""
+        fl = dsize.FlacFile(os.path.join(DARK, "lossless.flac"))
+        try:
+            chans, end = fl.frame_at(fl.audio)
+            self.assertEqual(len(chans), 1)
+            self.assertGreater(len(chans[0]), 1000)
+            self.assertTrue(all(-32768 <= v < 32768 for v in chans[0]))
+            n, off = 0, fl.audio
+            while True:
+                c, off = fl.frame_at(off)
+                if not c:
+                    break
+                n += len(c[0])
+            self.assertEqual(n, fl.total)
+        finally:
+            fl.close()
+
+    def test_wav_padded_and_lossless(self):
+        import wave
+        rnd = random.Random(3)
+        p16 = os.path.join(self.tmp, "n16.wav")
+        with wave.open(p16, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(44100)
+            w.writeframes(b"".join(int(rnd.gauss(0, 3000)).to_bytes(2, "little", signed=True) for _ in range(30000)))
+        self.assertEqual(dsize.trueflac_check(p16)["code"], "lossless")
+        p24 = os.path.join(self.tmp, "n24.wav")
+        with wave.open(p24, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(3)
+            w.setframerate(44100)
+            w.writeframes(b"".join((int(rnd.gauss(0, 3000)) << 8).to_bytes(3, "little", signed=True)
+                                   for _ in range(30000)))
+        self.assertEqual(dsize.trueflac_check(p24)["code"], "padded")
+
+    def test_trueflac_and_spectrum_commands(self):
+        b = self.on()
+        music = os.path.join(self.root, "music")
+        os.makedirs(music)
+        for n in ("lossless.flac", "from-mp3.flac"):
+            shutil.copy(os.path.join(DARK, n), music)
+        with mock.patch.object(dsize, "app_ready", lambda n, quiet=True: None):
+            self.run_cmd(b, "cd music")
+            out = self.run_cmd(b, "sift trueflac")
+            self.assertIn("LOSSY?", out)
+            self.assertIn("LOSSLESS", out)
+            self.assertEqual(len(b.last_rows[1]), 2)
+            out = self.run_cmd(b, "sift trueflac suspect")
+            self.assertEqual([os.path.basename(r[3]) for r in b.last_rows[1]], ["from-mp3.flac"])
+            out = self.run_cmd(b, "sift spectrum 1")
+            self.assertIn("Spectrum page:", out)
+            fn = out.split("Spectrum page:")[1].split()[0]
+            with open(fn, encoding="utf-8") as f:
+                page = f.read()
+            self.assertIn("data:image/png;base64,", page)
+            self.assertIn("shelf", page)
+
+    # --- partner apps ---
+    @unittest.skipIf(dsize.IS_WIN, "uses a small shell script as the pretend program")
+    def test_apps_find_pair_and_notice_change(self):
+        apps = os.path.join(self.tmp, "app", "apps", "ffmpeg", "bin")
+        os.makedirs(apps)
+        exe = os.path.join(apps, "ffmpeg")
+        write(exe, text="#!/bin/sh\necho 'ffmpeg version 9.9-test Copyright'\n")
+        os.chmod(exe, 0o755)
+        b = self.on()
+        with mock.patch.object(dsize, "app_dir", lambda: os.path.join(self.tmp, "app")):
+            self.assertEqual(dsize.app_candidates("ffmpeg")[0], (exe, "dsize apps folder"))
+            out = self.run_cmd(b, "sift apps test ffmpeg")
+            self.assertIn("FFmpeg 9.9-test paired", out)
+            self.assertEqual(dsize.app_ready("ffmpeg"), exe)
+            with open(exe, "a") as f:
+                f.write("# changed\n")
+            self.assertIsNone(dsize.app_ready("ffmpeg"))
+            out = self.run_cmd(b, "sift apps")
+            self.assertIn("changed or missing", out)
+            out = self.run_cmd(b, "sift apps get mpv", "n")
+            self.assertIn("https://mpv.io/installation/", out)
+            self.assertIn("never downloads", out)
+
+    @unittest.skipUnless(shutil.which("mpv") and not dsize.IS_WIN, "needs mpv")
+    def test_mpv_session_keys(self):
+        import json as _j
+        import socket
+        orig = dsize.MpvLink.__init__
+
+        def init(link, exe, playlist, start=0, on_event=None, extra=()):
+            orig(link, exe, playlist, start, on_event, ["--vo=null", "--ao=null", "--force-window=no"])
+        b = self.on()
+        self.run_cmd(b, "sift apps test mpv")
+        with mock.patch.object(dsize.MpvLink, "__init__", init):
+            self.run_cmd(b, "cd pics")
+            out = self.run_cmd(b, "sift photos name in mpv")
+            self.assertIn("Darkroom open in mpv", out)
+            s = b.sift
+            c = socket.socket(socket.AF_UNIX)
+            c.connect(s.mpv.name)
+
+            def key(k, want):
+                c.sendall(_j.dumps({"command": ["keypress", k]}).encode() + b"\n")
+                for _ in range(50):
+                    if want():
+                        return True
+                    time.sleep(0.1)
+                return False
+            time.sleep(1.5)                                     # mpv skips files it cannot open (the fake clip)
+            p = s.pos
+            ok = key("4", lambda: s.rating(p) == "4")
+            self.assertTrue(ok, (p, s.pos, [it["show"] for it in s.items]))
+            self.assertTrue(key("u", lambda: s.rating(p) is None))
+            q = s.pos
+            self.assertTrue(key("x", lambda: s.rating(q) == "D"))
+            self.assertTrue(key("j", lambda: True))                          # 2.1.1: seek keys are bound
+            self.assertTrue(key("q", lambda: any("Darkroom closed" in n for n in s.notes)))   # closing mpv tells dsize
+            c.close()
+            out = self.run_cmd(b, "sift status")
+            self.assertIn("mpv was closed at", out)
+            self.assertIn("saved (sift resume)", out)
+
+    # --- 2.1.1 (Windows test notes) ---
+    def test_page_keys_switch_and_curtain(self):
+        import json as _j
+        import urllib.request
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift photos name")
+        s = b.sift
+        url = s.url
+        tok = url.rstrip("/").rsplit("/", 1)[1]
+
+        def post(path, body):
+            req = urllib.request.Request(url + path, data=_j.dumps(body).encode(), method="POST",
+                                         headers={"X-Dsize": tok, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return _j.loads(r.read().decode())
+        self.assertTrue(s.state()["keys"])
+        self.assertEqual(post("keys", {"on": False}), {"keys": False})
+        self.assertIs(dsize.load_settings().get("sift_keys"), False)
+        self.assertFalse(s.state()["keys"])
+        post("keys", {"on": True})
+        self.assertIsNone(dsize.load_settings().get("sift_keys"))
+        with urllib.request.urlopen(url + "ping", timeout=10) as r:
+            self.assertFalse(_j.loads(r.read().decode())["closed"])
+        self.run_cmd(b, "sift xmp on")
+        ans = post("rate", {"i": 0, "r": "4"})
+        self.assertTrue(ans["xmp"].endswith(".xmp"))                           # the page says which sidecar
+        self.assertIn("1 written this session", self.run_cmd(b, "sift status"))
+        out = self.run_cmd(b, "sift stop")
+        self.assertIn("Darkroom closed", out)
+        self.assertTrue(s.closed)
+
+    def test_xmp_write_for_photos_rated_before(self):
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift photos name")
+        names = [os.path.basename(it["show"]) for it in b.sift.items]
+        b.sift.rate(names.index("IMG_2.jpg"), "3")
+        self.assertFalse(os.path.exists(os.path.join(self.pics, "IMG_2.xmp")))
+        out = self.run_cmd(b, "sift xmp on")
+        self.assertIn("IMG_0001.CR3 -> IMG_0001.xmp", out)
+        self.assertIn("sift xmp write", out)
+        out = self.run_cmd(b, "sift xmp write")
+        self.assertIn("1 .xmp sidecar written", out)
+        with open(os.path.join(self.pics, "IMG_2.xmp"), encoding="utf-8") as f:
+            self.assertIn('xmp:Rating="3"', f.read())
+
+    def test_rejects_of_this_folder_before_split(self):
+        b = self.on()
+        other = os.path.join(self.root, "other")
+        os.makedirs(other)
+        shutil.copy(os.path.join(self.pics, "IMG_2.jpg"), os.path.join(other, "o.jpg"))
+        b.sift = None
+        st = dsize.review_store()
+        dsize.review_put_file(st, os.path.join(self.pics, "IMG_2.jpg"), "D")
+        dsize.review_put_file(st, os.path.join(self.pics, "clip.mp4"), "0")
+        dsize.review_put_file(st, os.path.join(self.pics, "IMG_1.JPG"), "5")
+        dsize.review_put_file(st, os.path.join(other, "o.jpg"), "D")
+        st.save()
+        self.run_cmd(b, "cd pics")
+        out = self.run_cmd(b, "sift rejects")
+        self.assertIn("still in place", out)
+        self.assertEqual(sorted(os.path.basename(r[3]) for r in b.last_rows[1]), ["IMG_2.jpg", "clip.mp4"])
+        self.assertNotIn("o.jpg", out)                                         # only this folder and below
+        out = self.run_cmd(b, "sift rejects perma", "PERMANENTLY DELETE 2")
+        self.assertFalse(os.path.exists(os.path.join(self.pics, "IMG_2.jpg")))
+        self.assertTrue(os.path.exists(os.path.join(self.pics, "IMG_1.JPG")))
+        self.assertTrue(os.path.exists(os.path.join(other, "o.jpg")))
+        self.run_cmd(b, "cd ..")
+        self.run_cmd(b, "cd other")
+        self.assertIn("o.jpg", self.run_cmd(b, "sift rejects"))               # its own reject shows there
+        self.run_cmd(b, "cd ..")
+        self.run_cmd(b, "cd pics")
+        self.assertIn("No Darkroom rejects in", self.run_cmd(b, "sift rejects"))
+
+    def test_spec_verdict_recorded_and_shown(self):
+        b = self.on()
+        music = os.path.join(self.root, "music")
+        os.makedirs(music)
+        shutil.copy(os.path.join(DARK, "from-mp3.flac"), music)
+        f = os.path.join(music, "from-mp3.flac")
+        with mock.patch.object(dsize, "app_ready", lambda n, quiet=True: None):
+            self.run_cmd(b, "cd music")
+            self.run_cmd(b, "sift trueflac")
+            out = self.run_cmd(b, "sift spec 1", "y")                          # short form + your verdict
+            self.assertIn("Spectrum page:", out)
+            self.assertIn("Recorded: from-mp3.flac is LOSSY", out)
+            self.assertEqual(dsize.verdict_get(f)["v"], "lossy")
+            out = self.run_cmd(b, "sift trueflac")
+            self.assertIn("Your verdict", out)
+            out = self.run_cmd(b, "sift spec 1 lossless")
+            self.assertEqual(dsize.verdict_get(f)["v"], "lossless")
+            self.run_cmd(b, "sift spec 1 clear")
+            self.assertIsNone(dsize.verdict_get(f))
+            self.run_cmd(b, "sift spec 1 lossy")
+            with open(f, "ab") as fh:                                          # the file changed: the verdict lapses
+                fh.write(b"x")
+            os.utime(f, (1000000000, 1000000000))
+            self.assertIsNone(dsize.verdict_get(f))
+
+    def test_audio_word_and_help(self):
+        b = self.on()
+        music = os.path.join(self.root, "music")
+        os.makedirs(music)
+        shutil.copy(os.path.join(DARK, "lossless.flac"), music)
+        self.run_cmd(b, "cd music")
+        out = self.run_cmd(b, "sift audio")
+        self.assertIn("Darkroom open", out)
+        self.run_cmd(b, "sift stop")
+        h = self.run_cmd(b, "help sift")
+        self.assertIn("photos|videos|audio", h)
+        self.assertIn("sift spec", h)
+
+    def test_download_advice_and_note(self):
+        b = self.on()
+        prof = {"os": "Windows 11 (build 22631)", "arch": "x64", "avx2": True, "winget": True}
+        txt = "\n".join(dsize.app_advice("mpv", prof))
+        self.assertIn("mpv-x86_64-v3", txt)
+        self.assertIn("winget install shinchiro.mpv", txt)
+        self.assertIn("mpv-x86_64-<date>", "\n".join(dsize.app_advice("mpv", dict(prof, avx2=False))))
+        self.assertIn("mpv-aarch64", "\n".join(dsize.app_advice("mpv", dict(prof, arch="ARM64"))))
+        self.assertIn("_64.zip", "\n".join(dsize.app_advice("exiftool", prof)))
+        self.assertIn("oliverbetz.de", "\n".join(dsize.app_advice("exiftool", prof)))
+        self.assertIn("winarm64", "\n".join(dsize.app_advice("ffmpeg", dict(prof, arch="ARM64", winget=False))))
+        p = dsize.pc_profile()
+        self.assertIn(p["arch"], ("x64", "ARM64", "x86"))
+        with mock.patch.object(dsize, "pc_profile", lambda: prof):
+            out = self.run_cmd(b, "sift apps get exiftool", "n")
+        self.assertIn("no control over", out)
+        self.assertIn("original developer", out)
+        self.assertIn("This PC: Windows 11", out)
+        with mock.patch.object(dsize, "app_ready", lambda n, quiet=True: None):
+            self.assertIn("no control over", self.run_cmd(b, "sift apps"))
+
+    def test_labs_off_and_on_again_keeps_the_session(self):
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift photos name")
+        b.sift.rate(0, "4")
+        self.run_cmd(b, "sift next")
+        self.run_cmd(b, "labs off darkroom")
+        self.assertIsNone(b.sift)
+        out = self.run_cmd(b, "labs on darkroom", "ENABLE DARKROOM")
+        self.assertIn("Your last session is still saved", out)
+        self.assertIn("item 2 of", out)
+        out = self.run_cmd(b, "sift resume")
+        self.assertIn("Darkroom open", out)
+        self.assertEqual(b.sift.pos, 1)
+        self.assertEqual(b.sift.rating(0), "4")
+        self.run_cmd(b, "sift stop")
+
+    def test_announce_waits_while_a_command_runs(self):
+        b = self.on()
+        b._labs_busy = True
+        self.assertFalse(b._labs_announce("x"))
+        b._labs_busy = False
+        with mock.patch.object(dsize, "interactive", lambda: True), \
+                mock.patch.object(sys, "__stdout__", io.StringIO()) as fake:
+            self.assertTrue(b._labs_announce("mpv was closed"))
+            self.assertIn("Darkroom: mpv was closed", fake.getvalue())

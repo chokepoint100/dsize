@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.0.3"
+VERSION = "2.1.2"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -278,10 +278,10 @@ for _fam, _words in (
                  " info diff mem meta media docs play open show limit bin sort lookup props"),
         ("clean", "scour inactive empty dupes similar longpaths"),
         ("change", "delete perma move restore mkdir md rename ren renames collect bridge unbridge keep close end hunt seal"
-                   " unseal copy cut paste undo tweak lock unlock relock locks unzip"),
+                   " unseal copy cut paste undo tweak lock unlock relock locks unzip zip"),
         ("tools", "match print ticked import export hash diskinfo bench threads whouses whouse whousing snap compare"
                   " rate review history safepoint"),
-        ("settings", "colours colors anim glyphs plain theme wt admin console version quit exit q help layout welcome")):
+        ("settings", "colours colors anim glyphs zebra apps plain theme wt admin console version quit exit q help layout welcome")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
 HINT_ALIASES = ("same", "big", "more", "all")       # aliases that are everyday words: never coloured as commands in hints
@@ -615,8 +615,37 @@ class Theme(object):
         return "%s%s\033[0m" % (code, text) if code else text
 
     def num(self, n, width=3):
-        """A list row number, right-aligned, in the row colour."""
-        return self.c("row", "%*d" % (width, n))
+        """A list row number, right-aligned, in the row colour. 2.1.2: every second row is marked for a very
+        faint background shade (zebra), so the number lines up with its name; _Capture shades the printed row."""
+        s = self.c("row", "%*d" % (width, n))
+        if n % 2 == 0 and self.shade_code():
+            self.shade_pending = s
+        return s
+
+    zebra_mode = None                 # 2.1.2: on (dark terminals) | light | off - settings "zebra"
+    shade_pending = None
+    ZEBRA = {"on": ((30, 33, 40), 235), "light": ((238, 240, 244), 255)}
+
+    def shade_code(self):
+        if self.color in ("none", "16") or self.plain:
+            return ""
+        if self.zebra_mode is None:
+            try:
+                self.zebra_mode = load_settings().get("zebra") or "on"
+            except Exception:
+                self.zebra_mode = "on"
+        z = self.ZEBRA.get(self.zebra_mode)
+        if not z:
+            return ""
+        return "\033[48;2;%d;%d;%dm" % z[0] if self.color == "true" else "\033[48;5;%dm" % z[1]
+
+    def shade_row(self, text):
+        """The row with the zebra background kept through its colour resets, filled to the window's edge."""
+        code = self.shade_code()
+        if not code:
+            return text
+        head, nl, tail = text.partition("\n")
+        return code + head.replace("\033[0m", "\033[0m" + code) + "\033[K\033[0m" + nl + tail
 
     def size(self, text, width=-10):
         """A size column (already formatted with hs), padded, in the size colour."""
@@ -1697,7 +1726,8 @@ def data_dir():
 
 
 SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
-                 "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu", "welcomed")   # chosen with anim / glyphs / plain / wt / threads
+                 "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu", "welcomed",
+                 "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys", "zebra")     # 2.1: Labs (opt-in) + Darkroom   # chosen with anim / glyphs / plain / wt / threads
 
 
 def load_settings():
@@ -10509,6 +10539,10 @@ class _Capture(object):
         self.asked = False            # a question went to the console (not copied): line counts are off
 
     def write(self, text):
+        sp = T.shade_pending
+        if sp and text and sp in text and "\r" not in text and threading.current_thread() is threading.main_thread():
+            T.shade_pending = None
+            text = T.shade_row(text)
         if text and "\r" not in text and not _MOTION_RE.search(text) and \
                 threading.current_thread() is threading.main_thread():
             if self.size + len(text) <= self.MAX:
@@ -11776,7 +11810,3462 @@ class TidyMixin(object):
         print(T.hint("Fix: rename 3 <shorter name> | rename 1-5 tidy | move <#s> to <a shorter folder>"))
 
 
-class Browser(TidyMixin, cmd.Cmd):
+# =====================================================================================================================
+# 2.1 LABS + DARKROOM (Chokepoint Labs)
+#
+# NOTE FOR CODE REVIEWERS: everything from here to the end of LabsMixin is an OPT-IN EXPERIMENTAL feature ("Labs").
+# It is OFF by default. Nothing in it runs until the person using dsize switches it on themselves, on purpose:
+# `settings labs` (or `labs`) shows what it is, and `labs on darkroom` asks them to type ENABLE DARKROOM.
+# While it is off its commands are not listed in help, because it is still being evaluated before it becomes a
+# normal feature - not to hide anything. README.md, CHANGELOG.md and docs/labs.md describe it openly.
+# "Darkroom" is the photographer's word for the room where pictures are developed and the good ones chosen.
+# What it does: step through the photos, videos and music in a folder, rate each one with one key (the ratings go
+# into the same review store as `rate`), then sort keepers from rejects through dsize's usual typed confirmations.
+# It never changes, moves or deletes a file while you rate. It talks only to programs on this PC: a private web
+# page on 127.0.0.1 (random port and key) and, when the user installed and paired it, the free mpv player through a
+# private pipe. It never downloads or installs anything; for partner apps it only opens their official web page.
+# =====================================================================================================================
+LABS_FEATURES = collections.OrderedDict([
+    ("darkroom", "Darkroom: step through photos, videos and music, rate each one with one key, then sort keepers"
+                 " from rejects (sift). Checks whether FLAC files are really lossless (sift trueflac)."),
+])
+LABS_PHRASE = {"darkroom": "ENABLE DARKROOM"}
+LABS_COMMANDS = ("sift",)                      # commands that exist only while their Labs feature is on
+DARKROOM_DIR = "darkroom"                      # under data_dir(): session, previews cache, mpv files
+
+RAW_EXT = set(".cr2 .cr3 .crw .nef .nrw .arw .srf .sr2 .dng .raf .orf .rw2 .pef .srw .x3f .3fr .erf .kdc .mrw .iiq"
+              " .raw .rwl .mos .mef".split())
+WEB_IMAGE_EXT = set(".jpg .jpeg .jfif .png .gif .bmp .webp .avif .ico".split())   # never .svg (it can hold script)
+MPV_IMAGE_EXT = set(".heic .heif .tif .tiff .jxl .psd".split())
+WEB_VIDEO_EXT = set(".mp4 .m4v .webm .ogv".split())
+WEB_AUDIO_EXT = set(".mp3 .m4a .aac .flac .wav .ogg .oga .opus".split())
+SIFT_VIDEO_EXT = set(MEDIA_TYPES["video"].split())
+SIFT_AUDIO_EXT = set(MEDIA_TYPES["audio"].split()) - {".mid", ".midi"}
+SIFT_IMAGE_EXT = WEB_IMAGE_EXT | MPV_IMAGE_EXT | RAW_EXT
+SIFT_MAX = 20000                               # items in one session at most
+SIFT_SKIP_DIRS = {"_dsize_moved", "$recycle.bin", "system volume information", "@eadir", ".thumbnails", ".git"}
+CONTENT_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".jfif": "image/jpeg", ".png": "image/png",
+                 ".gif": "image/gif", ".bmp": "image/bmp", ".webp": "image/webp", ".avif": "image/avif",
+                 ".ico": "image/x-icon", ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm",
+                 ".ogv": "video/ogg", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac",
+                 ".flac": "audio/flac", ".wav": "audio/wav", ".ogg": "audio/ogg", ".oga": "audio/ogg",
+                 ".opus": "audio/ogg"}
+
+
+def labs_state():
+    d = load_settings().get("labs")
+    return d if isinstance(d, dict) else {}
+
+
+def labs_on(name="darkroom"):
+    """Is this opt-in Labs feature switched on by the user? (Off unless they typed its phrase.)"""
+    return bool(labs_state().get(name))
+
+
+def labs_set(name, on):
+    d = dict(labs_state())
+    if on:
+        d[name] = True
+    else:
+        d.pop(name, None)
+    return save_setting("labs", d or None)
+
+
+def sift_kind(path):
+    """'image' | 'raw' | 'video' | 'audio' | None for a file name."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in RAW_EXT:
+        return "raw"
+    if ext in SIFT_IMAGE_EXT:
+        return "image"
+    if ext in SIFT_VIDEO_EXT:
+        return "video"
+    if ext in SIFT_AUDIO_EXT:
+        return "audio"
+    return None
+
+
+def web_playable(path):
+    """Can a browser page show or play this file as it is (RAW goes through its embedded preview)?"""
+    ext = os.path.splitext(path)[1].lower()
+    return ext in WEB_IMAGE_EXT or ext in WEB_VIDEO_EXT or ext in WEB_AUDIO_EXT or ext in RAW_EXT
+
+
+# ---------- partner apps (free, installed by the user; dsize only finds, tests and remembers them) ----------
+LAB_APPS = collections.OrderedDict([
+    ("mpv", {"exe": ("mpv.exe", "mpv.com") if IS_WIN else ("mpv",), "title": "mpv",
+             "use": "plays video, music and HEIC/TIFF photos; you rate inside its window",
+             "page": "https://mpv.io/installation/", "winget": "shinchiro.mpv",
+             "folders": ("mpv",)}),
+    ("exiftool", {"exe": ("exiftool.exe", "exiftool(-k).exe") if IS_WIN else ("exiftool",), "title": "ExifTool",
+                  "use": "previews for RAW files dsize can't read itself (optional)",
+                  "page": "https://exiftool.org/", "winget": "OliverBetz.ExifTool",
+                  "folders": ("ExifTool", "exiftool")}),
+    ("ffmpeg", {"exe": ("ffmpeg.exe",) if IS_WIN else ("ffmpeg",), "title": "FFmpeg",
+                "use": "faster sift trueflac, and MP3/M4A/ALAC/APE/WavPack checks (optional)",
+                "page": "https://ffmpeg.org/download.html", "winget": "Gyan.FFmpeg",
+                "folders": ("ffmpeg", "FFmpeg")}),
+    # 2.1.2: not a Labs app - zip / unzip use it (optional) for .7z and .rar; plain .zip never needs it
+    ("7zip", {"exe": ("7z.exe",) if IS_WIN else ("7zz", "7z"), "title": "7-Zip", "general": True,
+              "use": ".7z and .rar for zip / unzip (optional; plain .zip needs nothing)",
+              "page": "https://www.7-zip.org/download.html", "winget": "7zip.7zip",
+              "folders": ("7-Zip",)}),
+])
+
+
+THIRD_PARTY_NOTE = ("dsize has no control over other people's downloads. Do your own checks before you download:"
+                    " get it only from the original developer's own page (or WinGet, which installs that developer's"
+                    " release), never from a look-alike site or an ad.")
+
+
+def pc_profile():
+    """2.1.1: what this PC is, to say which download fits: Windows version, processor type (x64 / ARM64 / x86),
+    AVX2 (newer x64 builds of mpv need it) and whether WinGet is there. Read-only; nothing leaves the PC."""
+    prof = {"os": platform.system() or "?", "arch": "x64", "avx2": None, "winget": bool(shutil.which("winget"))}
+    m = (platform.machine() or "").lower()
+    if IS_WIN:
+        try:
+            v = sys.getwindowsversion()
+            prof["os"] = "Windows %s (build %d)" % ("11" if v.major == 10 and v.build >= 22000 else
+                                                    "10" if v.major == 10 else "%d.%d" % (v.major, v.minor), v.build)
+        except (AttributeError, ValueError):
+            prof["os"] = "Windows"
+        m = (os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE") or m).lower()
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            proc_m, native = wintypes.USHORT(), wintypes.USHORT()
+            fn = getattr(k32, "IsWow64Process2", None)
+            if fn is not None:
+                fn.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.USHORT), ctypes.POINTER(wintypes.USHORT))
+                fn.restype = wintypes.BOOL
+            if fn is not None and fn(k32.GetCurrentProcess(), ctypes.byref(proc_m), ctypes.byref(native)):
+                m = {0xAA64: "arm64", 0x8664: "amd64", 0x14C: "x86"}.get(native.value, m)
+            k32.IsProcessorFeaturePresent.argtypes = (wintypes.DWORD,)
+            k32.IsProcessorFeaturePresent.restype = wintypes.BOOL
+            prof["avx2"] = bool(k32.IsProcessorFeaturePresent(40))      # PF_AVX2_INSTRUCTIONS_AVAILABLE
+        except (OSError, AttributeError, ValueError):
+            pass
+    elif sys.platform == "darwin":
+        prof["os"] = "macOS %s" % platform.mac_ver()[0]
+    else:
+        prof["os"] = "%s %s" % (platform.system(), platform.release())
+    if m in ("arm64", "aarch64", "armv8", "arm64e"):
+        prof["arch"] = "ARM64"
+    elif m in ("x86", "i386", "i686"):
+        prof["arch"] = "x86"
+    return prof
+
+
+def app_advice(n, prof):
+    """Which download to look for on the official page, for this PC. -> list of lines."""
+    a, out = prof["arch"], []
+    if not prof["os"].startswith("Windows"):
+        return ["Use your system's package manager (for example  apt install %s  or  brew install %s)." % (
+            {"exiftool": "libimage-exiftool-perl"}.get(n, n) if not prof["os"].startswith("macOS") else n, n)]
+    if n == "mpv":
+        if a == "ARM64":
+            out.append("Look for:  mpv-aarch64-<date>.7z   (ARM64 build).")
+        elif a == "x86":
+            out.append("Look for:  mpv-i686-<date>.7z   (32-bit build).")
+        elif prof["avx2"]:
+            out.append("Look for:  mpv-x86_64-v3-<date>.7z   (64-bit, for processors with AVX2 like this one).")
+        else:
+            out.append("Look for:  mpv-x86_64-<date>.7z   (64-bit; the -v3 build needs AVX2, which dsize could not"
+                       " confirm here).")
+        out.append("Not the  mpv-dev-...  files (those are for programmers). A .7z file opens with the free 7-Zip.")
+    elif n == "exiftool":
+        out.append("Look for:  the Windows Executable  exiftool-<version>_%s.zip   on exiftool.org," % (
+            "32" if a == "x86" else "64"))
+        out.append("or the Windows installer by Oliver Betz (linked from exiftool.org):"
+                   " https://oliverbetz.de/pages/Artikel/ExifTool-for-Windows")
+        out.append("Not the  Image-ExifTool-<version>.tar.gz  (that one needs Perl).")
+    elif n == "7zip":
+        out.append("Look for:  7z<version>-%s.exe   (the .exe installer, %s)." % (
+            {"ARM64": "arm64", "x86": "x86"}.get(a, "x64"), {"ARM64": "ARM64", "x86": "32-bit"}.get(a, "64-bit x64")))
+        out.append("Not the  7-Zip Extra  or  LZMA SDK  files (those are for programmers).")
+    elif n == "ffmpeg":
+        if a == "ARM64":
+            out.append("Look for:  a  winarm64  build (BtbN builds, linked from ffmpeg.org under Windows).")
+        else:
+            out.append("Look for:  ffmpeg-release-essentials.zip   (gyan.dev builds, linked from ffmpeg.org under"
+                       " Windows); 64-bit.")
+        out.append("Not the  source code  tarball at the top of the page.")
+    if prof["winget"]:
+        out.append("Easiest: WinGet is on this PC, so  winget install %s  picks the right build for you." % (
+            LAB_APPS[n]["winget"]))
+    return out
+
+
+def _app_paths_reg(exe):
+    """Windows 'App Paths' registry entry for an exe (HKCU, then HKLM), or None."""
+    if not IS_WIN:
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, r"Software\Microsoft\Windows\CurrentVersion\App Paths\%s" % exe) as k:
+                v = winreg.QueryValueEx(k, "")[0]
+                v = os.path.expandvars(str(v).strip().strip('"'))
+                if v and os.path.isfile(v):
+                    return v
+        except OSError:
+            continue
+    return None
+
+
+def _find_under(folder, names, depth=4):
+    """First file named one of `names` at most `depth` folders below `folder` (case-insensitive)."""
+    want = set(n.lower() for n in names)
+    todo = [(folder, 0)]
+    while todo:
+        d, lv = todo.pop(0)
+        try:
+            with os.scandir(d) as it:
+                ents = sorted(it, key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        for e in ents:
+            try:
+                if e.is_file() and e.name.lower() in want:
+                    return e.path
+            except OSError:
+                continue
+        if lv < depth:
+            for e in ents:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        todo.append((e.path, lv + 1))
+                except OSError:
+                    continue
+    return None
+
+
+def app_candidates(name):
+    """Places where the partner app may be, most specific first: [(path, where it was found)]."""
+    info = LAB_APPS[name]
+    out, seen = [], set()
+
+    def add(p, where):
+        if p and os.path.isfile(p) and os.path.normcase(os.path.abspath(p)) not in seen:
+            seen.add(os.path.normcase(os.path.abspath(p)))
+            out.append((os.path.abspath(p), where))
+    for sub in ("apps", "partners"):              # unzipped next to dsize (portable): dsize\apps\mpv\mpv.exe
+        base = os.path.join(app_dir(), sub)
+        if os.path.isdir(base):
+            add(_find_under(base, info["exe"], 3), "dsize apps folder")
+    for exe in info["exe"]:
+        add(_app_paths_reg(exe), "Windows App Paths")
+    for exe in info["exe"]:
+        add(shutil.which(exe), "PATH")
+    if IS_WIN:
+        la = os.environ.get("LOCALAPPDATA", "")
+        if la:
+            for exe in info["exe"]:
+                add(os.path.join(la, "Microsoft", "WinGet", "Links", exe), "winget")
+            pk = os.path.join(la, "Microsoft", "WinGet", "Packages")
+            if os.path.isdir(pk):
+                try:
+                    for d in sorted(os.listdir(pk)):
+                        if d.lower().startswith(info["winget"].lower()):
+                            add(_find_under(os.path.join(pk, d), info["exe"], 4), "winget")
+                except OSError:
+                    pass
+        for env in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            base = os.environ.get(env)
+            if not base:
+                continue
+            for f in info["folders"]:
+                if os.path.isdir(os.path.join(base, f)):
+                    add(_find_under(os.path.join(base, f), info["exe"], 3), env)
+            if env == "LOCALAPPDATA":
+                add(_find_under(os.path.join(base, "Programs", info["folders"][0]), info["exe"], 3), env)
+        home = os.path.expanduser("~")
+        for exe in info["exe"]:
+            add(os.path.join(home, "scoop", "shims", exe), "Scoop")
+    return out
+
+
+def _run_out(args, timeout=20, cwd=None):
+    """Run a program (no window, no input) -> (exit code, first lines of its output) or (None, error)."""
+    import subprocess
+    kw = {"cwd": cwd} if cwd else {}
+    if IS_WIN:
+        kw["creationflags"] = 0x08000000           # CREATE_NO_WINDOW
+    try:
+        r = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=timeout, **kw)
+    except (OSError, ValueError) as ex:
+        return None, str(ex)
+    except Exception as ex:                        # TimeoutExpired
+        return None, "no answer within %d s (%s)" % (timeout, type(ex).__name__)
+    return r.returncode, r.stdout.decode("utf-8", "replace")
+
+
+class _ArcEntry(object):
+    """One file of a 7-Zip listing, shaped like zipfile's ZipInfo where unzip needs it."""
+    __slots__ = ("filename", "file_size")
+
+    def __init__(self, name, size):
+        self.filename, self.file_size = name, size
+
+
+def archive_list_7z(exe, path):
+    """2.1.2: what a .7z / .rar / .zip holds, from 7-Zip's technical listing -> [(name, size, is folder,
+    encrypted)] or None when 7-Zip can't read it. Nothing is unpacked."""
+    code, out = _run_out([exe, "l", "-slt", "-p", lp(path)], timeout=600)
+    if code != 0 or not out:
+        return None
+    body = out.split("\n----------\n", 1)[-1] if "\n----------\n" in out else out
+    items, cur = [], {}
+    for line in body.splitlines() + [""]:
+        line = line.strip()
+        if not line:
+            if "Path" in cur:
+                attrs = cur.get("Attributes", "")
+                items.append((cur["Path"], int(cur.get("Size") or 0),
+                              cur.get("Folder") == "+" or attrs.startswith("D"), cur.get("Encrypted") == "+"))
+            cur = {}
+            continue
+        k, sep, v = line.partition(" = ")
+        if sep:
+            cur[k] = v
+        elif line.endswith(" ="):
+            cur[line[:-2]] = ""
+    return items
+
+
+def app_version(name, path):
+    """(version text, None) or (None, why) from asking the program itself."""
+    if name == "exiftool":
+        code, out = _run_out([path, "-ver"])
+        m = re.search(r"\d+\.\d+", out or "")
+        return (m.group(0), None) if m else (None, (out or "no answer").strip()[:200])
+    if name == "7zip":
+        code, out = _run_out([path, "i"])
+        m = re.search(r"7-Zip(?: \(\w\))?\s+(\d+\.\d+)", out or "")
+        return (m.group(1), None) if m else (None, (out or "no answer").strip()[:200] or "no answer")
+    code, out = _run_out([path, "--version" if name == "mpv" else "-version"])
+    first = (out or "").strip().splitlines()[:1]
+    m = re.search(r"(mpv|ffmpeg) version\s+(\S+)|^(mpv)\s+(\S+)", first[0] if first else "", re.I)
+    if m:
+        return (m.group(2) or m.group(4)), None
+    return None, ((out or "no answer").strip()[:200] or "no answer")
+
+
+def app_fp(path):
+    try:
+        st = os.stat(path)
+        return "%d:%s" % (st.st_size, quick_hash(path, st.st_size)[:16])
+    except OSError:
+        return ""
+
+
+def paired_apps():
+    d = load_settings().get("labs_apps")
+    return d if isinstance(d, dict) else {}
+
+
+def app_ready(name, quiet=True):
+    """Path of a paired partner app that is still the same program (else None, with a note unless quiet)."""
+    e = paired_apps().get(name)
+    if not e or not e.get("path"):
+        return None
+    p = e["path"]
+    if not os.path.isfile(p):
+        if not quiet:
+            print("  %s %s was paired at %s, but it is not there any more:  apps test %s"
+                  % (T.mark("warn"), LAB_APPS[name]["title"], p, name))
+        return None
+    if app_fp(p) != e.get("fp"):
+        if not quiet:
+            print("  %s %s at %s changed since it was paired (an update, or another file). Pair it again:  sift apps"
+                  " test %s" % (T.mark("warn"), LAB_APPS[name]["title"], p, name))
+        return None
+    return p
+
+
+def app_save(name, entry):
+    d = dict(paired_apps())
+    if entry is None:
+        d.pop(name, None)
+    else:
+        d[name] = entry
+    return save_setting("labs_apps", d or None)
+
+
+def mpv_pipe_name():
+    import secrets
+    tag = "dsize-mpv-%s" % secrets.token_hex(6)
+    if IS_WIN:
+        return "\\\\.\\pipe\\" + tag
+    import tempfile
+    return os.path.join(tempfile.gettempdir(), tag)
+
+
+MPV_KEYS = """# dsize Darkroom keys (written by dsize; only used while dsize runs a sift session)
+RIGHT playlist-next
+LEFT playlist-prev
+Shift+RIGHT script-message dsize next-unrated
+UP seek 10
+DOWN seek -10
+l seek 10
+j seek -10
+L seek 10
+J seek -10
+Ctrl+RIGHT seek 10
+Ctrl+LEFT seek -10
+Shift+UP seek 60
+Shift+DOWN seek -60
+1 script-message dsize rate 1
+2 script-message dsize rate 2
+3 script-message dsize rate 3
+4 script-message dsize rate 4
+5 script-message dsize rate 5
+0 script-message dsize rate 0
+k script-message dsize rate K
+K script-message dsize rate K
+x script-message dsize rate D
+X script-message dsize rate D
+DEL script-message dsize rate D
+- script-message dsize rate -
+u script-message dsize undo
+U script-message dsize undo
+z cycle video-unscaled
+/ add volume -5
+* add volume 5
+m cycle mute
+M cycle mute
+f cycle fullscreen
+F cycle fullscreen
+SPACE cycle pause
+Z cycle video-unscaled
+? script-message dsize keys
+h script-message dsize keys
+ESC script-message dsize pause
+"""
+
+
+class MpvLink(object):
+    """One mpv window started by dsize with a private control pipe (JSON IPC). Two connections: one only
+    listens (events: key presses via script-message, playlist position), one sends commands - on Windows a
+    synchronous pipe handle can't read and write at the same time from two threads."""
+
+    def __init__(self, exe, playlist, start=0, on_event=None, extra=()):
+        import subprocess
+        self.name = mpv_pipe_name()
+        d = os.path.join(data_dir(), DARKROOM_DIR)
+        os.makedirs(d, exist_ok=True)
+        self.conf = os.path.join(d, "mpv-input.conf")
+        with open(self.conf, "w", encoding="utf-8") as f:
+            f.write(MPV_KEYS)
+        self.m3u = os.path.join(d, "session.m3u8")
+        with open(self.m3u, "w", encoding="utf-8") as f:
+            f.write("#EXTM3U\n")
+            for p in playlist:
+                f.write(p + "\n")
+        args = [exe, "--input-ipc-server=" + self.name, "--input-conf=" + self.conf, "--keep-open=yes",
+                "--image-display-duration=inf", "--force-window=yes", "--idle=once", "--osd-level=1",
+                "--title=dsize Darkroom - ${filename}", "--playlist-start=%d" % max(0, start),
+                "--playlist=" + self.m3u] + list(extra)
+        kw = {}
+        if IS_WIN:
+            kw["creationflags"] = 0x08000000
+        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, **kw)
+        self.on_event = on_event
+        self.lock = threading.Lock()
+        self.req = 0
+        self.ev = self.cmd = None
+        self.closed = False
+        self._fired = False
+
+    def _open(self, timeout):
+        end = time.time() + timeout
+        while True:
+            try:
+                if IS_WIN:
+                    return open(self.name, "r+b", buffering=0)
+                import socket
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(self.name)
+                return s.makefile("rwb", buffering=0)
+            except OSError:
+                if time.time() > end or self.proc.poll() is not None:
+                    raise
+                time.sleep(0.1)
+
+    def connect(self, timeout=10):
+        self.cmd = self._open(timeout)
+        self.ev = self._open(timeout)
+        self._send(self.cmd, {"command": ["disable_event", "all"]})
+        self._send(self.ev, {"command": ["observe_property", 1, "playlist-pos"]})
+        threading.Thread(target=self._listen, name="dsize-mpv", daemon=True).start()
+        threading.Thread(target=self._watch, name="dsize-mpv-exit", daemon=True).start()
+        return self
+
+    def _watch(self):
+        """2.1.1: tell dsize as soon as the mpv window is closed (q, the X button), even when the pipe stays quiet."""
+        try:
+            self.proc.wait()
+        except Exception:
+            return
+        self._closed_event()
+
+    def _closed_event(self):
+        with _SIFT_LOCK:
+            if self._fired:
+                return
+            self._fired = True
+        self.closed = True
+        if self.on_event:
+            try:
+                self.on_event({"event": "dsize-closed"})
+            except Exception:
+                pass
+
+    @staticmethod
+    def _send(f, obj):
+        f.write((json.dumps(obj) + "\n").encode("utf-8"))
+
+    def _listen(self):
+        try:
+            while True:
+                line = self.ev.readline()
+                if not line:
+                    break
+                try:
+                    msg = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if self.on_event and "event" in msg:
+                    try:
+                        self.on_event(msg)
+                    except Exception:
+                        pass
+        except (OSError, ValueError):
+            pass
+        self._closed_event()
+
+    def command(self, *args):
+        """Send one command; returns mpv's answer dict (or None when mpv is gone)."""
+        if self.closed or self.cmd is None:
+            return None
+        with self.lock:
+            self.req += 1
+            rid = self.req
+            try:
+                self._send(self.cmd, {"command": list(args), "request_id": rid})
+                for _ in range(200):
+                    line = self.cmd.readline()
+                    if not line:
+                        return None
+                    try:
+                        msg = json.loads(line.decode("utf-8", "replace"))
+                    except ValueError:
+                        continue
+                    if msg.get("request_id") == rid:
+                        return msg
+            except (OSError, ValueError):
+                self.closed = True
+        return None
+
+    def show(self, text, ms=1800):
+        return self.command("show-text", text, ms)
+
+    def close(self):
+        if not self.closed:
+            self.command("quit")
+        for f in (self.cmd, self.ev):
+            try:
+                if f:
+                    f.close()
+            except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=3)
+        except Exception:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+        self.closed = True
+
+
+def mpv_pair_test(exe):
+    """Start mpv without a window, talk to it through a private pipe, ask its version, close it.
+    -> (version, None) or (None, why)."""
+    import subprocess
+    name = mpv_pipe_name()
+    kw = {}
+    if IS_WIN:
+        kw["creationflags"] = 0x08000000
+    try:
+        proc = subprocess.Popen([exe, "--no-config", "--idle=yes", "--force-window=no", "--vo=null", "--ao=null",
+                                 "--input-ipc-server=" + name], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
+    except OSError as ex:
+        return None, "could not start it: %s" % ex
+    link = MpvLink.__new__(MpvLink)
+    link.name, link.proc, link.lock, link.req, link.closed, link.on_event = name, proc, threading.Lock(), 0, False, None
+    link._fired = False
+    link.ev = None
+    try:
+        link.cmd = link._open(10)
+        ans = link.command("get_property", "mpv-version") or {}
+        link.command("quit")
+        ver = str(ans.get("data") or "")
+        if not ver:
+            return None, "it started but did not answer through its control pipe"
+        return ver.replace("mpv ", "").strip(), None
+    except OSError as ex:
+        return None, "it started but dsize could not reach its control pipe (%s)" % ex
+    finally:
+        try:
+            if link.cmd:
+                link.cmd.close()
+        except (OSError, AttributeError):
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill()
+
+
+def pair_app(name, path):
+    """Test that `path` is the partner app and that dsize can work with it. -> (entry dict, None) | (None, why)."""
+    if not os.path.isfile(path):
+        return None, "%s is not a file" % path
+    ver, why = app_version(name, path)
+    if name == "mpv":
+        v2, why2 = mpv_pair_test(path)
+        if v2:
+            ver, why = v2, None
+        elif ver:
+            return None, "it answers, but its control pipe did not work: %s" % why2
+        else:
+            why = why2
+    if not ver:
+        return None, "it did not answer like %s: %s" % (LAB_APPS[name]["title"], why)
+    return {"path": os.path.abspath(path), "version": ver, "fp": app_fp(path), "paired": int(time.time())}, None
+
+
+# ---------- RAW previews: the full-size JPEG every camera stores inside its RAW file ----------
+def _jpeg_sof(data):
+    """(width, height, SOF type) of a JPEG, or None. Lossless JPEG (SOF3, the raw data of some RAWs) is refused."""
+    if data[:2] != b"\xff\xd8":
+        return None
+    i = 2
+    n = len(data)
+    while i + 4 <= n:
+        if data[i] != 0xFF:
+            return None
+        m = data[i + 1]
+        if m == 0xFF:
+            i += 1
+            continue
+        if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+            i += 2
+            continue
+        if i + 4 > n:
+            return None
+        ln = _st.unpack(">H", data[i + 2:i + 4])[0]
+        if m in (0xC0, 0xC1, 0xC2):
+            if i + 9 > n:
+                return None
+            h, w = _st.unpack(">HH", data[i + 5:i + 9])
+            return w, h, m
+        if 0xC3 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+            return None                              # lossless / arithmetic: not something a browser shows
+        if m == 0xDA:
+            return None
+        i += 2 + ln
+    return None
+
+
+class _Tiff(object):
+    """Just enough TIFF to find embedded JPEGs and the orientation in TIFF-based RAW files."""
+
+    TYPES = {1: (1, "B"), 2: (1, "B"), 3: (2, "H"), 4: (4, "I"), 5: (8, "II"), 7: (1, "B"), 9: (4, "i"),
+             10: (8, "ii"), 13: (4, "I"), 16: (8, "Q")}
+
+    def __init__(self, f, base=0, size=None):
+        self.f, self.base = f, base
+        f.seek(base)
+        head = f.read(8)
+        if head[:2] == b"II":
+            self.e = "<"
+        elif head[:2] == b"MM":
+            self.e = ">"
+        else:
+            raise ValueError("not TIFF")
+        self.first = _st.unpack(self.e + "I", head[4:8])[0]
+
+    def ifd(self, off, limit=600):
+        """{tag: (type, count, value-or-offset-bytes)} of one IFD and the next IFD offset."""
+        f, e = self.f, self.e
+        f.seek(self.base + off)
+        raw = f.read(2)
+        if len(raw) < 2:
+            return {}, 0
+        n = _st.unpack(e + "H", raw)[0]
+        if n > limit:
+            return {}, 0
+        data = f.read(n * 12 + 4)
+        tags = {}
+        for k in range(n):
+            ent = data[k * 12:k * 12 + 12]
+            if len(ent) < 12:
+                break
+            tag, typ, cnt = _st.unpack(e + "HHI", ent[:8])
+            tags[tag] = (typ, cnt, ent[8:12])
+        nxt = _st.unpack(e + "I", data[n * 12:n * 12 + 4])[0] if len(data) >= n * 12 + 4 else 0
+        return tags, nxt
+
+    def values(self, ent, cap=64):
+        typ, cnt, raw = ent
+        if typ not in self.TYPES or cnt > cap:
+            return []
+        sz, fmt = self.TYPES[typ]
+        total = sz * cnt
+        if total <= 4:
+            data = raw[:total]
+        else:
+            off = _st.unpack(self.e + "I", raw)[0]
+            self.f.seek(self.base + off)
+            data = self.f.read(total)
+        if typ in (5, 10):
+            return list(_st.unpack(self.e + fmt[0] * (2 * cnt), data)) if len(data) == total else []
+        try:
+            return list(_st.unpack(self.e + fmt * cnt, data))
+        except _st.error:
+            return []
+
+    def bytes_at(self, ent, cap=64 << 20):
+        typ, cnt, raw = ent
+        if cnt > cap:
+            return b""
+        if cnt <= 4:
+            return raw[:cnt]
+        off = _st.unpack(self.e + "I", raw)[0]
+        self.f.seek(self.base + off)
+        return self.f.read(cnt)
+
+    def walk(self, max_ifds=40):
+        """Every IFD (main chain, SubIFDs, EXIF) -> list of tag dicts."""
+        out, seen, todo = [], set(), [self.first]
+        while todo and len(out) < max_ifds:
+            off = todo.pop(0)
+            if not off or off in seen:
+                continue
+            seen.add(off)
+            tags, nxt = self.ifd(off)
+            if not tags:
+                continue
+            out.append(tags)
+            todo.append(nxt)
+            for t in (0x014A, 0x8769):          # SubIFDs, EXIF
+                if t in tags:
+                    todo.extend(self.values(tags[t]))
+        return out
+
+
+def _jpegs_in_tiff(f, base=0):
+    """[(jpeg bytes)] found through the TIFF structure, and the orientation (1-8) of IFD0."""
+    t = _Tiff(f, base)
+    found, orient = [], 1
+    for k, tags in enumerate(t.walk()):
+        if k == 0 and 0x0112 in tags:
+            v = t.values(tags[0x0112])
+            orient = v[0] if v and 1 <= v[0] <= 8 else 1
+        if 0x0201 in tags and 0x0202 in tags:
+            off, ln = (t.values(tags[0x0201]) or [0])[0], (t.values(tags[0x0202]) or [0])[0]
+            if off and 1000 < ln < (128 << 20):
+                f.seek(base + off)
+                found.append(f.read(ln))
+        comp = (t.values(tags[0x0103]) or [0])[0] if 0x0103 in tags else 0
+        if comp in (6, 7) and 0x0111 in tags and 0x0117 in tags:
+            offs, lens = t.values(tags[0x0111], 4), t.values(tags[0x0117], 4)
+            if len(offs) == 1 and len(lens) == 1 and 1000 < lens[0] < (128 << 20):
+                f.seek(base + offs[0])
+                found.append(f.read(lens[0]))
+        if 0x002E in tags:                      # Panasonic RW2: JpgFromRaw stored as bytes in IFD0
+            found.append(t.bytes_at(tags[0x002E]))
+    return found, orient
+
+
+def _bmff_boxes(f, start, end):
+    """[(type, payload start, payload end)] of ISO-BMFF boxes between start and end."""
+    out = []
+    pos = start
+    while pos + 8 <= end and len(out) < 500:
+        f.seek(pos)
+        h = f.read(16)
+        if len(h) < 8:
+            break
+        size, typ = _st.unpack(">I4s", h[:8])
+        hl = 8
+        if size == 1:
+            if len(h) < 16:
+                break
+            size = _st.unpack(">Q", h[8:16])[0]
+            hl = 16
+        elif size == 0:
+            size = end - pos
+        if size < hl:
+            break
+        if typ == b"uuid":
+            hl += 16
+        out.append((typ, pos + hl, pos + size))
+        pos += size
+    return out
+
+
+def _cr3_jpegs(f, size):
+    """Canon CR3: the full-size JPEG is the first track's sample; PRVW (1620 px) as a fallback; the
+    orientation is in the CMT1 TIFF block."""
+    found, orient = [], 1
+    top = _bmff_boxes(f, 0, size)
+    moov = [b for b in top if b[0] == b"moov"]
+    if not moov:
+        return found, orient
+    kids = _bmff_boxes(f, moov[0][1], moov[0][2])
+    for typ, a, z in kids:
+        if typ == b"uuid":                       # Canon box with CMT1 (IFD0) inside
+            for t2, a2, z2 in _bmff_boxes(f, a, z):
+                if t2 == b"CMT1":
+                    try:
+                        tt = _Tiff(f, a2)
+                        tags, _ = tt.ifd(tt.first)
+                        if 0x0112 in tags:
+                            v = tt.values(tags[0x0112])
+                            orient = v[0] if v and 1 <= v[0] <= 8 else 1
+                    except (ValueError, OSError, _st.error):
+                        pass
+    traks = [b for b in kids if b[0] == b"trak"]
+    if traks:
+        def find(a, z, path):
+            for t, a2, z2 in _bmff_boxes(f, a, z):
+                if t == path[0]:
+                    return (a2, z2) if len(path) == 1 else find(a2, z2, path[1:])
+            return None
+        stbl = find(traks[0][1], traks[0][2], [b"mdia", b"minf", b"stbl"])
+        if stbl:
+            co = find(stbl[0], stbl[1], [b"co64"]) or find(stbl[0], stbl[1], [b"stco"])
+            sz = find(stbl[0], stbl[1], [b"stsz"])
+            if co and sz:
+                f.seek(co[0])
+                hd = f.read(16)
+                big = (co[1] - co[0]) >= 16 and find(stbl[0], stbl[1], [b"co64"]) is not None
+                off = _st.unpack(">Q", hd[8:16])[0] if big else _st.unpack(">I", hd[8:12])[0]
+                f.seek(sz[0])
+                s = f.read(16)
+                ln = _st.unpack(">I", s[4:8])[0] or _st.unpack(">I", s[12:16])[0]
+                if 1000 < ln < (128 << 20) and off + ln <= size:
+                    f.seek(off)
+                    found.append(f.read(ln))
+    for typ, a, z in top:                        # PRVW lives in a uuid box at the top level
+        if typ == b"uuid" and z - a < (16 << 20):
+            f.seek(a)
+            blob = f.read(z - a)
+            i = blob.find(b"PRVW")
+            if i >= 0:
+                j = blob.find(b"\xff\xd8", i)
+                if j >= 0:
+                    found.append(blob[j:])
+    return found, orient
+
+
+def _scan_jpegs(f, size, limit=48 << 20):
+    """Last resort: JPEG starts (FF D8 FF) in the first part of the file, each cut at its end marker."""
+    f.seek(0)
+    blob = f.read(min(size, limit))
+    found, i = [], 0
+    while len(found) < 12:
+        i = blob.find(b"\xff\xd8\xff", i + 1)
+        if i < 0:
+            break
+        j = blob.find(b"\xff\xd9", i)
+        while j >= 0 and j - i < 20000:
+            j = blob.find(b"\xff\xd9", j + 2)
+        if j < 0:
+            continue
+        found.append(blob[i:j + 2])
+    return found
+
+
+def exif_orientation_segment(orient):
+    """A small APP1 Exif segment that only says the orientation (browsers turn the picture by it)."""
+    tiff = b"MM\x00\x2a\x00\x00\x00\x08" + _st.pack(">H", 1) + _st.pack(">HHIHH", 0x0112, 3, 1, orient, 0) + b"\0\0\0\0"
+    body = b"Exif\x00\x00" + tiff
+    return b"\xff\xe1" + _st.pack(">H", len(body) + 2) + body
+
+
+def with_orientation(jpeg, orient):
+    if orient in (0, 1) or jpeg[:2] != b"\xff\xd8" or b"Exif\x00\x00" in jpeg[:64 << 10]:
+        return jpeg
+    return jpeg[:2] + exif_orientation_segment(orient) + jpeg[2:]
+
+
+def raw_preview(path, exiftool=None):
+    """(JPEG bytes ready for a browser, how) - the biggest embedded JPEG of a RAW file, turned the right way.
+    (None, why) when there is none dsize can read (then ExifTool, if paired, is asked)."""
+    ext = os.path.splitext(path)[1].lower()
+    cands, orient = [], 1
+    try:
+        with open(lp(path), "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            head = f.read(16)
+            f.seek(0)
+            if head.startswith(b"FUJIFILMCCD-RAW"):
+                f.seek(84)
+                off, ln = _st.unpack(">II", f.read(8))
+                if 0 < off < size and 1000 < ln < (128 << 20):
+                    f.seek(off)
+                    data = f.read(ln)
+                    cands.append(data)
+                    try:
+                        bio = io.BytesIO(data)
+                        i = data.find(b"Exif\x00\x00")
+                        if 0 <= i < 64:
+                            _, orient = _jpegs_in_tiff(bio, i + 6)
+                    except (ValueError, _st.error):
+                        pass
+            elif head[4:8] == b"ftyp":
+                cands, orient = _cr3_jpegs(f, size)
+            elif head[:2] in (b"II", b"MM"):
+                try:
+                    cands, orient = _jpegs_in_tiff(f, 0)
+                except (ValueError, _st.error):
+                    cands = []
+            if not cands:
+                cands = _scan_jpegs(f, size)
+    except OSError as ex:
+        return None, str(ex)
+    best = None
+    for c in cands:
+        sof = _jpeg_sof(c)
+        if sof and (best is None or sof[0] * sof[1] > best[0]):
+            best = (sof[0] * sof[1], c, sof)
+    if best and best[2][0] >= 600:
+        return with_orientation(best[1], orient), "embedded %dx%d" % (best[2][0], best[2][1])
+    if exiftool:
+        for tag in ("-JpgFromRaw", "-PreviewImage", "-OtherImage"):
+            import subprocess
+            kw = {"creationflags": 0x08000000} if IS_WIN else {}
+            try:
+                r = subprocess.run([exiftool, "-b", tag, path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, timeout=30, **kw)
+                data = r.stdout
+            except Exception:
+                data = b""
+            if _jpeg_sof(data or b""):
+                return with_orientation(data, orient), "ExifTool %s" % tag[1:]
+    if best:
+        return with_orientation(best[1], orient), "small preview %dx%d" % (best[2][0], best[2][1])
+    return None, "no preview dsize can read in this %s file%s" % (
+        ext[1:].upper(), "" if exiftool else " (pairing ExifTool may help: sift apps)")
+
+
+# ---------- XMP sidecars (optional, off by default): ratings other photo programs can read ----------
+XMP_NS = "http://ns.adobe.com/xap/1.0/"
+
+
+def xmp_rating_value(r):
+    """dsize rating -> xmp:Rating text (None = leave Rating alone). *D = -1, Lightroom's 'rejected'."""
+    return {"D": "-1", "K": None, "-": None}.get(r, r if r in ("0", "1", "2", "3", "4", "5") else None)
+
+
+def xmp_path(p):
+    return os.path.splitext(p)[0] + ".xmp"
+
+
+def xmp_write(p, r):
+    """Write/update <name>.xmp next to the photo with xmp:Rating (and xmp:Label Keep for *K).
+    -> (sidecar path, None) or (None, why). Existing sidecars are changed as little as possible."""
+    sc = xmp_path(p)
+    val = xmp_rating_value(r)
+    label = "Keep" if r == "K" else None
+    if os.path.exists(sc):
+        try:
+            with open(sc, encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeError) as ex:
+            return None, "could not read %s: %s" % (sc, ex)
+        new = text
+        for attr, v in (("xmp:Rating", val), ("xmp:Label", label)):
+            if v is None and r != "-":
+                continue
+            pat_a = re.compile(r'(\s)%s="[^"]*"' % re.escape(attr))
+            pat_e = re.compile(r"<%s>[^<]*</%s>" % (re.escape(attr), re.escape(attr)))
+            if v is None:                                     # '-': take our value off
+                new = pat_a.sub("", new)
+                new = pat_e.sub("", new)
+                continue
+            if pat_a.search(new):
+                new = pat_a.sub(lambda m: '%s%s="%s"' % (m.group(1), attr, v), new, count=1)
+            elif pat_e.search(new):
+                new = pat_e.sub("<%s>%s</%s>" % (attr, v, attr), new, count=1)
+            else:
+                m = re.search(r"<rdf:Description\b", new)
+                if not m:
+                    return None, "%s has no rdf:Description dsize can add the rating to" % sc
+                ins = ' %s="%s"' % (attr, v)
+                if 'xmlns:xmp="' not in new:
+                    ins = ' xmlns:xmp="%s"' % XMP_NS + ins
+                new = new[:m.end()] + ins + new[m.end():]
+        if new == text:
+            return sc, None
+    else:
+        if val is None and label is None:
+            return None, None
+        attrs = ""
+        if val is not None:
+            attrs += ' xmp:Rating="%s"' % val
+        if label:
+            attrs += ' xmp:Label="%s"' % label
+        new = ('<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+               '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="dsize %s">\n'
+               ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+               '  <rdf:Description rdf:about="" xmlns:xmp="%s"%s/>\n'
+               ' </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end="w"?>\n' % (VERSION, XMP_NS, attrs))
+    try:
+        with open(sc + ".tmp", "w", encoding="utf-8", newline="\n") as f:
+            f.write(new)
+        os.replace(sc + ".tmp", sc)
+    except OSError as ex:
+        return None, "could not write %s: %s" % (sc, ex)
+    return sc, None
+
+
+# ---------- Darkroom audio check: is this FLAC really lossless? (sift trueflac / sift spectrum) ----------
+# Lossy formats (MP3, AAC, Ogg) cut away the highest sounds to save space. A FLAC made from such a file shows a flat
+# shelf where the sound stops (about 16 kHz for 128 kbps MP3, 19-20 kHz for 256-320 kbps), while a real CD rip goes
+# on up to about 22 kHz. dsize reads short slices of the file, measures the spectrum and looks for that shelf.
+# A strong hint, not proof: old analogue masters and some recordings roll off early by nature.
+TF_WIN = 4096                    # samples per slice (FFT size)
+TF_SLICES = 24                   # slices per file for the verdict
+TF_COLUMNS = 240                 # slices for the spectrogram picture
+TF_BUILTIN = (".flac", ".wav")
+TF_FFMPEG = (".flac", ".wav", ".aif", ".aiff", ".m4a", ".alac", ".ape", ".wv", ".mp3", ".aac", ".ogg", ".oga",
+             ".opus", ".wma")
+
+
+class AudioError(Exception):
+    pass
+
+
+class _Bits(object):
+    """MSB-first bit reader over bytes, using a '0'/'1' string (fast unary codes with str.find)."""
+    __slots__ = ("s", "pos")
+
+    def __init__(self, data):
+        self.s = bin(int.from_bytes(b"\x01" + bytes(data), "big"))[3:]
+        self.pos = 0
+
+    def u(self, n):
+        if n == 0:
+            return 0
+        p = self.pos
+        self.pos = p + n
+        if self.pos > len(self.s):
+            raise AudioError("frame ends early")
+        return int(self.s[p:p + n], 2)
+
+    def s_(self, n):
+        v = self.u(n)
+        return v - (1 << n) if n and v >= 1 << (n - 1) else v
+
+    def unary(self):
+        i = self.s.find("1", self.pos)
+        if i < 0:
+            raise AudioError("bad unary code")
+        q = i - self.pos
+        self.pos = i + 1
+        return q
+
+    def align(self):
+        self.pos = (self.pos + 7) & ~7
+
+
+FLAC_BS = {1: 192, 2: 576, 3: 1152, 4: 2304, 5: 4608, 8: 256, 9: 512, 10: 1024, 11: 2048, 12: 4096, 13: 8192,
+           14: 16384, 15: 32768}
+FLAC_SR = {1: 88200, 2: 176400, 3: 192000, 4: 8000, 5: 16000, 6: 22050, 7: 24000, 8: 32000, 9: 44100, 10: 48000,
+           11: 96000}
+FLAC_SS = {1: 8, 2: 12, 4: 16, 5: 20, 6: 24, 7: 32}
+
+
+def _crc8(data):
+    c = 0
+    for b in data:
+        c ^= b
+        for _ in range(8):
+            c = ((c << 1) ^ 0x07) & 0xFF if c & 0x80 else (c << 1) & 0xFF
+    return c
+
+
+def _crc16_table():
+    t = []
+    for i in range(256):
+        c = i << 8
+        for _ in range(8):
+            c = ((c << 1) ^ 0x8005) & 0xFFFF if c & 0x8000 else (c << 1) & 0xFFFF
+        t.append(c)
+    return t
+
+
+_CRC16 = _crc16_table()
+
+
+def _crc16(data):
+    c = 0
+    t = _CRC16
+    for b in data:
+        c = ((c << 8) & 0xFFFF) ^ t[(c >> 8) ^ b]
+    return c
+
+
+class FlacFile(object):
+    """Reads STREAMINFO and decodes single frames anywhere in a FLAC file (enough for spectrum checks)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.f = open(lp(path), "rb")
+        self.size = os.fstat(self.f.fileno()).st_size
+        head = self.f.read(4)
+        if head == b"ID3\x03" or head[:3] == b"ID3":            # some taggers put ID3 before fLaC
+            self.f.seek(6)
+            b = self.f.read(4)
+            skip = (b[0] << 21) | (b[1] << 14) | (b[2] << 7) | b[3]
+            self.f.seek(10 + skip)
+            head = self.f.read(4)
+        if head != b"fLaC":
+            raise AudioError("not a FLAC file")
+        self.sr = self.ch = self.bps = self.total = 0
+        self.maxframe = 0
+        last = False
+        while not last:
+            h = self.f.read(4)
+            if len(h) < 4:
+                raise AudioError("FLAC header cut short")
+            last = bool(h[0] & 0x80)
+            kind, ln = h[0] & 0x7F, int.from_bytes(h[1:4], "big")
+            data = self.f.read(ln)
+            if kind == 0 and len(data) >= 18:
+                self.maxframe = int.from_bytes(data[7:10], "big")
+                x = int.from_bytes(data[10:18], "big")
+                self.sr = x >> 44
+                self.ch = ((x >> 41) & 7) + 1
+                self.bps = ((x >> 36) & 31) + 1
+                self.total = x & ((1 << 36) - 1)
+        self.audio = self.f.tell()
+        if not self.sr:
+            raise AudioError("FLAC without stream info")
+
+    def close(self):
+        self.f.close()
+
+    def frame_at(self, offset):
+        """Decode the first good frame at or after offset -> (list of channels, end offset) or (None, end)."""
+        chunk = max(self.maxframe or 0, 1 << 16) + 32
+        self.f.seek(max(offset, self.audio))
+        base = self.f.tell()
+        data = self.f.read(chunk * 2)
+        i = 0
+        while True:
+            i = data.find(b"\xff", i)
+            if i < 0 or i + 16 > len(data):
+                return None, base + len(data)
+            if data[i + 1] in (0xF8, 0xF9):
+                try:
+                    chans, used = self._frame(data, i)
+                    return chans, base + i + used
+                except (AudioError, IndexError, ValueError, ZeroDivisionError):
+                    pass
+            i += 1
+
+    def _frame(self, data, i):
+        b = data
+        bs_code, sr_code = b[i + 2] >> 4, b[i + 2] & 15
+        ch_code, ss_code = b[i + 3] >> 4, (b[i + 3] >> 1) & 7
+        if bs_code == 0 or sr_code == 15 or ch_code > 10 or ss_code in (3,) or b[i + 3] & 1:
+            raise AudioError("not a frame header")
+        j = i + 4
+        c = b[j]                                    # UTF-8 style coded frame/sample number
+        n = 0
+        while c & (0x80 >> n):
+            n += 1
+        if n == 1 or n > 7:
+            raise AudioError("bad coded number")
+        j += 1 + max(0, n - 1)
+        if bs_code == 6:
+            bs = b[j] + 1
+            j += 1
+        elif bs_code == 7:
+            bs = (b[j] << 8 | b[j + 1]) + 1
+            j += 2
+        else:
+            bs = FLAC_BS[bs_code]
+        if sr_code == 12:
+            j += 1
+        elif sr_code in (13, 14):
+            j += 2
+        if _crc8(b[i:j]) != b[j]:
+            raise AudioError("header CRC")
+        j += 1
+        bps = FLAC_SS.get(ss_code, self.bps) if ss_code else self.bps
+        nch = ch_code + 1 if ch_code < 8 else 2
+        bits = _Bits(b[j:j + (self.maxframe or len(b)) + 16])
+        chans = []
+        for k in range(nch):
+            extra = 1 if (ch_code == 8 and k == 1) or (ch_code == 9 and k == 0) or (ch_code == 10 and k == 1) else 0
+            chans.append(self._subframe(bits, bs, bps + extra))
+        if ch_code == 8:                              # left/side
+            chans[1] = [l - s for l, s in zip(chans[0], chans[1])]
+        elif ch_code == 9:                            # side/right
+            chans[0] = [s + r for s, r in zip(chans[0], chans[1])]
+        elif ch_code == 10:                           # mid/side
+            out_l, out_r = [], []
+            for m, s in zip(chans[0], chans[1]):
+                m = (m << 1) | (s & 1)
+                out_l.append((m + s) >> 1)
+                out_r.append((m - s) >> 1)
+            chans = [out_l, out_r]
+        bits.align()
+        end = j + bits.pos // 8
+        if end + 2 > len(b) or _crc16(b[i:end]) != (b[end] << 8 | b[end + 1]):
+            raise AudioError("frame CRC")
+        return chans, end - i + 2
+
+    def _subframe(self, bits, bs, bps):
+        if bits.u(1):
+            raise AudioError("bad subframe")
+        t = bits.u(6)
+        wasted = 0
+        if bits.u(1):
+            wasted = bits.unary() + 1
+            bps -= wasted
+        if t == 0:
+            v = bits.s_(bps)
+            out = [v] * bs
+        elif t == 1:
+            out = [bits.s_(bps) for _ in range(bs)]
+        elif 8 <= t <= 12:
+            order = t - 8
+            warm = [bits.s_(bps) for _ in range(order)]
+            res = self._residual(bits, bs, order)
+            out = warm + [0] * (bs - order)
+            if order == 0:
+                out = res
+            elif order == 1:
+                for n in range(1, bs):
+                    out[n] = res[n - 1] + out[n - 1]
+            elif order == 2:
+                for n in range(2, bs):
+                    out[n] = res[n - 2] + 2 * out[n - 1] - out[n - 2]
+            elif order == 3:
+                for n in range(3, bs):
+                    out[n] = res[n - 3] + 3 * out[n - 1] - 3 * out[n - 2] + out[n - 3]
+            else:
+                for n in range(4, bs):
+                    out[n] = res[n - 4] + 4 * out[n - 1] - 6 * out[n - 2] + 4 * out[n - 3] - out[n - 4]
+        elif t >= 32:
+            order = (t & 31) + 1
+            warm = [bits.s_(bps) for _ in range(order)]
+            prec = bits.u(4) + 1
+            if prec == 16:
+                raise AudioError("bad LPC precision")
+            shift = bits.s_(5)
+            coefs = [bits.s_(prec) for _ in range(order)]
+            res = self._residual(bits, bs, order)
+            out = warm + [0] * (bs - order)
+            rc = coefs[::-1]
+            import operator
+            mul = operator.mul
+            sh = shift if shift >= 0 else 0
+            for n in range(order, bs):
+                out[n] = res[n - order] + (sum(map(mul, rc, out[n - order:n])) >> sh)
+        else:
+            raise AudioError("reserved subframe type")
+        if wasted:
+            out = [v << wasted for v in out]
+        return out
+
+    @staticmethod
+    def _residual(bits, bs, order):
+        method = bits.u(2)
+        if method > 1:
+            raise AudioError("bad residual")
+        pbits, esc = (4, 15) if method == 0 else (5, 31)
+        porder = bits.u(4)
+        parts = 1 << porder
+        out = []
+        s = bits.s
+        for p in range(parts):
+            n = (bs >> porder) - (order if p == 0 else 0)
+            k = bits.u(pbits)
+            if k == esc:
+                nb = bits.u(5)
+                out.extend(bits.s_(nb) if nb else 0 for _ in range(n))
+                continue
+            pos = bits.pos
+            find = s.find
+            for _ in range(n):
+                i = find("1", pos)
+                if i < 0:
+                    raise AudioError("bad rice code")
+                q = i - pos
+                pos = i + 1
+                if k:
+                    v = (q << k) | int(s[pos:pos + k], 2)
+                    pos += k
+                else:
+                    v = q
+                out.append((v >> 1) ^ -(v & 1))
+            bits.pos = pos
+        return out
+
+
+def _wav_info(f):
+    f.seek(0)
+    h = f.read(12)
+    if h[:4] not in (b"RIFF", b"RF64") or h[8:12] != b"WAVE":
+        raise AudioError("not a WAV file")
+    fmt = None
+    while True:
+        ch = f.read(8)
+        if len(ch) < 8:
+            raise AudioError("WAV without data")
+        cid, ln = ch[:4], _st.unpack("<I", ch[4:8])[0]
+        if cid == b"fmt ":
+            fmt = f.read(ln)
+            if ln & 1:
+                f.read(1)
+        elif cid == b"data":
+            if fmt is None:
+                raise AudioError("WAV data before format")
+            tag, ch_n, sr = _st.unpack("<HHI", fmt[:8])
+            bps = _st.unpack("<H", fmt[14:16])[0]
+            if tag == 0xFFFE and len(fmt) >= 26:
+                tag = _st.unpack("<H", fmt[24:26])[0]
+            if tag not in (1, 3):
+                raise AudioError("compressed WAV (format %d)" % tag)
+            if ln == 0xFFFFFFFF or ln == 0:
+                ln = os.fstat(f.fileno()).st_size - f.tell()
+            return {"sr": sr, "ch": ch_n, "bps": bps, "float": tag == 3, "start": f.tell(), "len": ln}
+        else:
+            f.seek(ln + (ln & 1), 1)
+
+
+def _wav_samples(raw, info):
+    """Interleaved bytes -> list of per-channel lists (ints for PCM, floats scaled to 16-bit range for float)."""
+    ch, bps = info["ch"], info["bps"]
+    width = bps // 8
+    n = len(raw) // (width * ch)
+    if info["float"]:
+        vals = _st.unpack("<%d%s" % (n * ch, "f" if width == 4 else "d"), raw[:n * ch * width])
+        vals = [v * 32767.0 for v in vals]
+    elif width == 2:
+        vals = list(_st.unpack("<%dh" % (n * ch), raw[:n * ch * 2]))
+    elif width == 1:
+        vals = [v - 128 for v in raw[:n * ch]]
+    elif width == 3:
+        b = raw[:n * ch * 3]
+        vals = [int.from_bytes(b[k:k + 3], "little", signed=True) for k in range(0, len(b), 3)]
+    elif width == 4:
+        vals = list(_st.unpack("<%di" % (n * ch), raw[:n * ch * 4]))
+    else:
+        raise AudioError("unusual WAV sample size %d" % bps)
+    return [vals[c::ch] for c in range(ch)]
+
+
+def _ffmpeg_pcm(path, ffmpeg):
+    """Whole file decoded by FFmpeg -> (sample rate, mono ints, info)."""
+    code, out = _run_out([ffmpeg, "-hide_banner", "-i", path], timeout=30)
+    m = re.search(r"Audio:\s*([^,]+),\s*(\d+)\s*Hz,\s*([^,]+),\s*(\w+)", out or "")
+    if not m:
+        raise AudioError("FFmpeg found no audio in it")
+    sr = int(m.group(2))
+    fmt = m.group(4)
+    import subprocess
+    kw = {"creationflags": 0x08000000} if IS_WIN else {}
+    try:
+        r = subprocess.run([ffmpeg, "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "1", "-f", "s16le",
+                            "-acodec", "pcm_s16le", "-"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=600, **kw)
+    except Exception as ex:
+        raise AudioError("FFmpeg could not decode it: %s" % ex)
+    raw = r.stdout
+    n = len(raw) // 2
+    if n < TF_WIN:
+        raise AudioError("too short to check")
+    mono = _st.unpack("<%dh" % n, raw[:n * 2])
+    bits = 24 if "24" in fmt or fmt in ("s32", "s32p", "flt", "fltp", "dbl") else 16
+    return sr, mono, {"codec": m.group(1).strip(), "bits": bits, "channels": m.group(3).strip()}
+
+
+def audio_slices(path, n_slices, win=TF_WIN, ffmpeg=None):
+    """Evenly spread slices of `win` mono samples -> (sample rate, [slices], info dict).
+    info: bits (sample size), channels, codec, padded (24-bit file whose low 8 bits are always zero)."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".flac" and not ffmpeg:
+        fl = FlacFile(path)
+        try:
+            span = max(1, fl.size - fl.audio)
+            slices, low_or, got_bits = [], 0, fl.bps
+            for k in range(n_slices):
+                off = fl.audio + int(span * (k + 0.5) / (n_slices + 1))
+                buf = []
+                while len(buf) < win:
+                    chans, off = fl.frame_at(off)
+                    if not chans:
+                        break
+                    if got_bits > 16:
+                        for c in chans:
+                            for v in c:
+                                low_or |= v
+                    if len(chans) == 1:
+                        buf.extend(chans[0])
+                    else:
+                        buf.extend(int(sum(x) / len(x)) for x in zip(*chans))
+                if len(buf) >= win:
+                    slices.append(buf[:win])
+            if not slices:
+                raise AudioError("no audio frames dsize could read")
+            pad_mask = (1 << (got_bits - 16)) - 1 if got_bits > 16 else 0
+            return fl.sr, slices, {"bits": got_bits, "channels": fl.ch, "codec": "FLAC",
+                                   "padded": bool(pad_mask) and (low_or & pad_mask) == 0,
+                                   "seconds": fl.total / float(fl.sr) if fl.total else 0}
+        finally:
+            fl.close()
+    if ext == ".wav" and not ffmpeg:
+        with open(lp(path), "rb") as f:
+            info = _wav_info(f)
+            frame = info["ch"] * info["bps"] // 8
+            total = info["len"] // frame
+            if total < win:
+                raise AudioError("too short to check")
+            slices, low_or = [], 0
+            for k in range(n_slices):
+                start = int((total - win) * (k + 0.5) / n_slices)
+                f.seek(info["start"] + start * frame)
+                chans = _wav_samples(f.read(win * frame), info)
+                if info["bps"] > 16 and not info["float"]:
+                    for c in chans:
+                        for v in c:
+                            low_or |= v
+                mono = chans[0] if len(chans) == 1 else [sum(x) / len(x) for x in zip(*chans)]
+                if len(mono) >= win:
+                    slices.append(mono[:win])
+            pad_mask = (1 << (info["bps"] - 16)) - 1 if info["bps"] > 16 and not info["float"] else 0
+            return info["sr"], slices, {"bits": info["bps"], "channels": info["ch"], "codec": "WAV",
+                                        "padded": bool(pad_mask) and (low_or & pad_mask) == 0,
+                                        "seconds": total / float(info["sr"])}
+    if not ffmpeg:
+        raise AudioError("dsize reads FLAC and WAV itself; for %s pair FFmpeg (sift apps)" % ext[1:].upper())
+    sr, mono, info = _ffmpeg_pcm(path, ffmpeg)
+    total = len(mono)
+    slices = []
+    for k in range(n_slices):
+        start = int((total - win) * (k + 0.5) / n_slices)
+        slices.append(mono[start:start + win])
+    info["padded"] = False
+    info["seconds"] = total / float(sr)
+    return sr, slices, info
+
+
+_FFT_CACHE = {}
+
+
+def _fft_tables(n):
+    t = _FFT_CACHE.get(n)
+    if t is None:
+        import cmath
+        bits = n.bit_length() - 1
+        rev = [int(format(i, "0%db" % bits)[::-1], 2) for i in range(n)]
+        tw = [cmath.exp(-2j * cmath.pi * k / n) for k in range(n // 2)]
+        import math
+        win = [0.5 - 0.5 * math.cos(2 * math.pi * i / (n - 1)) for i in range(n)]
+        t = _FFT_CACHE[n] = (rev, tw, win)
+    return t
+
+
+def power_spectrum(samples):
+    """Hann-windowed FFT of len(samples) (a power of two) real samples -> power of bins 0 .. n/2."""
+    n = len(samples)
+    rev, tw, win = _fft_tables(n)
+    a = [complex(samples[rev[i]] * win[rev[i]]) for i in range(n)]
+    size = 2
+    while size <= n:
+        half = size >> 1
+        step = n // size
+        tws = tw[::step][:half]
+        for start in range(0, n, size):
+            for k in range(half):
+                i = start + k
+                j = i + half
+                t = a[j] * tws[k]
+                a[j] = a[i] - t
+                a[i] += t
+        size <<= 1
+    return [(c.real * c.real + c.imag * c.imag) for c in a[:n // 2 + 1]]
+
+
+def _db(x):
+    import math
+    return 10.0 * math.log10(x + 1e-12)
+
+
+def lossless_verdict(sr, spec_db, info):
+    """(code, words, cutoff Hz or None) from the average spectrum in dB (bins 0 .. n/2).
+    codes: lossless | lossy | upsampled | padded | unsure"""
+    nb = len(spec_db) - 1
+    hz = sr / 2.0 / nb
+    band = max(1, int(round(100.0 / hz)))                    # ~100 Hz bands
+    bands = []
+    for s in range(0, nb, band):
+        seg = spec_db[s:s + band]
+        bands.append((((s + band / 2.0) * hz), sum(seg) / len(seg)))
+    lo = [v for f, v in bands if 200 <= f <= 8000]
+    if not lo:
+        return "unsure", "too little sound to judge", None
+    lo.sort()
+    ref = lo[int(len(lo) * 0.75)]
+    cutoff = None
+    nyq = sr / 2.0
+    top = sorted(v for f, v in bands if f >= nyq * 0.9)
+    floor = top[len(top) // 5] if top else ref
+    if floor < ref - 50:                       # the top of the spectrum is (nearly) empty: where does sound end?
+        k = len(bands) - 1
+        while k >= 2 and not all(bands[j][1] > floor + 20 for j in (k, k - 1, k - 2)):
+            k -= 1
+        if k >= 2 and bands[k][0] >= 10000:
+            end = bands[k][0]
+            below = [v for f, v in bands if end - 1200 <= f <= end - 500]
+            if below and sum(below) / len(below) - floor >= 30:     # steep: sound right up to it, then nothing
+                cutoff = end
+    note_pad = " It is also padded: a 24-bit file holding only 16 bits." if info.get("padded") else ""
+    if cutoff is not None:
+        k = cutoff / 1000.0
+        if sr > 48000 and 19500 <= cutoff <= 26500:
+            return "upsampled", ("Upsampled: a %.1f kHz file with nothing above %.1f kHz - made from CD-quality (or"
+                                 " lossy) audio, not real hi-res.%s" % (sr / 1000.0, k, note_pad)), cutoff
+        if cutoff < 16500:
+            what = "about 128 kbps MP3 or lower (or an older encoder)"
+        elif cutoff < 17800:
+            what = "about 128-160 kbps MP3"
+        elif cutoff < 19200:
+            what = "about 192 kbps MP3"
+        elif cutoff < 20700:
+            what = "about 256-320 kbps MP3, VBR V0, or AAC"
+        elif cutoff >= 21200 and sr <= 48000:
+            return "lossless", ("Looks lossless: the sound goes on up to %.1f kHz (the steep drop there is the normal"
+                                " filter of %s audio).%s" % (k, "CD-quality" if sr == 44100 or cutoff < 22600
+                                                              else "48 kHz", note_pad)), None
+        else:
+            return "unsure", ("Unsure: the sound stops at %.1f kHz - a very high bitrate lossy file, or a low-pass in"
+                              " the mastering. Look at the spectrum.%s" % (k, note_pad)), cutoff
+        return "lossy", "Likely from a lossy file: a hard shelf at %.1f kHz, %s.%s" % (k, what, note_pad), cutoff
+    if info.get("padded"):
+        return "padded", "Padded: a %d-bit file whose last %d bits are always zero - really 16-bit." % (
+            info.get("bits", 24), info.get("bits", 24) - 16), None
+    top = [v for f, v in bands if sr / 2.0 - 1500 <= f <= sr / 2.0 - 300]
+    if top and max(top) > ref - 80:
+        return "lossless", "Looks lossless: the sound goes on up to about %.1f kHz with no shelf." % (
+            (sr / 2.0) / 1000.0), None
+    return "unsure", ("Unsure: very little sound above %.0f kHz and no clear shelf (quiet, old or low-passed"
+                      " recording). Look at the spectrum." % (min(16000, sr / 2.0 - 2000) / 1000.0)), None
+
+
+def trueflac_check(path, ffmpeg=None, slices=TF_SLICES):
+    """-> dict: path, sr, bits, channels, codec, seconds, code, words, cutoff, spec (average dB per bin)."""
+    sr, sl, info = audio_slices(path, slices, TF_WIN, ffmpeg)
+    acc = None
+    for s in sl:
+        p = power_spectrum(s)
+        acc = p if acc is None else [a + b for a, b in zip(acc, p)]
+    spec = [_db(v / len(sl)) for v in acc]
+    code, words, cut = lossless_verdict(sr, spec, info)
+    out = dict(info)
+    out.update({"path": path, "sr": sr, "code": code, "words": words, "cutoff": cut, "spec": spec})
+    return out
+
+
+SPECTRO_COLOURS = ((0.0, (8, 8, 20)), (0.25, (48, 18, 110)), (0.5, (170, 40, 120)), (0.72, (240, 110, 50)),
+                   (0.88, (250, 200, 60)), (1.0, (255, 255, 220)))
+
+
+def _heat(x):
+    x = 0.0 if x < 0 else 1.0 if x > 1 else x
+    for (a, ca), (b, cb) in zip(SPECTRO_COLOURS, SPECTRO_COLOURS[1:]):
+        if x <= b:
+            t = (x - a) / (b - a) if b > a else 0
+            return tuple(int(ca[i] + (cb[i] - ca[i]) * t) for i in range(3))
+    return SPECTRO_COLOURS[-1][1]
+
+
+def spectrogram_png(cols_db, height=300, col_w=2, dyn=100.0):
+    """Columns of dB per bin (low frequency first) -> PNG bytes; top of the picture = highest frequency."""
+    nb = len(cols_db[0])
+    top = max(max(c) for c in cols_db)
+    w = len(cols_db) * col_w
+    rows = []
+    for y in range(height):
+        lo = int((height - 1 - y) * nb / float(height))
+        hi = max(lo + 1, int((height - y) * nb / float(height)))
+        line = bytearray()
+        for c in cols_db:
+            v = max(c[lo:hi])
+            r, g, b = _heat((v - (top - dyn)) / dyn)
+            line += bytes((r, g, b, 255)) * col_w
+        rows.append(bytes(line))
+    return _png(w, height, b"".join(rows))
+
+
+def spectrum_page(res, cols_db):
+    """Self-contained HTML: the spectrogram, the average spectrum with the shelf marked, and the verdict."""
+    sr = res["sr"]
+    png = base64.b64encode(spectrogram_png(cols_db)).decode("ascii")
+    spec = res["spec"]
+    nb = len(spec) - 1
+    W, H = 760, 220
+    top = max(spec)
+    pts = []
+    step = max(1, nb // 760)
+    for i in range(0, nb + 1, step):
+        x = i * W / float(nb)
+        v = max(spec[i:i + step])
+        y = H - max(0.0, min(1.0, (v - (top - 120)) / 120.0)) * H
+        pts.append("%.1f,%.1f" % (x, y))
+    ticks = "".join('<line x1="%.1f" y1="0" x2="%.1f" y2="%d" class="g"/><text x="%.1f" y="%d">%d kHz</text>'
+                    % (k * 1000 * W / (sr / 2.0), k * 1000 * W / (sr / 2.0), H, k * 1000 * W / (sr / 2.0) + 3, H - 4, k)
+                    for k in range(0, int(sr / 2000.0) + 1, 4 if sr <= 48000 else 8) if k)
+    cut = ""
+    if res.get("cutoff"):
+        x = res["cutoff"] * W / (sr / 2.0)
+        cut = ('<line x1="%.1f" y1="0" x2="%.1f" y2="%d" class="cut"/><text x="%.1f" y="14" class="cutt">shelf %.1f kHz'
+               '</text>' % (x, x, H, max(4, x - 120), res["cutoff"] / 1000.0))
+    svg = ('<svg viewBox="0 0 %d %d" class="spec" role="img" aria-label="Average spectrum"><polyline points="%s"/>%s%s'
+           '</svg>' % (W, H, " ".join(pts), ticks, cut))
+    yl = "".join('<div style="top:%.1f%%">%d kHz</div>' % (100 - k * 2000.0 / sr * 100, k)
+                 for k in range(0, int(sr / 2000.0) + 1, 4 if sr <= 48000 else 8))
+    colour = {"lossless": "#86efac", "lossy": "#fca5a5", "upsampled": "#fca5a5", "padded": "#fcd34d"}.get(res["code"], "#fcd34d")
+    body = ("<div class=\"verdict\" style=\"border-color:%s\">%s</div>"
+            "%s<h2>Spectrogram</h2><p class=\"hint\">Time runs left to right, pitch bottom to top; brighter = louder."
+            " A lossy source shows a flat dark area over a straight line across the whole song.</p>"
+            "<div class=\"sg\"><div class=\"yl\">%s</div><img alt=\"Spectrogram\" src=\"data:image/png;base64,%s\"></div>"
+            "<h2>Average spectrum</h2>%s<p class=\"hint\">A strong hint, not proof: old analogue recordings and some"
+            " masters roll off early by nature, and a very high bitrate lossy file can pass.</p>"
+            % (colour, _esc(res["words"]), h_kv([("File", _esc(res["path"])), ("Format", "%s, %s Hz, %s-bit, %s channel%s"
+                                                % (_esc(res.get("codec", "")), "{:,}".format(sr), res.get("bits", "?"),
+                                                   res.get("channels", "?"), "" if str(res.get("channels")) == "1" else "s")),
+                                               ("Length", hms(res.get("seconds") or 0))]),
+               yl, png, svg))
+    css = (".verdict{border-left:6px solid;padding:10px 14px;margin:12px 0;font-size:1.1em;background:#161b22}"
+           ".sg{position:relative;padding-left:56px}.sg img{width:100%;height:300px;image-rendering:pixelated;"
+           "border:1px solid #333}.yl{position:absolute;left:0;top:0;height:300px;width:52px;font-size:12px}"
+           ".yl div{position:absolute;right:4px;transform:translateY(-50%)}"
+           ".spec{width:100%;background:#0b0f14;border:1px solid #333}.spec polyline{fill:none;stroke:#7dd3fc;"
+           "stroke-width:1.5}.spec .g{stroke:#333}.spec text{fill:#aaa;font-size:11px}.spec .cut{stroke:#f87171;"
+           "stroke-width:2;stroke-dasharray:4 3}.spec .cutt{fill:#f87171}.hint{color:#9ca3af}")
+    return html_page("dsize spectrum - " + os.path.basename(res["path"]), "Is it really lossless?",
+                     _esc(os.path.basename(res["path"])), body, "", css)
+
+
+def spectrum_columns(path, ffmpeg=None, cols=TF_COLUMNS, win=2048):
+    sr, sl, info = audio_slices(path, cols, win, ffmpeg)
+    return [[_db(v) for v in power_spectrum(s)] for s in sl]
+
+
+# ---------- Darkroom sessions: what is being rated, and the two viewers (browser page, mpv) ----------
+_SIFT_LOCK = threading.RLock()
+
+
+def review_put_file(s, p, r):
+    """Rate one file in the review store s (the same entry `rate` makes). Raises OSError when it is gone."""
+    st = os.stat(lp(p))
+    prev = s.get(p)
+    same = prev and prev.get("fp") and prev.get("size") == st.st_size and int(prev.get("mtime") or 0) == int(st.st_mtime)
+    s.put({"path": p, "r": r, "type": "file", "size": st.st_size, "mtime": int(st.st_mtime),
+           "fp": prev["fp"] if same else file_fingerprint(p, st)})
+
+
+def open_url(url):
+    """Open a web address in the default browser. None or a reason."""
+    if IS_WIN:
+        try:
+            os.startfile(url)
+            return None
+        except OSError as ex:
+            return str(ex)
+    try:
+        import webbrowser
+        if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or sys.platform == "darwin":
+            webbrowser.open(url)
+            return None
+    except Exception:
+        pass
+    return "no browser here - open the address yourself"
+
+
+def sift_session_file(folder=None):
+    """The last session (session.json), or 2.1.2 the saved session of one folder (sessions/<key>.json)."""
+    if folder is None:
+        return os.path.join(data_dir(), DARKROOM_DIR, "session.json")
+    key = hashlib.sha1(os.path.normcase(os.path.abspath(folder)).encode("utf-8", "replace")).hexdigest()[:16]
+    return os.path.join(data_dir(), DARKROOM_DIR, "sessions", key + ".json")
+
+
+def _natural(s):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
+
+
+def sift_group(files, pairs=True):
+    """[(path, size, mtime)] -> session items; RAW + JPEG (or HEIC) with the same name in the same folder become
+    one item (decided 2026-12-20: shown once, rated and moved together)."""
+    groups = collections.OrderedDict()
+    for p, sz, mt in files:
+        key = (os.path.normcase(os.path.dirname(p)), os.path.splitext(os.path.basename(p))[0].lower()) if pairs \
+            else (os.path.normcase(p), "")
+        groups.setdefault(key, []).append((p, sz, mt))
+    items = []
+    for key, fs in groups.items():
+        kinds = [sift_kind(p) for p, _, _ in fs]
+        if len(fs) > 1 and "raw" in kinds and "image" in kinds:
+            show = next(p for (p, _, _), k in zip(fs, kinds) if k == "image")
+            if os.path.splitext(show)[1].lower() in MPV_IMAGE_EXT:          # HEIC + RAW: the RAW preview shows anywhere
+                show = next(p for (p, _, _), k in zip(fs, kinds) if k == "raw")
+            items.append({"paths": [p for p, _, _ in fs], "show": show, "kind": sift_kind(show), "pair": True,
+                          "size": sum(sz for _, sz, _ in fs), "mtime": min(mt for _, _, mt in fs)})
+        else:
+            for (p, sz, mt), k in zip(fs, kinds):
+                items.append({"paths": [p], "show": p, "kind": k, "pair": False, "size": sz, "mtime": mt})
+    return items
+
+
+class SiftSession(object):
+    """One Darkroom run over a list of items. Ratings go to the review store (review.gz) - files are never
+    touched while rating (except the optional .xmp sidecar, off by default)."""
+
+    def __init__(self, items, desc, engine):
+        self.items, self.desc, self.engine = items, desc, engine
+        self.pos = 0
+        self.undo_stack = []
+        self.version = 1
+        st = load_settings()
+        self.auto = st.get("sift_auto", True) is not False
+        self.xmp = bool(st.get("sift_xmp"))
+        self.notes = []
+        self.server = self.mpv = None
+        self.url = None
+        self.closed = False
+        self.previews = collections.OrderedDict()      # index -> (jpeg bytes, how)
+        self.exiftool = app_ready("exiftool")
+        self.saved_at = 0.0
+
+    # --- state ---
+    def to_json(self):
+        return {"desc": self.desc, "engine": self.engine, "pos": self.pos, "created": int(time.time()),
+                "xmp_count": getattr(self, "xmp_count", 0), "xmp_last": getattr(self, "xmp_last", ""),
+                "items": [{"paths": it["paths"], "show": it["show"], "kind": it["kind"], "pair": it["pair"],
+                           "size": it["size"], "mtime": it["mtime"]} for it in self.items]}
+
+    def save(self, force=True):
+        if not force and time.time() - self.saved_at < 2:
+            return
+        files = [sift_session_file()]
+        if self.desc and os.path.isabs(self.desc):              # 2.1.2: each folder keeps its own session too
+            files.append(sift_session_file(self.desc))
+        data = self.to_json()
+        for p in files:
+            try:
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+                os.replace(p + ".tmp", p)
+                self.saved_at = time.time()
+            except OSError:
+                pass
+
+    @classmethod
+    def load(cls, folder=None):
+        """The last session; with folder, 2.1.2: the session of that folder or the nearest folder above it
+        (None when there is none - other folders' sessions are left alone)."""
+        if folder is None:
+            files = [sift_session_file()]
+        else:
+            files, f = [], os.path.abspath(folder)
+            while True:
+                files.append(sift_session_file(f))
+                up = os.path.dirname(f)
+                if up == f:
+                    break
+                f = up
+        for fn in files:
+            try:
+                with open(fn, encoding="utf-8") as fh:
+                    d = json.load(fh)
+                items = [it for it in d["items"] if isinstance(it, dict) and it.get("paths")]
+                s = cls(items, d.get("desc", ""), d.get("engine", "browser"))
+                s.pos = max(0, min(int(d.get("pos") or 0), len(items) - 1))
+                s.xmp_count, s.xmp_last = int(d.get("xmp_count") or 0), str(d.get("xmp_last") or "")
+                return s
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return None
+
+    def rating(self, i):
+        return review_store().rating(self.items[i]["show"])
+
+    def counts(self):
+        s = review_store()
+        c = collections.Counter()
+        for it in self.items:
+            c[s.rating(it["show"]) or "-"] += 1
+        return c
+
+    def bump(self):
+        self.version += 1
+
+    # --- actions (from the page, from mpv keys, or from the dsize prompt) ---
+    def rate(self, i, r):
+        """r: 0-5 | K | D | '-' (take off). Returns the rating now, or raises OSError."""
+        with _SIFT_LOCK:
+            s = review_store()
+            it = self.items[i]
+            olds = [(p, s.rating(p)) for p in it["paths"]]
+            done = False
+            for p in it["paths"]:
+                if r == "-":
+                    if s.forget(p):
+                        done = True
+                    continue
+                try:
+                    review_put_file(s, p, r)
+                    done = True
+                except OSError:
+                    if p == it["show"]:
+                        raise
+            if done:
+                s.save()
+                self.undo_stack.append((i, olds))
+                del self.undo_stack[:-200]
+            if self.xmp and it["kind"] in ("image", "raw"):
+                seen = set()
+                for p in it["paths"]:
+                    sc = xmp_path(p)
+                    if sc not in seen:
+                        seen.add(sc)
+                        sc2, why = xmp_write(p, r)
+                        if why:
+                            self.notes.append(why)
+                        else:
+                            self.xmp_last = os.path.basename(sc2 or sc)
+                            self.xmp_count = getattr(self, "xmp_count", 0) + 1
+            self.bump()
+            return None if r == "-" else r
+
+    def undo(self):
+        with _SIFT_LOCK:
+            if not self.undo_stack:
+                return None
+            i, olds = self.undo_stack.pop()
+            s = review_store()
+            for p, old in olds:
+                if old is None:
+                    s.forget(p)
+                else:
+                    try:
+                        review_put_file(s, p, old)
+                    except OSError:
+                        pass
+            s.save()
+            self.pos = i
+            self.bump()
+            return i
+
+    def next_unrated(self, start=None):
+        s = review_store()
+        start = self.pos if start is None else start
+        for k in range(start + 1, len(self.items)):
+            if not s.rating(self.items[k]["show"]):
+                return k
+        return None
+
+    def go(self, i):
+        if 0 <= i < len(self.items) and i != self.pos:
+            self.pos = i
+            self.bump()
+            self.save(force=False)
+
+    def view(self, i):
+        """How the browser page shows item i: img | video | audio | mpv."""
+        p = self.items[i]["show"]
+        ext = os.path.splitext(p)[1].lower()
+        if ext in WEB_IMAGE_EXT or ext in RAW_EXT:
+            return "img"
+        if ext in WEB_VIDEO_EXT:
+            return "video"
+        if ext in WEB_AUDIO_EXT:
+            return "audio"
+        return "mpv"
+
+    def preview(self, i):
+        """(bytes, content type) of what the page shows for item i, or (None, why)."""
+        it = self.items[i]
+        p = it["show"]
+        if it["kind"] == "raw":
+            got = self.previews.get(i)
+            if got is None:
+                data, how = raw_preview(p, self.exiftool)
+                got = self.previews[i] = (data, how)
+                while len(self.previews) > 40:
+                    self.previews.popitem(last=False)
+            return (got[0], "image/jpeg") if got[0] else (None, got[1])
+        return None, None
+
+    def state(self):
+        s = review_store()
+        out = []
+        for i, it in enumerate(self.items):
+            p = it["show"]
+            out.append({"i": i, "name": os.path.basename(p), "r": s.rating(p), "kind": it["kind"],
+                        "view": self.view(i), "pair": [os.path.splitext(x)[1][1:].upper() for x in it["paths"]]
+                        if it["pair"] else None, "size": hs(it["size"]), "date": fd(it["mtime"], ""),
+                        "folder": os.path.dirname(p)})
+        return {"v": self.version, "pos": self.pos, "auto": self.auto, "items": out, "desc": self.desc,
+                "mpv": bool(app_ready("mpv")), "dsize": VERSION, "keys": load_settings().get("sift_keys") is not False}
+
+    def close(self):
+        self.closed = True
+        if self.server:
+            try:
+                self.server.shutdown()
+                self.server.server_close()
+            except Exception:
+                pass
+            self.server = None
+        if self.mpv:
+            try:
+                self.mpv.close()
+            except Exception:
+                pass
+            self.mpv = None
+        self.previews.clear()
+        self.save()
+
+
+SIFT_PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>dsize Darkroom</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><style>
+html,body{margin:0;height:100%;background:#0b0d10;color:#e5e7eb;font:15px system-ui,Segoe UI,sans-serif;overflow:hidden}
+#top,#bar{position:fixed;left:0;right:0;padding:8px 14px;background:rgba(15,18,24,.94);display:flex;gap:10px 16px;
+align-items:center;z-index:2;flex-wrap:wrap}#top{top:0}#bar{bottom:0}#name{font-weight:600}#info,#count{color:#9ca3af}
+#count{margin-left:auto}#stage{position:absolute;top:42px;bottom:var(--bar,96px);left:0;right:0;display:flex;
+align-items:center;justify-content:center;overflow:hidden}#stage img,#stage video{max-width:100%;max-height:100%;object-fit:contain}
+#stage img.zoom{max-width:none;max-height:none;width:100%;height:100%;object-fit:none;cursor:zoom-out}
+.card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:28px 34px;max-width:640px;text-align:center}
+.card audio{width:100%;margin-top:16px}.big{font-size:1.4em;font-weight:600;word-break:break-all}
+#rate{font-weight:700;font-size:1.2em;min-width:5.5em}.r5,.r4{color:#86efac}.r3{color:#a5b4fc}.r2,.r1{color:#fcd34d}
+.r0,.rD{color:#f87171}.rK{color:#86efac}#msg{color:#7dd3fc;min-width:8em}
+.grp{display:flex;gap:4px;flex-wrap:wrap}button{background:#21262d;color:#e5e7eb;border:1px solid #3b434d;
+border-radius:6px;padding:6px 11px;font:inherit;cursor:pointer;min-height:34px}button:hover{background:#2d333b}
+button:focus-visible{outline:3px solid #7dd3fc;outline-offset:1px}button.on,button[aria-pressed=true]{border-color:#7dd3fc}
+button.keep{border-color:#2f7a4a}button.rej{border-color:#8b2f2f}
+#help{position:fixed;inset:60px 18% auto 18%;background:#161b22;border:1px solid #30363d;border-radius:10px;
+padding:18px 26px;z-index:3}#help td{padding:3px 12px}kbd{background:#30363d;border-radius:4px;
+padding:1px 6px;font:13px Consolas,monospace;color:#e5e7eb}.pair{color:#fcd34d;margin-left:8px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+#curtain{position:fixed;inset:0;background:rgba(5,6,8,.96);z-index:9;display:flex;align-items:center;justify-content:center}
+</style></head><body>
+<div id="top"><span id="name">dsize Darkroom</span><span id="info"></span><span id="count"></span></div>
+<main id="stage"></main>
+<div id="bar" role="toolbar" aria-label="Darkroom rating buttons">
+<span id="rate"></span>
+<span class="grp"><button data-a="prev" aria-label="Previous item">&#9664; Prev</button>
+<button data-a="next" aria-label="Next item">Next &#9654;</button>
+<button data-a="unrated">Next unrated</button></span>
+<span class="grp" role="group" aria-label="Rate"><button data-r="1" aria-label="Rate 1 star">1</button>
+<button data-r="2" aria-label="Rate 2 stars">2</button><button data-r="3" aria-label="Rate 3 stars">3</button>
+<button data-r="4" aria-label="Rate 4 stars">4</button><button data-r="5" aria-label="Rate 5 stars">5</button>
+<button data-r="0" aria-label="Rate 0, worst">0</button>
+<button data-r="K" class="keep">Keep</button><button data-r="D" class="rej">Reject</button>
+<button data-r="-" aria-label="Take the rating off">Clear</button><button data-a="undo">Undo</button></span>
+<span class="grp"><button data-a="zoom" aria-pressed="false">Zoom 100%</button>
+<button data-a="auto" aria-pressed="true">Auto-advance</button><button data-a="mpv" hidden>Open in mpv</button>
+<button data-a="keys" aria-pressed="true">Keyboard keys</button><button data-a="help" aria-expanded="false">Help</button>
+<button data-a="pause">Pause</button></span>
+<span id="msg"></span></div>
+<div id="sr" class="sr" aria-live="polite" aria-atomic="true"></div>
+<div id="help" hidden role="dialog" aria-label="Darkroom help"><b>Darkroom</b> (nothing is moved or deleted here - only rated)
+<p>Every button has a key too, while <b>Keyboard keys</b> is on. Turn it off when the keys clash with your browser,
+an extension or your screen reader (dsize remembers it); the buttons always work.</p><table>
+<tr><td><kbd>&rarr;</kbd> <kbd>&larr;</kbd></td><td>next / previous</td></tr>
+<tr><td><kbd>1</kbd> &hellip; <kbd>5</kbd></td><td>rate *1 to *5</td></tr><tr><td><kbd>0</kbd></td><td>*0, worst</td></tr>
+<tr><td><kbd>K</kbd></td><td>keep (*K)</td></tr><tr><td><kbd>X</kbd> or <kbd>Del</kbd></td><td>reject (*D)</td></tr>
+<tr><td><kbd>-</kbd></td><td>take the rating off</td></tr><tr><td><kbd>U</kbd></td><td>undo the last rating</td></tr>
+<tr><td><kbd>Shift</kbd>+<kbd>&rarr;</kbd></td><td>next item without a rating</td></tr>
+<tr><td><kbd>Z</kbd></td><td>zoom to 100% (move the mouse to look around)</td></tr>
+<tr><td><kbd>Space</kbd></td><td>play / pause a video or song</td></tr>
+<tr><td><kbd>J</kbd> <kbd>L</kbd></td><td>back / forward 10 seconds in a video or song</td></tr>
+<tr><td><kbd>M</kbd></td><td>open this one in mpv (if paired)</td></tr><tr><td><kbd>A</kbd></td><td>auto-advance after rating on / off</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>pause the session (sift resume in dsize)</td></tr></table>
+Then in dsize: <b>sift split &lt;keepers folder&gt;</b> sorts keepers and rejects with the usual typed confirmation.
+<p><button data-a="help">Close help</button></p></div>
+<script>
+"use strict";
+const T=location.pathname.split("/")[1],B="/"+T+"/";let S=null,zoom=false,posTimer=null,busy=false,fails=0;
+const $=id=>document.getElementById(id);
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+async function api(p,body){const r=await fetch(B+p,{method:"POST",headers:{"X-Dsize":T,"Content-Type":"application/json"},
+body:JSON.stringify(body||{})});return r.json()}
+async function load(){S=await (await fetch(B+"state")).json();show()}
+function say(t){$("msg").textContent=t;clearTimeout(say.t);say.t=setTimeout(()=>$("msg").textContent="",2500)}
+function speak(t){const el=$("sr");el.textContent="";setTimeout(()=>{el.textContent=t},60)}
+function rtext(r){return r?(r==="K"?"keep":r==="D"?"reject":r+(r==="1"?" star":" stars")):"not rated"}
+function fit(){document.documentElement.style.setProperty("--bar",($("bar").offsetHeight||96)+"px")}
+function bar(){const it=S.items[S.pos];const r=it&&it.r;const el=$("rate");el.className=r?"r"+r:"";
+el.textContent=r?"*"+r:"not rated";let n=0;for(const x of S.items)if(x.r)n++;
+$("count").textContent=(S.pos+1)+" / "+S.items.length+"  \u00b7  "+n+" rated"+(S.auto?"":"  \u00b7  auto-advance off");
+document.querySelector('[data-a=auto]').setAttribute("aria-pressed",S.auto?"true":"false");
+document.querySelector('[data-a=keys]').setAttribute("aria-pressed",S.keys?"true":"false");
+document.querySelector('[data-a=keys]').textContent="Keyboard keys: "+(S.keys?"on":"off");
+document.querySelector('[data-a=mpv]').hidden=!S.mpv;fit()}
+function show(pre){const st=$("stage");st.innerHTML="";zoom=false;if(!S.items.length){st.innerHTML='<div class="card">Nothing to show.</div>';return}
+const it=S.items[S.pos];$("name").textContent=it.name;$("info").innerHTML=esc(it.date+"  \u00b7  "+it.size)+
+(it.pair?'<span class="pair">'+esc(it.pair.join(" + "))+"</span>":"");
+if(it.view==="img"){const im=new Image();im.alt=it.name;im.src=B+"f/"+it.i;im.onerror=()=>{st.innerHTML=
+'<div class="card"><div class="big">'+esc(it.name)+'</div><p>No preview dsize can show for this file.</p></div>'};
+im.addEventListener("mousemove",e=>{if(zoom){const r=im.getBoundingClientRect();im.style.objectPosition=
+((e.clientX-r.left)/r.width*100)+"% "+((e.clientY-r.top)/r.height*100)+"%"}});st.append(im)}
+else if(it.view==="video"){const v=document.createElement("video");v.controls=true;v.autoplay=true;v.src=B+"f/"+it.i;st.append(v)}
+else if(it.view==="audio"){const c=document.createElement("div");c.className="card";c.innerHTML='<div class="big">'+
+esc(it.name)+'</div><div>'+esc(it.folder)+'</div>';const a=document.createElement("audio");a.controls=true;a.autoplay=true;
+a.src=B+"f/"+it.i;c.append(a);st.append(c)}
+else{st.innerHTML='<div class="card"><div class="big">'+esc(it.name)+'</div><p>Your browser can\'t show or play this file.'+
+(S.mpv?' Use <b>Open in mpv</b>, then rate it here.':' Pair the free mpv player in dsize (sift apps) to open it.')+'</p></div>'}
+bar();speak((pre?pre+". ":"")+it.name+", "+(S.pos+1)+" of "+S.items.length+", "+rtext(it.r)+(it.pair?", "+it.pair.join(" and "):""));
+for(let k=1;k<=3;k++){const n=S.items[S.pos+k];if(n&&n.view==="img"){const p=new Image();p.src=B+"f/"+n.i}}
+clearTimeout(posTimer);posTimer=setTimeout(()=>api("pos",{i:S.pos}),300)}
+function go(i,pre){if(!S||i<0||i>=S.items.length||i===S.pos){if(S&&i>=S.items.length)speak("That was the last item.");return}S.pos=i;show(pre)}
+async function rate(r){if(busy||!S)return;busy=true;try{const it=S.items[S.pos];const x=await api("rate",{i:it.i,r:r});
+if(x.error){say(x.error);speak(x.error);return}it.r=x.r;S.v=x.v;const t=(r==="-"?"rating taken off":rtext(x.r)+" saved")+
+(x.xmp?", sidecar "+x.xmp:"");say(t);
+if(S.auto&&r!=="-"&&S.pos<S.items.length-1)go(S.pos+1,t);else{bar();speak(t)}}finally{busy=false}}
+function seek(d){const m=document.querySelector("#stage video,#stage audio");if(m){m.currentTime=Math.max(0,m.currentTime+d);say((d>0?"+":"")+d+" s")}}
+async function act(a){if(!S)return;
+if(a==="next")go(S.pos+1);else if(a==="prev")go(S.pos-1);
+else if(a==="unrated"){const n=S.items.findIndex((x,j)=>j>S.pos&&!x.r);if(n>=0)go(n);else{say("no unrated items after this one");speak("No unrated items after this one")}}
+else if(a==="undo"){const x=await api("undo");if(x.i!=null){await load();go(x.i);say("undone");speak("Undone")}else{say("nothing to undo");speak("Nothing to undo")}}
+else if(a==="zoom"){const im=document.querySelector("#stage img");if(im){zoom=!zoom;im.classList.toggle("zoom",zoom);
+document.querySelector('[data-a=zoom]').setAttribute("aria-pressed",zoom?"true":"false")}}
+else if(a==="play"){const m=document.querySelector("#stage video,#stage audio");if(m){m.paused?m.play():m.pause()}}
+else if(a==="mpv"){const x=await api("mpv",{i:S.items[S.pos].i});say(x.msg||"");speak(x.msg||"")}
+else if(a==="auto"){const x=await api("auto",{on:!S.auto});S.auto=x.auto;bar();speak("Auto-advance "+(S.auto?"on":"off"))}
+else if(a==="keys"){const x=await api("keys",{on:!S.keys});S.keys=x.keys;bar();speak("Keyboard keys "+(S.keys?"on":"off"))}
+else if(a==="help"){const h=$("help");h.hidden=!h.hidden;document.querySelector('#bar [data-a=help]').setAttribute("aria-expanded",h.hidden?"false":"true");
+if(!h.hidden)h.querySelector("button").focus()}
+else if(a==="pause"){await api("bye");curtain("Paused. In dsize: <b>sift resume</b> to go on, <b>sift split</b> to sort.")}}
+document.addEventListener("click",e=>{const b=e.target.closest("button");if(!b)return;
+if(b.dataset.r)rate(b.dataset.r);else if(b.dataset.a)act(b.dataset.a)});
+document.addEventListener("keydown",e=>{if(!S||!S.keys||e.ctrlKey||e.altKey||e.metaKey)return;const k=e.key;
+if(e.target.closest&&e.target.closest("button,input,video,audio")&&(k===" "||k==="Enter"))return;
+if(k==="ArrowRight"&&e.shiftKey)act("unrated");else if(k==="ArrowRight")act("next");else if(k==="ArrowLeft")act("prev");
+else if(/^[0-5]$/.test(k))rate(k);else if(k==="k"||k==="K")rate("K");
+else if(k==="x"||k==="X"||k==="Delete")rate("D");else if(k==="-")rate("-");
+else if(k==="u"||k==="U")act("undo");else if(k==="z"||k==="Z")act("zoom");else if(k===" ")act("play");
+else if(k==="j"||k==="J")seek(-10);else if(k==="l"||k==="L")seek(10);
+else if(k==="m"||k==="M")act("mpv");else if(k==="a"||k==="A")act("auto");
+else if(k==="?"||k==="h"||k==="H")act("help");
+else if(k==="Escape"){if(!$("help").hidden)act("help");else act("pause")}
+else return;e.preventDefault()});
+function curtain(html){S=null;try{window.close()}catch(e){}const c=document.createElement("div");c.id="curtain";
+c.innerHTML='<div class="card" role="alert">'+html+'<p>This page has stopped. You can close this tab; <b>sift resume</b> opens a fresh one.</p></div>';
+document.body.append(c)}
+setInterval(async()=>{if(!S)return;try{const p=await (await fetch(B+"ping")).json();fails=0;
+if(p.closed){curtain("Darkroom was closed in dsize (sift stop).");return}
+if(p.v!==S.v){const keep=S.pos;const n=await (await fetch(B+"state")).json();const moved=n.pos!==keep&&p.from==="dsize";S=n;
+if(!moved)S.pos=keep;show()}}catch(e){if(++fails>=2)curtain("Darkroom was closed in dsize (sift stop, or dsize ended).")}},1500);
+window.addEventListener("resize",fit);load();
+</script></body></html>
+"""
+
+
+def sift_server(session):
+    """Start the page server on 127.0.0.1 (random port, random key in the address). Returns the address."""
+    import secrets
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    token = secrets.token_urlsafe(18)
+    sess = session
+
+    class H(BaseHTTPRequestHandler):
+        server_version = "dsize-darkroom"
+
+        def log_message(self, *a):
+            pass
+
+        def _ok_host(self):
+            host = (self.headers.get("Host") or "").lower()
+            return host in ("127.0.0.1:%d" % self.server.server_port, "localhost:%d" % self.server.server_port)
+
+        def _route(self):
+            if not self._ok_host():
+                self._send(403, b"forbidden", "text/plain")
+                return None
+            pre = "/%s/" % token
+            path = self.path.split("?", 1)[0]
+            if not path.startswith(pre):
+                self._send(404, b"not found", "text/plain")
+                return None
+            return path[len(pre):]
+
+        def _send(self, code, body, ctype, extra=None):
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                if ctype.startswith("text/html"):
+                    self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; media-src 'self';"
+                                     " style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'")
+                for k, v in (extra or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+            except (OSError, ValueError):
+                pass
+
+        def _json(self, obj):
+            self._send(200, json.dumps(obj).encode("utf-8"), "application/json")
+
+        def do_GET(self):
+            rest = self._route()
+            if rest is None:
+                return
+            if rest == "":
+                return self._send(200, SIFT_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            if rest == "state":
+                with _SIFT_LOCK:
+                    return self._json(sess.state())
+            if rest == "ping":
+                return self._json({"v": sess.version, "pos": sess.pos, "from": getattr(sess, "moved_by", ""),
+                                   "closed": bool(sess.closed)})
+            m = re.match(r"^f/(\d+)$", rest)
+            if m and int(m.group(1)) < len(sess.items):
+                return self._file(int(m.group(1)))
+            self._send(404, b"not found", "text/plain")
+
+        do_HEAD = do_GET
+
+        def _file(self, i):
+            it = sess.items[i]
+            if it["kind"] == "raw":
+                data, ct = sess.preview(i)
+                if data is None:
+                    return self._send(404, (ct or "no preview").encode("utf-8"), "text/plain")
+                return self._send(200, data, ct)
+            p = it["show"]
+            ext = os.path.splitext(p)[1].lower()
+            ct = CONTENT_TYPES.get(ext)
+            if not ct:
+                return self._send(415, b"not for the browser", "text/plain")
+            try:
+                f = open(lp(p), "rb")
+            except OSError as ex:
+                return self._send(404, str(ex).encode("utf-8", "replace"), "text/plain")
+            with f:
+                size = os.fstat(f.fileno()).st_size
+                a, z, code = 0, size - 1, 200
+                rng = self.headers.get("Range") or ""
+                m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+                if m and size:
+                    if m.group(1):
+                        a = int(m.group(1))
+                        z = int(m.group(2)) if m.group(2) else size - 1
+                    elif m.group(2):
+                        a = max(0, size - int(m.group(2)))
+                    z = min(z, size - 1)
+                    if a > z:
+                        return self._send(416, b"", "text/plain", {"Content-Range": "bytes */%d" % size})
+                    code = 206
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", str(z - a + 1))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    if code == 206:
+                        self.send_header("Content-Range", "bytes %d-%d/%d" % (a, z, size))
+                    self.end_headers()
+                    if self.command == "HEAD":
+                        return
+                    f.seek(a)
+                    left = z - a + 1
+                    while left > 0:
+                        chunk = f.read(min(left, 256 << 10))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+                except (OSError, ValueError):
+                    pass
+
+        def do_POST(self):
+            rest = self._route()
+            if rest is None:
+                return
+            if self.headers.get("X-Dsize") != token:          # only this page (other sites can't send this header)
+                return self._send(403, b"forbidden", "text/plain")
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(n, 1 << 16)).decode("utf-8") or "{}") if n else {}
+            except (ValueError, OSError):
+                body = {}
+            i = body.get("i")
+            ok_i = isinstance(i, int) and 0 <= i < len(sess.items)
+            if rest == "rate" and ok_i:
+                w = str(body.get("r")).lower()
+                r = SIFT_RATE_WORDS.get(w) or norm_rating(w)
+                if r is None:
+                    return self._json({"error": "unknown rating"})
+                try:
+                    now = sess.rate(i, r)
+                except OSError:
+                    return self._json({"error": "the file is not there any more"})
+                sess.moved_by = "page"
+                ans = {"i": i, "r": now, "v": sess.version}
+                if sess.xmp and sess.items[i]["kind"] in ("image", "raw"):
+                    ans["xmp"] = getattr(sess, "xmp_last", "")
+                return self._json(ans)
+            if rest == "pos" and ok_i:
+                sess.moved_by = "page"
+                sess.go(i)
+                return self._json({"pos": sess.pos})
+            if rest == "undo":
+                sess.moved_by = "page"
+                return self._json({"i": sess.undo()})
+            if rest == "auto":
+                sess.auto = bool(body.get("on"))
+                save_setting("sift_auto", None if sess.auto else False)
+                return self._json({"auto": sess.auto})
+            if rest == "keys":                                  # 2.1.1: single-key shortcuts can clash with a
+                on = bool(body.get("on"))                       # screen reader or an extension - the buttons stay
+                save_setting("sift_keys", None if on else False)
+                return self._json({"keys": on})
+            if rest == "mpv" and ok_i:
+                exe = app_ready("mpv")
+                if not exe:
+                    return self._json({"msg": "mpv is not paired - in dsize: sift apps"})
+                try:
+                    import subprocess
+                    subprocess.Popen([exe, "--force-window=yes", sess.items[i]["show"]], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return self._json({"msg": "opened in mpv - rate it here"})
+                except OSError as ex:
+                    return self._json({"msg": "mpv did not start: %s" % ex})
+            if rest == "bye":
+                note = "The Darkroom page was paused at %d of %d.  sift resume  goes on, sift split  sorts." % (
+                    sess.pos + 1, len(sess.items))
+                sess.paused = True
+                say = getattr(sess, "announce", None)
+                if not (say and say(note)):
+                    sess.notes.append(note)
+                return self._json({"ok": True})
+            self._send(404, b"not found", "text/plain")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, name="dsize-darkroom", daemon=True).start()
+    session.server = srv
+    session.url = "http://127.0.0.1:%d/%s/" % (srv.server_port, token)
+    return session.url
+
+
+MPV_HELP = ("Darkroom keys:  Right/Left next/previous  -  1-5 rate  -  0 worst  -  K keep  -  X reject  -  - take off"
+            "\nU undo  -  Shift+Right next unrated  -  J/L or Up/Down: back/forward 10 s (Shift+Up/Down 60 s)"
+            "\nSpace play/pause  -  / * volume  -  M mute  -  F full screen  -  Z 100%  -  Esc pause  -  q close")
+
+
+def sift_mpv(session, exe):
+    """Run the session in mpv: every key press comes back through the private pipe."""
+    playlist = []
+    cache = os.path.join(data_dir(), DARKROOM_DIR, "previews")
+    for i, it in enumerate(session.items):
+        p = it["show"]
+        if it["kind"] == "raw":                     # mpv can't read RAW: the embedded preview goes in its place
+            data, how = session.preview(i)
+            if data:
+                os.makedirs(cache, exist_ok=True)
+                q = os.path.join(cache, "%05d.jpg" % i)
+                with open(q, "wb") as f:
+                    f.write(data)
+                p = q
+        playlist.append(p)
+
+    def tell(i):
+        r = session.rating(i)
+        it = session.items[i]
+        session.mpv.show("%s   %s   (%d/%d)%s" % ("*" + r if r else "not rated", os.path.basename(it["show"]), i + 1,
+                                                   len(session.items), "  " + "+".join(
+                                                       os.path.splitext(x)[1][1:].upper() for x in it["paths"])
+                                                   if it["pair"] else ""))
+
+    def on_event(msg):
+        ev = msg.get("event")
+        if ev == "property-change" and msg.get("name") == "playlist-pos" and isinstance(msg.get("data"), int) \
+                and msg["data"] >= 0:
+            session.moved_by = "mpv"
+            session.go(msg["data"])
+            tell(session.pos)
+        elif ev == "client-message":
+            a = msg.get("args") or []
+            if a[:1] != ["dsize"]:
+                return
+            if a[1:2] == ["rate"] and len(a) > 2:
+                r = "-" if a[2] == "-" else norm_rating(a[2])
+                if r is None:
+                    return
+                try:
+                    session.rate(session.pos, r)
+                except OSError:
+                    session.mpv.show("This file is not there any more")
+                    return
+                tell(session.pos)
+                if session.auto and r != "-" and session.pos < len(session.items) - 1:
+                    session.mpv.command("playlist-next")
+            elif a[1:2] == ["undo"]:
+                i = session.undo()
+                if i is None:
+                    session.mpv.show("Nothing to undo")
+                else:
+                    session.mpv.command("playlist-play-index", i)
+                    tell(i)
+            elif a[1:2] == ["next-unrated"]:
+                k = session.next_unrated()
+                if k is None:
+                    session.mpv.show("No unrated items after this one")
+                else:
+                    session.mpv.command("playlist-play-index", k)
+            elif a[1:2] == ["keys"]:
+                session.mpv.show(MPV_HELP, 7000)
+            elif a[1:2] == ["pause"]:
+                session.paused = True
+                note = "Darkroom paused at %d of %d.  sift resume  goes on, sift split  sorts." % (
+                    session.pos + 1, len(session.items))
+                say = getattr(session, "announce", None)
+                if not (say and say(note)):
+                    session.notes.append(note)
+                session.mpv.command("quit")
+        elif ev == "dsize-closed":
+            note = None
+            if not session.closed and not getattr(session, "paused", False):
+                c = session.counts()
+                note = ("mpv was closed at %d of %d (%s rated). Darkroom closed.  sift resume  goes on,"
+                        "  sift split  sorts." % (session.pos + 1, len(session.items),
+                                                   "{:,}".format(len(session.items) - c.get("-", 0))))
+            session.paused = True
+            session.save()
+            if note:
+                say = getattr(session, "announce", None)
+                if not (say and say(note)):            # at the prompt: said now; busy: said after the command
+                    session.notes.append(note)
+    session.mpv = MpvLink(exe, playlist, session.pos, on_event).connect()
+    session.mpv.show("dsize Darkroom - 1-5 rate, K keep, X reject, J/L 10 s back/forward - press ? for all keys", 4000)
+    return session.mpv
+
+
+VERDICT_WORDS = {"l": "lossless", "lossless": "lossless", "ok": "lossless", "good": "lossless", "real": "lossless",
+                 "y": "lossy", "lossy": "lossy", "low": "lossy", "bad": "lossy", "fake": "lossy",
+                 "clear": "-", "-": "-", "none": "-"}
+
+
+def verdict_file():
+    return os.path.join(data_dir(), DARKROOM_DIR, "audio-verdicts.json")
+
+
+def verdicts_load():
+    try:
+        with open(verdict_file(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def verdict_get(path, d=None):
+    """2.1.1: your own verdict on an audio file after looking at its spectrum, or None (also when the file changed)."""
+    e = (verdicts_load() if d is None else d).get(os.path.normcase(os.path.abspath(path)))
+    if not isinstance(e, dict):
+        return None
+    try:
+        st = os.stat(lp(path))
+    except OSError:
+        return None
+    if e.get("size") != st.st_size or int(e.get("mtime") or 0) != int(st.st_mtime):
+        return None
+    return e
+
+
+def verdict_set(path, verdict, auto=None):
+    """Record (or with '-' take off) your verdict. -> True when saved."""
+    d = verdicts_load()
+    key = os.path.normcase(os.path.abspath(path))
+    if verdict == "-":
+        d.pop(key, None)
+    else:
+        st = os.stat(lp(path))
+        d[key] = {"path": os.path.abspath(path), "v": verdict, "auto": auto, "size": st.st_size,
+                  "mtime": int(st.st_mtime), "at": time.strftime("%Y-%m-%d %H:%M")}
+    try:
+        os.makedirs(os.path.dirname(verdict_file()), exist_ok=True)
+        fn = verdict_file()
+        with open(fn + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=1)
+        os.replace(fn + ".tmp", fn)
+    except OSError:
+        return False
+    return True
+
+
+SIFT_KIND_WORDS = {"photos": {"image", "raw"}, "photo": {"image", "raw"}, "images": {"image", "raw"},
+                   "pictures": {"image", "raw"}, "pics": {"image", "raw"}, "raw": {"raw"},
+                   "videos": {"video"}, "video": {"video"}, "movies": {"video"}, "clips": {"video"},
+                   "music": {"audio"}, "audio": {"audio"}, "songs": {"audio"}, "tracks": {"audio"},
+                   "all": {"image", "raw", "video", "audio"}}
+SIFT_RATE_WORDS = {"x": "D", "reject": "D", "k": "K", "keep": "K", "-": "-", "clear": "-"}
+
+
+def _face_pre():
+    """Dee's happy face and a space, or nothing when faces are off (plain, piped, screen reader)."""
+    f = T.face("done", 1.0, 0) if T.faces else ""
+    return f + " " if f else ""
+
+
+class LabsMixin(object):
+    """2.1 Labs (opt-in experimental features) and Darkroom (`sift`). See the note for code reviewers above
+    LABS_FEATURES: none of this is reachable until the user switches it on with `labs on darkroom`."""
+
+    sift = None                       # the running SiftSession (one per dsize window)
+    _labs_busy = False                # True while a command runs (then background news waits for the prompt)
+
+    def precmd(self, line):
+        self._labs_busy = True
+        return line
+
+    def postcmd(self, stop, line):
+        self._labs_busy = False
+        return stop
+
+    def _labs_announce(self, text):
+        """2.1.1: news from the Darkroom viewer (mpv closed, page paused) while dsize waits at its prompt:
+        print it at once and show the prompt again. -> False when a command is running (it waits)."""
+        if self._labs_busy or not interactive():
+            return False
+        try:
+            sys.__stdout__.write("\r\n" + T.hint("  Darkroom: %s" % text) + "\n" + (self.prompt or ""))
+            sys.__stdout__.flush()
+        except (OSError, ValueError):
+            return False
+        return True
+
+    # --- routing: Labs commands are not do_ commands, so they stay out of help and Tab until switched on ---
+    def _labs_route(self, line):
+        """True when the line was a Labs command (handled), False to fall through to 'Unknown command'."""
+        words = line.split()
+        if not words:
+            return False
+        w0 = words[0].lower()
+        if w0 == "labs" or (w0 == "settings" and words[1:2] and words[1].lower() == "labs"):
+            rest = line.split(None, 2 if w0 == "settings" else 1)
+            self._labs(rest[-1] if len(rest) > (2 if w0 == "settings" else 1) else "")
+            return True
+        if w0 in LABS_COMMANDS and labs_on("darkroom"):
+            self._sift(line.split(None, 1)[1] if len(words) > 1 else "")
+            return True
+        return False
+
+    def _labs_notes(self):
+        """Messages from a Darkroom session that ran in the background (page paused, mpv closed)."""
+        s = self.sift
+        if s is None:
+            return
+        while s.notes:
+            builtins.print(T.hint("  Darkroom: %s" % s.notes.pop(0)))
+        if getattr(s, "paused", False) and not s.closed:
+            s.close()
+
+    def completenames(self, text, *ignored):
+        names = cmd.Cmd.completenames(self, text, *ignored)
+        if labs_on("darkroom"):
+            names += [c + " " for c in LABS_COMMANDS if c.startswith(text)]
+        return names
+
+    def complete_sift(self, text, line, begidx, endidx):
+        subs = ["apps", "status", "stop", "resume", "next", "prev", "rate", "undo", "split", "rejects", "trueflac",
+                "spectrum", "spec", "xmp", "auto", "keys", "photos", "videos", "audio", "all", "unrated", "here", "mem",
+                "in mpv", "in browser", "name", "new", "old"]
+        return [s for s in subs if s.startswith(text)]
+
+    # --- labs ---
+    def _labs(self, arg):
+        words = arg.lower().split()
+        if words[:1] in (["on"], ["enable"]) and words[1:2]:
+            return self._labs_switch(words[1], True)
+        if words[:1] in (["off"], ["disable"]) and words[1:2]:
+            return self._labs_switch(words[1], False)
+        print("%sChokepoint Labs - experimental features%s" % (C["b"], C["x"]))
+        print("  Labs features are being tried out before they become normal dsize features. Each one is off until")
+        print("  you switch it on yourself; while off it does nothing and is not listed in help.")
+        for name, what in LABS_FEATURES.items():
+            on = labs_on(name)
+            print("  %s %-9s %s" % (T.c("ok" if on else "meta", "[on] " if on else "[off]"), name, what))
+        print(T.hint("Switch on:  labs on darkroom   |   off again:  labs off darkroom   (your ratings stay)"))
+
+    def _labs_switch(self, name, on):
+        if name not in LABS_FEATURES:
+            print("No Labs feature called %s. Labs features: %s" % (name, ", ".join(LABS_FEATURES)))
+            return
+        if not on:
+            if not labs_on(name):
+                print("%s is already off." % name)
+                return
+            if self.sift is not None:
+                self.sift.save()                        # 2.1.1: kept for when Darkroom is switched on again
+                self.sift.close()
+                self.sift = None
+            labs_set(name, False)
+            print("%s Labs: %s is off. Its commands are gone from help; ratings made with it stay in review."
+                  % (T.mark("ok"), name))
+            return
+        if labs_on(name):
+            print("%s is already on.  help sift  shows what it does." % name)
+            return
+        phrase = LABS_PHRASE[name]
+        print("%sLabs: %s%s" % (C["b"], name, C["x"]))
+        for line in (
+                "Darkroom steps through the photos, videos and music in a folder. You rate each one with a single key",
+                "(1-5, K keep, X reject) in a page in your browser or in the free mpv player, then  sift split  moves",
+                "keepers and rejects with the usual typed confirmation. Rating itself never changes a file.",
+                "It can also check whether FLAC files are really lossless:  sift trueflac.",
+                "It may suggest free helper apps (mpv for video and music, ExifTool, FFmpeg); dsize only opens their",
+                "official download page - you install them yourself, and dsize checks and pairs them (sift apps).",
+                "This is experimental: it is still being tried out, so tell Chokepoint Labs what works and what doesn't."):
+            print("  " + line)
+        ans = input("Type %s to switch it on (anything else cancels): " % phrase)
+        if ans.strip() != phrase:
+            print("Cancelled - nothing changed.")
+            return
+        if not labs_set(name, True):
+            print("%s Could not save the setting in %s." % (T.mark("error"), data_dir()))
+            return
+        print("%sDarkroom is on. Start in a folder of photos with  sift  (help sift for everything; sift apps for"
+              " the helper apps)." % _face_pre())
+        self._labs_welcome_back()
+
+    def _labs_welcome_back(self):
+        """2.1.1: switched on again - the saved session, ratings, verdicts and paired apps were all kept."""
+        s = SiftSession.load()
+        if s is not None and s.items:
+            here = sum(1 for it in s.items if os.path.exists(lp(it["show"])))
+            c = s.counts()
+            print("  Your last session is still saved: %s, item %d of %d, %s rated%s." % (
+                s.desc, s.pos + 1, len(s.items), "{:,}".format(len(s.items) - c.get("-", 0)),
+                "" if here == len(s.items) else "; %d of its files moved or were deleted since and will be left out"
+                % (len(s.items) - here)))
+            print(T.hint("  Carry on with  sift resume  (your ratings are kept in review either way)."))
+
+    def _labs_help(self, name):
+        if name in ("labs", "settings"):
+            builtins.print(T.hint("labs | settings labs     the experimental features you can switch on yourself"))
+            builtins.print(T.hint("labs on <feature>        switch one on (asks you to type its phrase) | labs off <feature>"))
+            return True
+        if name in ("sift", "darkroom") and labs_on("darkroom"):
+            for line in SIFT_HELP.splitlines():
+                builtins.print(T.hint(line))
+            return True
+        return False
+
+    # --- sift ---
+    def _sift(self, arg):
+        words = arg.split()
+        low = [w.lower() for w in words]
+        live = self.sift is not None and not self.sift.closed
+        if not words:
+            if live:
+                return self._sift_status()
+            old = SiftSession.load(self.cur.path())
+            if old:
+                print(T.hint("This folder has a saved Darkroom session (%s, %d items, at %d).  sift resume  goes on;"
+                             "  sift here  starts a new one." % (old.desc, len(old.items), old.pos + 1)))
+                return
+            return self._sift_start("")
+        w = low[0]
+        rest = arg.split(None, 1)[1] if len(words) > 1 else ""
+        if w in ("help", "?", "keys"):
+            return self._labs_help("sift")
+        if w == "apps":
+            return self._sift_apps(rest)
+        if w == "status":
+            return self._sift_status()
+        if w in ("stop", "end", "close"):
+            return self._sift_stop()
+        if w == "resume":
+            return self._sift_resume()
+        if w == "split":
+            return self._sift_split(rest)
+        if w == "rejects":
+            return self._sift_rejects(rest)
+        if w == "trueflac":
+            return self._sift_trueflac(rest)
+        if w in ("spectrum", "spec"):
+            return self._sift_spectrum(rest)
+        if w in ("xmp", "auto"):
+            return self._sift_toggle(w, rest)
+        if w == "unrated" and not live:
+            return self._sift_start(arg)                        # no session: open the unrated items here
+        if w in ("next", "prev", "back", "unrated", "undo", "rate") or (live and len(words) == 1 and (
+                norm_rating(w) or w in SIFT_RATE_WORDS)):
+            return self._sift_drive(low)
+        return self._sift_start(arg)
+
+    def _sift_files(self, arg):
+        """Scope words -> ([(path, size, mtime)], description, kinds, options) or None (message printed)."""
+        toks = re.findall(r'"[^"]*"|\S+', arg)
+        kinds, order, unrated, engine, deep = set(), "old", False, None, True
+        keep = []
+        k = 0
+        while k < len(toks):
+            t = toks[k].lower()
+            if t in SIFT_KIND_WORDS:
+                kinds |= SIFT_KIND_WORDS[t]
+            elif t in ("new", "old", "name"):
+                order = t
+            elif t == "unrated":
+                unrated = True
+            elif t == "top":
+                deep = False
+            elif t == "deep":
+                deep = True
+            elif t == "in" and k + 1 < len(toks) and toks[k + 1].lower() in ("mpv", "browser"):
+                engine = toks[k + 1].lower()
+                k += 1
+            else:
+                keep.append(toks[k])
+            k += 1
+        kinds = kinds or SIFT_KIND_WORDS["all"]
+        sel = " ".join(keep)
+        rows = None
+        low = sel.strip().lower()
+        if not sel.strip() or low in ("here", "."):
+            folders, desc = [self.cur.path()], self.cur.path()
+        elif self._mem_word(sel) is not None or all(self.SEL_TOKEN.match(t) for t in sel.split()):
+            try:
+                rows = self._pick(sel, "sift")
+            except ValueError as ex:
+                print("%s (the list on screen has %d items)." % (str(ex).capitalize(), len(self.last_rows[1])))
+                return None
+            if rows is None:
+                return None
+            folders, desc = [r[3] for r in rows if r[0] == "folder"], "%d chosen items" % len(rows)
+        else:
+            p = self._abs_path(sel)
+            if os.path.isdir(lp(p)):
+                folders, desc = [p], p
+            elif os.path.isfile(lp(p)):
+                folders, desc, rows = [], p, [("file", 0, 0, p)]
+            else:
+                print("%s is not there." % p)
+                return None
+        files, seen = [], set()
+
+        def add(p, st):
+            k_ = sift_kind(p)
+            if k_ and k_ in kinds and os.path.normcase(p) not in seen:
+                seen.add(os.path.normcase(p))
+                files.append((p, st.st_size, st.st_mtime))
+        for r in rows or []:
+            if r[0] == "file":
+                try:
+                    add(r[3], os.stat(lp(r[3])))
+                except OSError:
+                    pass
+        job = Job("looking for media").start() if folders else None
+        try:
+            todo = list(folders)
+            while todo and len(files) < SIFT_MAX:
+                d = todo.pop(0)
+                try:
+                    with os.scandir(lp(d)) as it:
+                        ents = sorted(it, key=lambda e: _natural(e.name))
+                except OSError:
+                    continue
+                for e in ents:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            if deep and e.name.lower() not in SIFT_SKIP_DIRS and not e.name.startswith(".") \
+                                    and not in_app_folder(os.path.join(d, e.name)):
+                                todo.append(os.path.join(d, e.name))
+                        elif e.is_file(follow_symlinks=False):
+                            add(os.path.join(d, e.name), e.stat())
+                    except OSError:
+                        continue
+                if job:
+                    job.set(len(files), os.path.basename(d))
+        except KeyboardInterrupt:
+            print("(stopped looking - using what was found)")
+        finally:
+            if job:
+                job.close()
+        if order == "name":
+            files.sort(key=lambda x: _natural(x[0]))
+        else:
+            files.sort(key=lambda x: (x[2], _natural(x[0])), reverse=order == "new")
+        return files[:SIFT_MAX], desc, kinds, {"unrated": unrated, "engine": engine}
+
+    def _sift_start(self, arg):
+        got = self._sift_files(arg)
+        if got is None:
+            return
+        files, desc, kinds, opt = got
+        if not files:
+            print("No %s found in %s." % ("/".join(sorted({"image": "photos", "raw": "photos", "video": "videos",
+                                                            "audio": "audio files"}[k] for k in kinds)), desc))
+            print(T.hint("Try another folder (cd), or say what:  sift photos | sift videos | sift audio | sift D:\\Camera"))
+            return
+        items = sift_group(files)
+        if opt["unrated"]:
+            s = review_store()
+            items = [it for it in items if not s.rating(it["show"])]
+            if not items:
+                print("Everything there is rated already. sift status / review show the ratings.")
+                return
+        mpv = app_ready("mpv", quiet=False)
+        engine = opt["engine"]
+        if engine == "mpv" and not mpv:
+            print("mpv is not paired yet. sift apps  finds it, or shows where to get it (free).")
+            return
+        if engine is None:
+            has_photos = any(it["kind"] in ("image", "raw") for it in items)
+            engine = "browser" if has_photos or not mpv else "mpv"
+        if self.sift is not None:
+            self.sift.close()
+        s = self.sift = SiftSession(items, desc, engine)
+        self._sift_open(s)
+
+    def _sift_open(self, s):
+        import atexit
+        n_raw = sum(1 for it in s.items if it["kind"] == "raw")
+        if s.engine == "mpv":
+            exe = app_ready("mpv", quiet=False)
+            if not exe:
+                print("mpv is not paired:  sift apps test mpv")
+                return
+            if n_raw:
+                print(T.hint("Reading %d RAW previews for mpv ..." % n_raw))
+            try:
+                sift_mpv(s, exe)
+            except OSError as ex:
+                print("%s mpv did not start or answer: %s" % (T.mark("error"), ex))
+                print(T.hint("Check it with  sift apps test mpv  - or use the browser:  sift ... in browser"))
+                s.closed = True
+                return
+            where = "mpv"
+        else:
+            url = sift_server(s)
+            why = open_url(url)
+            where = "your browser" if not why else "this address (%s): %s" % (why, url)
+        s.announce = self._labs_announce
+        if not getattr(self, "_sift_atexit", False):
+            atexit.register(lambda: self.sift and self.sift.close())
+            self._sift_atexit = True
+        s.save()
+        c = s.counts()
+        rated = len(s.items) - c.get("-", 0)
+        pairs = sum(1 for it in s.items if it["pair"])
+        kinds = collections.Counter(it["kind"] for it in s.items)
+        what = ", ".join("%s %s%s" % ("{:,}".format(n), {"image": "photo", "raw": "RAW photo", "video": "video",
+                                                          "audio": "song"}[k], "" if n == 1 else "s")
+                         for k, n in sorted(kinds.items()))
+        print("%sDarkroom open in %s: %s (%s)%s, %s already rated." % (
+            _face_pre(), where, what, s.desc,
+            ", %d RAW+JPEG pair%s shown once" % (pairs, "" if pairs == 1 else "s") if pairs else "", "{:,}".format(rated)))
+        if s.engine == "browser":
+            print("  Page: %s   (only this PC can open it; it ends when you type  sift stop  or close dsize)" % s.url)
+            need = sum(1 for i in range(len(s.items)) if s.view(i) == "mpv")
+            if need:
+                print(T.hint("  %d item%s can't play in a browser: they show a card; pair mpv to open them (sift apps)."
+                             % (need, "" if need == 1 else "s")))
+        if s.engine == "mpv":                           # 2.1.2: every key of the helper app, named here too
+            print(T.hint("Keys in mpv: Right/Left next/previous | 1-5 rate | 0 worst | K keep | X or Del reject |"
+                         " - take off | U undo"))
+            print(T.hint("             Shift+Right next unrated | J/L or Up/Down back/forward 10 s | Shift+Up/Down 60 s"
+                         " | Space play/pause"))
+            print(T.hint("             / and * volume down/up | M mute | F full screen | Z zoom 100% | ? or H all keys"
+                         " | Esc pause | q close mpv"))
+        else:
+            print(T.hint("Page: buttons for everything; keys: Right/Left move | 1-5 rate | 0 worst | K keep | X reject |"
+                         " - take off | U undo | Shift+Right next unrated"))
+            print(T.hint("      Z zoom | Space play/pause | J/L back/forward 10 s | M open in mpv | A auto-advance | ? all"
+                         " keys | Esc pause"))
+        print(T.hint("Here: sift status | sift stop | sift split <keepers folder>"))
+
+    def _sift_saved(self, quiet=False):
+        """2.1.2: the saved session of the folder you are in (or above it); else the last one, said plainly."""
+        s = SiftSession.load(self.cur.path())
+        if s is None:
+            s = SiftSession.load()
+            if s is not None and not quiet:
+                print(T.hint("  (no Darkroom session for %s - this is the last one, for %s)" % (self.cur.path(), s.desc)))
+        return s
+
+    def _sift_resume(self):
+        if self.sift is not None and not self.sift.closed:
+            print("A Darkroom session is open already:  sift status")
+            return
+        s = self._sift_saved()
+        if s is None:
+            print("No saved Darkroom session. Start one with  sift  in a folder of photos, videos or music.")
+            return
+        gone = [it for it in s.items if not os.path.exists(lp(it["show"]))]
+        if gone:
+            keep_pos = s.items[s.pos]["show"] if s.pos < len(s.items) else None
+            s.items = [it for it in s.items if it not in gone]
+            if not s.items:
+                print("None of the %d items of the saved session is there any more." % len(gone))
+                return
+            s.pos = next((i for i, it in enumerate(s.items) if it["show"] == keep_pos), min(s.pos, len(s.items) - 1))
+            print(T.hint("  %d item%s moved or deleted since; left out." % (len(gone), "" if len(gone) == 1 else "s")))
+        if s.engine == "mpv" and not app_ready("mpv", quiet=False):
+            s.engine = "browser"
+        self.sift = s
+        self._sift_open(s)
+
+    def _sift_stop(self):
+        s = self.sift
+        if s is None or s.closed:
+            print("No Darkroom session is open. (sift resume  reopens the saved one.)")
+            self.sift = None
+            return
+        s.save()
+        s.close()
+        shutil.rmtree(os.path.join(data_dir(), DARKROOM_DIR, "previews"), ignore_errors=True)
+        c = s.counts()
+        print("%s Darkroom closed at %d of %d. %s rated.%s" % (
+            T.mark("ok"), s.pos + 1, len(s.items), "{:,}".format(len(s.items) - c.get("-", 0)),
+            " The page closes itself in a moment (where the browser won't allow that, it shows a notice instead)."
+            if s.engine != "mpv" else ""))
+        print(T.hint("Next: sift split <keepers folder> | sift resume | review *D"))
+        self.sift = None
+
+    def _sift_status(self):
+        s = self.sift if self.sift is not None and not self.sift.closed else self._sift_saved()
+        if s is None:
+            print("No Darkroom session yet. Start one with  sift  in a folder (help sift).")
+            return
+        live = self.sift is not None and not self.sift.closed
+        c = s.counts()
+        print("%sDarkroom%s  %s  -  %s, item %d of %d%s" % (
+            C["b"], C["x"], s.desc, "open in %s" % ("mpv" if s.engine == "mpv" else "the browser") if live else
+            "saved (sift resume)", s.pos + 1, len(s.items), "" if not live or not s.url else "\n  Page: %s" % s.url))
+        for r in RATINGS:
+            if c.get(r):
+                print("  %s  %-26s %s" % (T.c("rating", "*" + r), RATING_SAY.get(r, ""), T.count(c[r])))
+        print("  %s  %-26s %s" % ("  ", "not rated", T.count(c.get("-", 0))))
+        st = load_settings()
+        print(T.c("meta", "  auto-advance %s | .xmp sidecars %s%s" % (
+            "on" if st.get("sift_auto", True) is not False else "off", "on" if st.get("sift_xmp") else "off",
+            " (%d written this session, last %s)" % (s.xmp_count, s.xmp_last) if getattr(s, "xmp_count", 0) else "")))
+        print(T.hint("Next: sift split <keepers folder> [rejects <folder>] | sift stop | review *D"))
+
+    def _sift_drive(self, low):
+        s = self.sift
+        if s is None or s.closed:
+            print("No Darkroom session is open:  sift resume  or  sift  in a folder.")
+            return
+        w = low[0]
+        if w == "rate":
+            low = low[1:] or [""]
+            w = low[0]
+        r = SIFT_RATE_WORDS.get(w) or norm_rating(w)
+        if w in ("next", "prev", "back"):
+            i = s.pos + (1 if w == "next" else -1)
+        elif w == "unrated":
+            i = s.next_unrated()
+            if i is None:
+                print("No unrated items after this one.")
+                return
+        elif w == "undo":
+            i = s.undo()
+            if i is None:
+                print("Nothing to undo.")
+                return
+            print("Undone: item %d (%s)." % (i + 1, os.path.basename(s.items[i]["show"])))
+        elif r:
+            try:
+                s.rate(s.pos, r)
+            except OSError:
+                print("That file is not there any more.")
+                return
+            print("%s %s  %s%s" % (T.c("rating", "*" + r if r != "-" else "(off)"), s.pos + 1,
+                                   os.path.basename(s.items[s.pos]["show"]),
+                                   "   (sidecar %s)" % s.xmp_last if s.xmp and s.items[s.pos]["kind"] in ("image", "raw")
+                                   and getattr(s, "xmp_last", "") else ""))
+            i = s.pos + 1 if s.auto and r != "-" else s.pos
+        else:
+            print(T.hint("Use: sift next | sift prev | sift unrated | sift undo | sift rate <0-5|k|x|->"))
+            return
+        if not 0 <= i < len(s.items):
+            print("That was the %s item." % ("last" if i >= len(s.items) else "first"))
+            return
+        s.moved_by = "dsize"
+        if s.engine == "mpv" and s.mpv:
+            s.mpv.command("playlist-play-index", i)
+        s.go(i)
+        s.bump()
+        print("  now %d of %d: %s" % (i + 1, len(s.items), os.path.basename(s.items[i]["show"])))
+
+    def _sift_toggle(self, what, rest):
+        key = "sift_xmp" if what == "xmp" else "sift_auto"
+        st = load_settings()
+        now = bool(st.get(key)) if what == "xmp" else st.get(key, True) is not False
+        w = rest.strip().lower()
+        if what == "xmp" and w in ("write", "all", "now"):
+            return self._sift_xmp_all()
+        if w in ("on", "yes", "1"):
+            now = True
+        elif w in ("off", "no", "0"):
+            now = False
+        elif w:
+            print(T.hint("Use:  sift %s on | sift %s off%s" % (what, what, " | sift xmp write" if what == "xmp" else "")))
+            return
+        if w:
+            save_setting(key, (True if now else None) if what == "xmp" else (None if now else False))
+            if self.sift is not None:
+                if what == "xmp":
+                    self.sift.xmp = now
+                else:
+                    self.sift.auto = now
+                self.sift.bump()
+        if what == "xmp":
+            print(".xmp sidecars are %s.%s" % ("on" if now else "off", " From now on, each photo you rate also gets a"
+                                              " small file with the same name and .xmp at the end, next to it"
+                                              " (IMG_0001.CR3 -> IMG_0001.xmp). Lightroom, darktable and digiKam read"
+                                              " the stars from it; *D shows as rejected."
+                                              if now else " Ratings stay only in dsize's review store."))
+            if now:
+                print(T.hint("  Photos rated before stay without one:  sift xmp write  adds them for this session."
+                             " Videos and music get none."))
+        else:
+            print("Auto-advance is %s: %s" % ("on" if now else "off", "after a rating the next item shows." if now else
+                                              "you move on with the Right arrow yourself."))
+
+    def _sift_xmp_all(self):
+        """2.1.1: write sidecars for every rated photo of the session (also the ones rated before xmp was on)."""
+        s = self.sift if self.sift is not None and not self.sift.closed else self._sift_saved()
+        if s is None:
+            print("No Darkroom session. Start one with  sift  in a folder of photos.")
+            return
+        st = review_store()
+        done, bad, seen = 0, [], set()
+        for it in s.items:
+            if it["kind"] not in ("image", "raw"):
+                continue
+            r = st.rating(it["show"])
+            if not r:
+                continue
+            for p in it["paths"]:
+                sc = xmp_path(p)
+                if sc in seen:
+                    continue
+                seen.add(sc)
+                _, why = xmp_write(p, r)
+                if why:
+                    bad.append(why)
+                else:
+                    done += 1
+        print("%s %d .xmp sidecar%s written next to the rated photos of this session (%s)." % (
+            T.mark("ok" if not bad else "warn"), done, "" if done == 1 else "s", s.desc))
+        for why in bad[:5]:
+            print(T.hint("  " + why))
+
+    # --- sorting keepers and rejects (the usual move confirmations) ---
+    def _sift_split(self, arg):
+        s = self.sift if self.sift is not None and not self.sift.closed else self._sift_saved()
+        if s is None:
+            print("No Darkroom session to split. Rate first:  sift  in a folder.")
+            return
+        text = arg.strip()
+        mn = re.search(r"\bmin\s+([0-5])\b", text, re.I)
+        low_keep = int(mn.group(1)) if mn else 1
+        if mn:
+            text = (text[:mn.start()] + text[mn.end():]).strip()
+        rej_dest = None
+        m = re.search(r"(?:^|\s)rejects\s+(?:to\s+)?(.+)$", text, re.I)
+        if m:
+            rej_dest = m.group(1).strip()
+            text = text[:m.start()].strip()
+        if text.lower().startswith("to "):
+            text = text[3:].strip()
+        if not text and not rej_dest:
+            print(T.hint("Use:  sift split <keepers folder> [rejects <folder>] [min 3]   e.g.  sift split D:\\Best"))
+            print(T.hint("Keepers: *K and *1-*5 (or *min and up). Rejects (*D, *0) go to a holding folder unless you"
+                         " name one; unrated items stay where they are."))
+            return
+        st = review_store()
+        keep, rej, mid = [], [], 0
+        for it in s.items:
+            r = st.rating(it["show"])
+            bucket = rej if r in ("D", "0") else keep if r == "K" or (r and r.isdigit() and int(r) >= low_keep) else None
+            if bucket is None:
+                mid += 1 if r else 0
+                continue
+            extra = []
+            for p in it["paths"]:                 # .xmp sidecars (Lightroom name.xmp, darktable name.ext.xmp) go along
+                extra += [x for x in (xmp_path(p), p + ".xmp") if x not in extra and x not in it["paths"]]
+            for p in it["paths"] + extra:
+                try:
+                    stt = os.lstat(lp(p))
+                except OSError:
+                    continue
+                if not any(same_path(p, q[3]) for q in bucket[-6:]):
+                    bucket.append(("file", stt.st_size, stt.st_mtime, p))
+        print("%sDarkroom split%s  %s: %s keeper file%s, %s reject file%s%s." % (
+            C["b"], C["x"], s.desc, T.count(len(keep)), "" if len(keep) == 1 else "s", T.count(len(rej)),
+            "" if len(rej) == 1 else "s", ", %d rated below *%d stay" % (mid, low_keep) if mid else ""))
+        if self.sift is not None and not self.sift.closed:
+            self.sift.close()
+            self.sift = None
+            print(T.hint("  (the Darkroom viewer was closed first, so no file is open while it moves)"))
+        if keep and text:
+            dest = self._dest_path(text)
+            why = self._dest_problem(dest)
+            if why:
+                print("Refusing: %s." % why)
+                return
+            print("%s1. Keepers -> %s%s" % (C["b"], dest, C["x"]))
+            self.pick_desc = "Darkroom keepers (%s)" % s.desc
+            self._collect(keep, {}, dest, "move", False, "", new_stamp("collect", "moves"), False)
+        if rej:
+            stamp = new_stamp("collect", "moves")
+            if rej_dest:
+                dest = self._dest_path(rej_dest)
+            else:
+                drive = os.path.splitdrive(rej[0][3])[0]
+                base = drive + os.sep if drive else os.path.dirname(os.path.dirname(rej[0][3])) or os.sep
+                dest = os.path.join(base, "_dsize_moved", "darkroom-rejects-" + stamp)
+            why = self._dest_problem(dest)
+            if why:
+                print("Refusing: %s." % why)
+                return
+            print("%s2. Rejects -> %s%s (a holding folder: nothing is deleted)" % (C["b"], dest, C["x"]))
+            self.pick_desc = "Darkroom rejects (%s)" % s.desc
+            before = set(x[0] for x in last_batches())
+            self._collect(rej, {}, dest, "move", False, "", stamp, False)
+            try:
+                origin = os.path.commonpath([os.path.dirname(r[3]) for r in rej])
+            except ValueError:
+                origin = ""
+            new = [x[0] + "\t" + origin for x in last_batches() if x[0] not in before]
+            if new:
+                kept = [x for x in (load_settings().get("sift_rejects") or []) if isinstance(x, str)]
+                save_setting("sift_rejects", (kept + new)[-50:])
+                print(T.hint("Rejects wait there. When you are sure:  sift rejects  (list) | sift rejects bin |"
+                             " sift rejects perma   - each asks for the usual typed phrase."))
+
+    def _sift_rejects(self, arg):
+        """2.1.1: the rejects of THIS folder and below - rated *D or *0 and still in place, and the ones a
+        sift split moved from here to a holding folder. bin / perma send them all on with the usual phrase."""
+        here = self.cur.path()
+
+        def under(p):
+            try:
+                return os.path.normcase(os.path.commonpath([os.path.abspath(p), here])) == os.path.normcase(here)
+            except ValueError:
+                return False
+        entries = [x for x in (load_settings().get("sift_rejects") or []) if isinstance(x, str)]
+        held, alive = [], []
+        for e in entries:
+            stp, _, origin = e.partition("\t")
+            got = self._last_rows(stp)
+            if not got:
+                continue
+            alive.append(e)
+            if origin and under(origin) or not origin and all(under(r[3]) for r in got[:1]):
+                held.extend(got)
+        if alive != entries:
+            save_setting("sift_rejects", alive or None)
+        st = review_store()
+        st.load()
+        inplace, seen = [], set()
+        for e in list(st.items.values()):
+            if e.get("type") == "folder" or e.get("r") not in ("D", "0") or not under(e["path"]):
+                continue
+            for q in [e["path"], xmp_path(e["path"]), e["path"] + ".xmp"]:
+                k = os.path.normcase(q)
+                if k in seen:
+                    continue
+                try:
+                    stt = os.lstat(lp(q))
+                except OSError:
+                    continue
+                if stat.S_ISREG(stt.st_mode):
+                    seen.add(k)
+                    inplace.append(("file", stt.st_size, stt.st_mtime, q))
+        inplace.sort(key=lambda r: _natural(r[3]))
+        held = [r for r in held if os.path.normcase(r[3]) not in seen]
+        rows = inplace + held
+        w = arg.strip().lower()
+        if not rows:
+            print("No Darkroom rejects in %s or below: nothing rated *D or *0 here, and nothing waiting in a holding"
+                  " folder from here." % here)
+            print(T.hint("Reject with X (or 0) in  sift , then come back here."))
+            return
+        self.remember("darkroom rejects (%s)" % here, rows)
+        if w in ("bin", "delete", "recycle"):
+            if not IS_WIN:
+                print(T.hint("The Recycle Bin is only on Windows. Here:  sift rejects perma"))
+                return
+            self.do_delete("all")
+        elif w in ("perma", "permanent"):
+            self.do_delete("all perma")
+        elif w:
+            print(T.hint("Use:  sift rejects | sift rejects bin | sift rejects perma"))
+            return
+        else:
+            i = 0
+            for title, part in (("Rejects still in place (rated *D or *0, in Darkroom or with rate)", inplace),
+                                ("Rejects waiting in a holding folder (moved by sift split)", held)):
+                if not part:
+                    continue
+                print("%s  #   %s%-10s %-10s  %s%s" % (C["b"], self._rvh(), "Size", "Date", title, C["x"]))
+                for (t, sz, mt, p) in part:
+                    i += 1
+                    if i > self._cap(200):
+                        break
+                    print("%s  %s %s  %s" % (self._rn(i, p, 4), T.size(hs(sz or 0)), T.date(fd(mt, "-"), -10), p))
+            print("%s%s item%s, %s  (in %s and below)%s" % (C["b"], "{:,}".format(len(rows)), "" if len(rows) == 1 else "s",
+                                                          hs(sum(r[1] or 0 for r in rows)), here, C["x"]))
+            print(T.hint("Next: sift rejects bin (Recycle Bin) | sift rejects perma (gone for good) | open 1 |"
+                         " rate 3 -  (not a reject after all)"))
+            return
+        if w:
+            for e in alive:
+                stp = e.partition("\t")[0]
+                if not self._last_rows(stp):
+                    places = [p for b in last_batches() if b[0] == stp for p, _ in b[2]]
+                    prune_holding(places)
+            left = [e for e in alive if self._last_rows(e.partition("\t")[0])]
+            save_setting("sift_rejects", left or None)
+
+    # --- partner apps ---
+    def _sift_apps(self, arg, general=False):
+        words = re.findall(r'"[^"]*"|\S+', arg)
+        low = [{"7z": "7zip", "7-zip": "7zip", "7za": "7zip"}.get(w.lower(), w.lower()) for w in words]
+        shown = [n for n in LAB_APPS if not general or LAB_APPS[n].get("general") or labs_on("darkroom")]
+        if low[:1] in (["test"], ["pair"], ["check"]):
+            names = [n for n in low[1:] if n in LAB_APPS] or [n for n in shown if app_candidates(n)]
+            if not names:
+                print("None of the helper apps was found on this PC.  sift apps  shows where to get them.")
+            for n in names:
+                self._sift_pair(n)
+            return
+        if low[:1] in (["get"], ["download"]) and low[1:2] and low[1] in LAB_APPS:
+            return self._sift_get(low[1])
+        if low[:1] == ["set"] and len(words) >= 3 and low[1] in LAB_APPS:
+            p = self._abs_path(" ".join(words[2:]))
+            if os.path.isdir(lp(p)):
+                p = _find_under(p, LAB_APPS[low[1]]["exe"], 3) or p
+            return self._sift_pair(low[1], p)
+        if low[:1] in (["forget"], ["remove"]) and low[1:2] and low[1] in LAB_APPS:
+            app_save(low[1], None)
+            print("%s forgotten (the program itself is untouched)." % LAB_APPS[low[1]]["title"])
+            return
+        if low:
+            print(T.hint("Use: apps | apps test [mpv|exiftool|ffmpeg|7zip] | apps get <app> |"
+                         " apps set <app> <path> | apps forget <app>"))
+            return
+        print("%s%s%s (free; you install them, dsize checks and pairs them)" % (
+            C["b"], "Helper apps" if general else "Darkroom helper apps", C["x"]))
+        paired = paired_apps()
+        for n in shown:
+            info = LAB_APPS[n]
+            ready = app_ready(n)
+            if ready:
+                state = T.c("ok", "paired") + " %s  %s" % (paired[n].get("version", ""), ready)
+            elif paired.get(n):
+                state = T.c("warn", "changed or missing") + "  apps test %s" % n
+            else:
+                c = app_candidates(n)
+                state = (T.c("warn", "found, not paired") + "  %s   ->  apps test %s" % (c[0][0], n)) if c else \
+                    (T.c("meta", "not found") + "   ->  apps get %s" % n)
+            print("  %-9s %s" % (info["title"], state))
+            print(T.c("meta", "            %s" % info["use"]))
+        if not general or labs_on("darkroom"):
+            print(T.hint("mpv is the one Darkroom needs for video, music and HEIC; ExifTool and FFmpeg are optional."))
+        print(T.hint("7-Zip is optional too: only for .7z and .rar in zip / unzip."))
+        if any(not app_ready(n) for n in shown):
+            print(T.c("warn", "  ! " + THIRD_PARTY_NOTE))
+            print(T.hint("  apps get <app>  says which download fits this PC."))
+
+    def _sift_get(self, n):
+        info = LAB_APPS[n]
+        prof = pc_profile()
+        print("%s%s%s is free: %s." % (C["b"], info["title"], C["x"], info["use"]))
+        print(T.c("warn", "  ! " + THIRD_PARTY_NOTE))
+        print("  This PC: %s, %s processor%s." % (prof["os"], prof["arch"], ", AVX2" if prof["avx2"] else ""))
+        for line in app_advice(n, prof):
+            print("  " + line)
+        print("  Official download page: %s" % info["page"])
+        if IS_WIN:
+            print("  Or in a terminal:  winget install %s" % info["winget"])
+        print("  Portable dsize: unzip it into  %s" % os.path.join(app_dir(), "apps", n))
+        print("  Then:  apps test %s   (dsize finds it and checks that it works with it)" % n)
+        print(T.c("meta", "  dsize never downloads or installs anything itself."))
+        if input("Open the download page in your browser now? (y/N) ").strip().lower() in ("y", "yes"):
+            why = open_url(info["page"])
+            print("Opened." if not why else "Could not open it (%s): %s" % (why, info["page"]))
+
+    def _sift_pair(self, n, path=None):
+        info = LAB_APPS[n]
+        if path is None:
+            c = app_candidates(n)
+            if not c:
+                print("%s %s not found on this PC.  apps get %s  shows where to get it." % (
+                    T.mark("warn"), info["title"], n))
+                return
+            path, where = c[0]
+        else:
+            where = "the path you gave"
+        print("Checking %s at %s (%s) ..." % (info["title"], path, where))
+        entry, why = pair_app(n, path)
+        if not entry:
+            print("%s Not paired: %s" % (T.mark("error"), why))
+            return
+        app_save(n, entry)
+        print("%s%s %s paired - dsize can work with it." % (_face_pre(), info["title"], entry["version"]))
+
+    # --- audio check ---
+    def _sift_trueflac(self, arg):
+        toks = arg.split()
+        suspect = any(t.lower() in ("suspect", "fakes", "fake") for t in toks)
+        arg2 = " ".join(t for t in toks if t.lower() not in ("suspect", "fakes", "fake"))
+        ff = app_ready("ffmpeg")
+        got = self._sift_files(arg2 + " music")
+        if got is None:
+            return
+        exts = TF_FFMPEG if ff else TF_BUILTIN
+        files = [f for f in got[0] if os.path.splitext(f[0])[1].lower() in exts]
+        if not files:
+            print("No %s files in %s.%s" % ("/".join(e[1:].upper() for e in exts), got[1], "" if ff else
+                                            " (dsize checks FLAC and WAV itself; pair FFmpeg for more: sift apps)"))
+            return
+        files.sort(key=lambda x: _natural(x[0]))
+        results = []
+        job = Job("checking", total=len(files)).start()
+        try:
+            for k, (p, sz, mt) in enumerate(files, 1):
+                job.set(k, os.path.basename(p))
+                use_ff = ff if (ff and os.path.splitext(p)[1].lower() not in TF_BUILTIN) else None
+                try:
+                    res = trueflac_check(p, use_ff)
+                    if use_ff:
+                        res = self._tf_bitrate(res, p, ff)
+                except (AudioError, OSError, ValueError, IndexError, ZeroDivisionError) as ex:
+                    res = {"path": p, "code": "error", "words": "Could not check it: %s" % ex, "cutoff": None}
+                res.pop("spec", None)
+                res["size"], res["mtime"] = sz, mt
+                results.append(res)
+        except KeyboardInterrupt:
+            print("(stopped - showing what was checked)")
+        finally:
+            job.close()
+        self._tf = getattr(self, "_tf", {})
+        for r in results:
+            self._tf[os.path.normcase(r["path"])] = r
+        vd = verdicts_load()
+        for r in results:                               # 2.1.2: your own verdict from the spectrum wins (with a *)
+            mine = verdict_get(r["path"], vd)
+            if mine:
+                r["mine"] = mine
+                r["dsize_code"] = r["code"]
+                r["code"] = "mine-" + mine["v"]
+                w = re.sub(r"^Unsure:\s*", "", r["words"]).replace(" Look at the spectrum.", "")
+                r["words"] = w[:1].upper() + w[1:]
+        shown = [r for r in results if not suspect or r["code"] not in ("lossless", "fits", "mine-lossless")]
+        tag = {"mine-lossless": ("ok", "LOSSLESS*"), "mine-lossy": ("error", "LOSSY*"), "lossless": ("ok", "LOSSLESS"), "fits": ("ok", "FITS"), "lossy": ("error", "LOSSY?"),
+               "upsampled": ("error", "UPSAMPLED"), "padded": ("warn", "PADDED"), "reencoded": ("error", "RE-ENCODED"),
+               "unsure": ("warn", "UNSURE"), "error": ("warn", "ERROR")}
+        print("%s  #   %s%-11s %-10s %s%s" % (C["b"], self._rvh(), "Verdict", "Format", "Path", C["x"]))
+        rows = []
+        for i, r in enumerate(shown, 1):
+            tok, word = tag.get(r["code"], ("warn", r["code"].upper()))
+            fmt = "%s/%s" % (("%.1fk" % (r["sr"] / 1000.0)).replace(".0k", "k"), r.get("bits", "?")) if r.get("sr") else "-"
+            print("%s  %s %-10s %s" % (self._rn(i, r["path"], 4), T.c(tok, "%-11s" % word), fmt, r["path"]))
+            print(T.c("meta", "        %s" % r["words"]))
+            mine = r.get("mine")
+            if mine:
+                print(T.c("ok" if mine["v"] == "lossless" else "error",
+                          "        * Your verdict (%s, from the spectrum): %s.  dsize on its own said: %s" % (
+                              mine["at"][:10], mine["v"].upper(), tag.get(r["dsize_code"], ("", r["dsize_code"]))[1])))
+            rows.append(("file", r["size"], r["mtime"], r["path"]))
+        c = collections.Counter(r["code"] for r in results)
+        print("%s%d checked%s: %s%s" % (C["b"], len(results), " (%d shown)" % len(shown) if suspect else "",
+                                         ", ".join("%d %s" % (n, tag.get(k, ("", k))[1].lower()) for k, n in c.most_common()),
+                                         C["x"]))
+        if any(r.get("mine") for r in shown):
+            print(T.hint("  * = your own verdict after looking at the spectrum (sift spec <#> clear takes it off)"))
+        self.remember("sift trueflac %s" % got[1], rows)
+        print(T.hint("Next: sift spec <#> (see it and give your own verdict) | rate 3 d | mem add 2 | move 1-3 D:\\Check"
+                     "   (a strong hint, not proof)"))
+
+    @staticmethod
+    def _tf_bitrate(res, p, ff):
+        """MP3/AAC/Ogg: does the shelf fit the bitrate the file claims? ALAC in .m4a counts as lossless."""
+        ext = os.path.splitext(p)[1].lower()
+        code, out = _run_out([ff, "-hide_banner", "-i", p], timeout=30)
+        m = re.search(r"Audio:\s*(\w+).*?(\d+)\s*kb/s", out or "")
+        codec = (m.group(1) if m else res.get("codec", "")).lower()
+        if codec in ("alac", "flac", "ape", "wavpack") or ext in (".ape", ".wv", ".aif", ".aiff"):
+            return res
+        kbps = int(m.group(2)) if m else 0
+        cut = res.get("cutoff")
+        if not kbps:
+            res["code"], res["words"] = "unsure", "A lossy file (%s); its bitrate could not be read." % codec
+            return res
+        need = 19000 if kbps >= 256 else 18000 if kbps >= 192 else 15500 if kbps >= 128 else 0
+        if cut and cut < need - 600:
+            res["code"] = "reencoded"
+            res["words"] = ("Likely re-encoded: it says %d kbps, but the sound stops at %.1f kHz like a lower bitrate"
+                            " file." % (kbps, cut / 1000.0))
+        else:
+            res["code"] = "fits"
+            res["words"] = "A %d kbps %s file; the sound reaches %s, which fits that bitrate." % (
+                kbps, codec.upper(), "%.1f kHz" % (cut / 1000.0) if cut else "the top")
+        return res
+
+    def _sift_spectrum(self, arg):
+        t = arg.strip()
+        if not t:
+            print(T.hint("Use:  sift spec <#|path> [lossless|lossy]   (a number from the sift trueflac list, or a file)"))
+            return
+        words = t.split()
+        given = VERDICT_WORDS.get(words[-1].lower()) if len(words) > 1 else None
+        if given:
+            t = " ".join(words[:-1])
+        if self.SEL_RE.match(t) and not os.path.exists(t):
+            rows = self._pick(t.split()[0].split(",")[0], "sift spectrum")
+            if not rows:
+                return
+            p = rows[0][3]
+        else:
+            p = self._abs_path(t)
+        if not os.path.isfile(lp(p)):
+            print("%s is not a file." % p)
+            return
+        if given:                                       # sift spec 3 lossy: just record your verdict
+            return self._spec_verdict(p, given, None)
+        ff = app_ready("ffmpeg")
+        use_ff = ff if (ff and os.path.splitext(p)[1].lower() not in TF_BUILTIN) else None
+        if not use_ff and os.path.splitext(p)[1].lower() not in TF_BUILTIN:
+            print("dsize reads FLAC and WAV itself; for %s pair FFmpeg first (sift apps)." % os.path.splitext(p)[1])
+            return
+        busy = Busy("drawing the spectrum").start()
+        try:
+            res = trueflac_check(p, use_ff)
+            if use_ff:
+                res = self._tf_bitrate(res, p, ff)
+            cols = spectrum_columns(p, use_ff)
+        except (AudioError, OSError, ValueError, IndexError, ZeroDivisionError) as ex:
+            print("%s Could not read it: %s" % (T.mark("error"), ex))
+            return
+        finally:
+            if busy:
+                busy.close()
+        name = "dsize-spectrum-" + re.sub(r"[^\w\-]+", "_", os.path.splitext(os.path.basename(p))[0])[:60]
+        out = write_report(spectrum_page(res, cols), name)
+        print(res["words"])
+        why = open_report(out)
+        print("Spectrum page: %s%s" % (out, "" if not why else "  (%s)" % why))
+        mine = verdict_get(p)
+        if mine:
+            print(T.hint("  Your verdict so far: %s (%s)" % (mine["v"].upper(), mine["at"][:10])))
+        try:
+            ans = input("After looking at it, your verdict?  L = lossless   Y = lossy / low quality   "
+                        "Enter = skip: ").strip().lower()
+        except EOFError:
+            ans = ""
+        v = VERDICT_WORDS.get(ans)
+        if v:
+            self._spec_verdict(p, v, res.get("code"))
+        else:
+            print(T.hint("  No verdict recorded. Later:  sift spec <#> lossless | lossy | clear"))
+
+    def _spec_verdict(self, p, v, auto):
+        try:
+            ok = verdict_set(p, v, auto)
+        except OSError as ex:
+            print("%s Could not record it: %s" % (T.mark("error"), ex))
+            return
+        if not ok:
+            print("%s Could not save the verdict in %s." % (T.mark("error"), verdict_file()))
+        elif v == "-":
+            print("%s Verdict taken off: %s" % (T.mark("ok"), os.path.basename(p)))
+        else:
+            print("%s Recorded: %s is %s (your verdict). sift trueflac shows it beside dsize's own." % (
+                T.mark("ok"), os.path.basename(p), v.upper()))
+            if v == "lossy":
+                print(T.hint("  To sort it out later:  rate <#> d  then  review *D  or  move ..."))
+
+
+SIFT_HELP = r"""sift [here|#s|mem|path] [photos|videos|audio|all] [unrated] [old|new|name] [in mpv|in browser] [top]
+                 Darkroom (Labs, experimental): step through the media there and rate each with one key.
+                 Photos (JPEG, PNG, WebP ... and RAW: CR2 CR3 NEF ARW DNG RAF RW2 ORF PEF ...) show in a private page
+                 in your browser (only this PC can open it). RAW files show the full-size JPEG the camera stored in them.
+                 RAW + JPEG with the same name are one item: rated and moved together.
+                 Video, audio and HEIC go to mpv when it is paired (you rate inside its window); MP4/MP3/FLAC also
+                 play in the page. Default: everything in this folder and below, oldest first.
+   page          buttons for everything (Prev, Next, 1-5, 0, Keep, Reject, Clear, Undo, Zoom, Pause) and the
+                 screen reader hears the name and rating; Keyboard keys on/off when keys clash (remembered)
+   keys          Right/Left move | 1-5 rate | 0 worst | K keep (*K) | X or Del reject (*D) | - take off | U undo
+                 Shift+Right next unrated | Z zoom 100% | Space play/pause | J/L back/forward 10 s (mpv: also
+                 Up/Down; Shift+Up/Down 60 s) | A auto-advance | ? keys | Esc pause | q closes mpv
+                 Ratings go into review (rate / review / delete review *D ...): rating never changes a file.
+sift status      how far, how many of each rating          sift stop   close the viewer (the session is kept)
+sift resume      open the saved session where it stopped   sift next | prev | unrated | undo | rate <0-5|k|x|->
+sift split <keepers folder> [rejects <folder>] [min 3]
+                 keepers (*K, *1-*5 or *min and up) move to that folder; rejects (*D, *0) to a holding folder
+                 (<drive>\_dsize_moved\darkroom-rejects-<time>) - each with the usual typed MOVE phrase. Unrated stay.
+sift rejects     the rejects of this folder and below: rated *D / *0 (in Darkroom or with  rate ) and still in
+                 place - files only, a rated folder is not listed - and the ones sift split
+                 moved from here to a holding folder | sift rejects bin (typed DELETE) | sift rejects perma
+sift trueflac [here|#s|path] [suspect]
+                 is it really lossless? Looks for the shelf lossy files leave in the spectrum: LOSSLESS, LOSSY?
+                 (with the MP3 bitrate it looks like), UPSAMPLED (fake hi-res), PADDED (24-bit holding 16), UNSURE.
+                 FLAC and WAV are read by dsize itself; with FFmpeg paired also ALAC, APE, WavPack, MP3, AAC, Ogg
+                 (MP3/AAC: RE-ENCODED when the sound stops lower than its bitrate should allow). A strong hint, not proof.
+sift spec <#|path>   (also: sift spectrum) the spectrogram and average spectrum as a page, with the shelf
+                 marked; then dsize asks for your own verdict (L lossless / Y lossy), kept and shown in trueflac.
+                 sift spec <#> lossless | lossy | clear   records or takes off your verdict without the page
+sift apps        (also: apps) helper apps: mpv (video, audio, HEIC), ExifTool (more RAW previews), FFmpeg (more
+                 audio formats), 7-Zip (.7z / .rar in zip and unzip)
+                 sift apps test [app] | sift apps set <app> <path>
+                 sift apps get <app>   which download fits this PC (Windows version, x64 / ARM64), the official
+                 page and the WinGet line. dsize never downloads anything; check the source yourself.
+sift xmp on|off  also write each new rating to <photo name>.xmp next to the photo (IMG_0001.CR3 -> IMG_0001.xmp)
+                 for Lightroom, darktable, digiKam (off by default) | sift xmp write  for photos rated before
+sift auto on|off show the next item after each rating (on by default)
+labs off darkroom   switch Darkroom off again (ratings, the saved session and your verdicts stay for later)"""
+
+
+class Browser(TidyMixin, LabsMixin, cmd.Cmd):
     intro = None
 
     def __init__(self, root, sc, cache_file=None, min_mb=None):
@@ -12170,6 +15659,40 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         else:
             print("  Animation off: progress is one plain line, results still show Dee's verdict.")
 
+    def do_apps(self, arg):
+        """apps [test [app] | get <app> | set <app> <path> | forget <app>]   free helper apps dsize can work with
+                 (2.1.2). 7-Zip (optional): .7z and .rar in zip / unzip - plain .zip needs nothing. With Darkroom
+                 on (Labs) also mpv, ExifTool and FFmpeg. dsize finds them, checks they work and pairs them.
+                 apps get <app>  says which download fits this PC and opens the official page after you say y.
+                 dsize never downloads or installs anything itself, and it has no control over other people's
+                 downloads: check the source and download only from the original developer (or with WinGet)."""
+        return self._sift_apps(arg, general=True)
+
+    def do_zebra(self, arg):
+        """zebra [on|light|off]   a very faint shade behind every second row of numbered lists, so the number
+                 lines up with its name (on: for dark windows, the default; light: for light windows). Remembered.
+                 Never with plain or no colour; the old 16-colour console gets none."""
+        a = arg.strip().lower()
+        if a in ("dark", "yes", "1"):
+            a = "on"
+        if a in ("no", "0"):
+            a = "off"
+        if a not in ("on", "light", "off"):
+            print(T.hint("Now: %s.  Use:  zebra on  |  zebra light (light window)  |  zebra off" % (
+                T.zebra_mode or load_settings().get("zebra") or "on")))
+            return
+        save_setting("zebra", None if a == "on" else a)
+        T.zebra_mode = a
+        if a != "off" and not T.shade_code():
+            print("Row shading is saved as %s, but this window can't show it (%s)." % (
+                a, "plain mode" if T.plain else "no colour" if T.color == "none" else "only 16 colours"))
+            return
+        print("Row shading %s." % ("off" if a == "off" else "on (%s)" % ("for light windows" if a == "light" else
+                                                                         "for dark windows")))
+        if a != "off":
+            for i in range(1, 5):
+                print("%s  example row %d" % (T.num(i, 4), i))
+
     def do_glyphs(self, arg):
         """glyphs [unicode|ascii|auto]   Dee's look: round eyes (◕‿◕) or ASCII (o_o). Remembered for next time.
                  auto: let dsize choose (ASCII only in a classic console whose font lacks the round eyes)."""
@@ -12438,6 +15961,8 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
             dee_rescue()
 
     def default(self, line):
+        if self._labs_route(line):         # 2.1: Labs commands (opt-in experimental; see LabsMixin)
+            return
         if " ".join(line.lower().split()) in ("whois dee", "who is dee", "whois dee?", "who is dee?"):
             return whois_dee()
         w = norm_code(line.split()[0]) if line.split() else ""
@@ -12455,6 +15980,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         # one bad command must not end the session
         if line.strip().lower() in VERSION_WORDS:
             return self.do_version("")
+        self._labs_notes()                # 2.1: what a Darkroom viewer reported in the background
         before = self.last_rows
         self._view_render = None
         self.pick_mem = False             # 1.13: set by _pick when a command takes mem as its input
@@ -12498,11 +16024,11 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
 
     # --- 1.12.5: limit for every list (Chokepoint Labs) ---
     LIMIT_REFUSE = ("delete", "perma", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
-                    "quit", "exit", "admin", "anim", "glyphs", "plain", "wt", "threads", "bench", "theme", "console",
+                    "quit", "exit", "admin", "anim", "glyphs", "zebra", "apps", "plain", "wt", "threads", "bench", "theme", "console",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
                     "sort", "lookup", "whouses", "whouse", "whousing", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
                     "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames", "import",
-                    "relock", "props", "unzip")
+                    "relock", "props", "unzip", "zip", "apps", "zebra", "sift", "labs")
 
     MORE_STEP = 20
 
@@ -18976,6 +22502,48 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         return plan
 
     @staticmethod
+    def _zip_plan_7z(zp, exe):
+        """2.1.2: the same plan for a .7z / .rar, from 7-Zip's listing (checked the same way)."""
+        stem = os.path.splitext(os.path.basename(zp))[0].rstrip(" .")
+        plan = {"zip": zp, "stem": stem, "files": [], "dirs": [], "size": 0, "strip": False, "problem": None,
+                "seven": exe}
+        items = archive_list_7z(exe, zp)
+        if items is None:
+            plan["problem"] = "7-Zip can't read it (damaged, or a password protects even its list)"
+            return plan
+        tops = set()
+        for name, size, isdir, enc in items:
+            n = name.replace("\\", "/")
+            parts = [p for p in n.split("/") if p not in ("", ".")]
+            if n.startswith("/") or re.match(r"^[A-Za-z]:", n) or ".." in parts:
+                plan["problem"] = "unsafe path inside (%s) - it would write outside its folder" % name
+                return plan
+            if enc:
+                plan["problem"] = "password protected - open it with 7-Zip itself"
+                return plan
+            for p in parts:
+                why = name_problem(p)
+                if why:
+                    plan["problem"] = "a name Windows can't use inside (%s: %s)" % (p, why)
+                    return plan
+            if not parts:
+                continue
+            tops.add(parts[0].lower())
+            if isdir:
+                plan["dirs"].append(parts)
+            else:
+                plan["files"].append((_ArcEntry(name, size), parts))
+                plan["size"] += size
+        if not plan["files"] and not plan["dirs"]:
+            plan["problem"] = "empty archive"
+            return plan
+        if len(tops) == 1 and tops == {stem.lower()} and all(len(p) > 1 for _, p in plan["files"]):
+            plan["strip"] = True
+            plan["files"] = [(i, p[1:]) for i, p in plan["files"]]
+            plan["dirs"] = [p[1:] for p in plan["dirs"] if len(p) > 1]
+        return plan
+
+    @staticmethod
     def _zip_matches(plan, folder):
         """How many of the zip's files are already in folder with the same size."""
         n = 0
@@ -18993,6 +22561,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         import zipfile
         tmp = os.path.join(os.path.dirname(target), "%s%s%s" % (os.path.basename(target), self.UNZIP_TAG,
                                                                  base64.b32encode(os.urandom(3)).decode().lower()[:4]))
+        if plan.get("seven"):
+            return self._zip_extract_7z(plan, target, tmp, job, done)
         try:
             os.makedirs(lp(tmp))
             with zipfile.ZipFile(lp(plan["zip"])) as zf:
@@ -19028,11 +22598,315 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             raise
 
     @staticmethod
+    def _zip_extract_7z(plan, target, tmp, job, done):
+        """7-Zip unpacks into the partial folder (it checks every CRC itself); dsize then checks that every file
+        of the listing is there with its size, and only then gives the folder its name."""
+        try:
+            os.makedirs(lp(tmp))
+            job.set(extra="7-Zip is unpacking %s" % hs(plan["size"]))
+            code, out = _run_out([plan["seven"], "x", "-y", "-bso0", "-bsp0", "-p", "-o" + lp(tmp), lp(plan["zip"])],
+                                 timeout=86400)
+            if code != 0:
+                raise OSError("7-Zip stopped: %s" % (((out or "").strip().splitlines() or ["code %s" % code])[-1][:200]))
+            root = tmp
+            if plan["strip"]:
+                subs = [d for d in os.listdir(lp(tmp)) if d.lower() == plan["stem"].lower()]
+                if len(subs) != 1:
+                    raise OSError("its top folder is not where 7-Zip's list said")
+                root = os.path.join(tmp, subs[0])
+            for info, parts in plan["files"]:
+                f = os.path.join(root, *parts)
+                if not inside(f, root) or os.path.getsize(lp(f)) != info.file_size:
+                    raise OSError("%s came out missing or the wrong size" % info.filename)
+            done[0] += plan["size"]
+            os.rename(lp(root), lp(target))
+            if root != tmp:
+                shutil.rmtree(lp(tmp), ignore_errors=True)
+            return None
+        except OSError as ex:
+            shutil.rmtree(lp(tmp), ignore_errors=True)
+            return str(ex) or ex.__class__.__name__
+        except KeyboardInterrupt:
+            shutil.rmtree(lp(tmp), ignore_errors=True)
+            raise
+
+    @staticmethod
     def _free_name(path):
         k = 2
         while os.path.lexists(lp("%s (%d)" % (path, k))):
             k += 1
         return "%s (%d)" % (path, k)
+
+    # --- 2.1.2: zip (Chokepoint Labs) - plain .zip built in, .7z through 7-Zip when it is paired ---
+    ZIP_STORED_EXT = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".mp4", ".mkv", ".mov", ".avi", ".webm",
+                      ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".zip", ".7z", ".rar", ".gz", ".bz2", ".xz",
+                      ".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".rw2", ".orf", ".pdf", ".docx", ".xlsx", ".pptx"}
+
+    def do_zip(self, arg):
+        r"""zip <#s|mem|here|path> [to <file or folder>] [7z]   pack files and folders into one archive
+                 One item: Trip\ -> Trip.zip next to it. Several: one zip named after the folder you are in
+                 (or  to D:\Backup\photos.zip ). Plain .zip is built in (opens anywhere, also in Windows Explorer);
+                 7z  makes a .7z through 7-Zip (optional helper app:  apps ). An existing archive is never
+                 overwritten ("Trip (2).zip").
+                 Safe: it is written as Name.dsize-partial-xxxx first, then read back and checked - every file is
+                 there with the right size and its checksum (CRC) tests OK - and only then given its name.
+                 Afterwards the originals can go: the usual delete list with its typed phrase (Recycle Bin; anything
+                 else keeps them). Undo takes the new archive back. Links are left out."""
+        words = re.findall(r'"[^"]*"|\S+', arg)
+        seven = any(w.lower() in ("7z", "7zip", "7-zip") for w in words)
+        words = [w for w in words if w.lower() not in ("7z", "7zip", "7-zip", "delete", "tidy")]
+        dest_txt = None
+        low = [w.lower() for w in words]
+        if "to" in low:
+            k = low.index("to")
+            dest_txt, words = " ".join(words[k + 1:]).strip('"'), words[:k]
+        sel = " ".join(words).strip()
+        if not sel:
+            print(T.hint("Use:  zip <#s|mem|here|path> [to <file or folder>] [7z]    e.g.  zip 3   zip 2,5 to D:\\Out.zip"))
+            return
+        if sel.lower() in ("here", "."):
+            rows = [("folder", 0, 0, self.cur.path())]
+        elif self._mem_word(sel) is not None or all(self.SEL_TOKEN.match(t) for t in sel.split()):
+            try:
+                rows = self._pick(sel, "zip")
+            except ValueError as ex:
+                print("%s." % str(ex).capitalize())
+                return
+            if not rows:
+                return
+        else:
+            p = self._abs_path(sel.strip('"'))
+            if not os.path.lexists(lp(p)):
+                print("%s is not there." % p)
+                return
+            rows = [("folder" if os.path.isdir(lp(p)) else "file", 0, 0, p)]
+        exe7 = None
+        if seven:
+            exe7 = app_ready("7zip", quiet=False)
+            if not exe7:
+                print("7-Zip is not paired, so dsize can't make a .7z.  apps  finds or pairs it (apps get 7zip"
+                      " shows where to get it), or leave out  7z  for a plain .zip.")
+                return
+        ext = ".7z" if seven else ".zip"
+        # what goes in: (source path, name inside, size); folders add their empty sub-folders too
+        entries, dirs, used, links, srcs = [], [], set(), 0, []
+        for t, _, _, p in rows:
+            p = disp(p)
+            if os.path.islink(lp(p)):
+                links += 1
+                continue
+            top = os.path.basename(p.rstrip("\\/")) or p
+            base, k = top, 2
+            while base.lower() in used:
+                stem, e = os.path.splitext(top)
+                base = "%s (%d)%s" % (stem, k, e if os.path.isfile(lp(p)) else "")
+                k += 1
+            used.add(base.lower())
+            srcs.append((p, base))
+            if os.path.isdir(lp(p)):
+                for d, subs, files in os.walk(lp(p)):
+                    rel = os.path.relpath(d, lp(p))
+                    keep_subs = []
+                    for sd in subs:
+                        if os.path.islink(os.path.join(d, sd)):
+                            links += 1
+                        else:
+                            keep_subs.append(sd)
+                    subs[:] = keep_subs
+                    arc_dir = base if rel == "." else base + "/" + rel.replace(os.sep, "/")
+                    if not files and not subs:
+                        dirs.append(arc_dir + "/")
+                    for f in files:
+                        fp = os.path.join(d, f)
+                        try:
+                            st = os.lstat(fp)
+                        except OSError:
+                            continue
+                        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                            links += 1
+                            continue
+                        entries.append((disp(fp), arc_dir + "/" + f, st.st_size))
+            else:
+                try:
+                    entries.append((p, base, os.path.getsize(lp(p))))
+                except OSError as ex:
+                    print("Can't read %s: %s" % (p, ex))
+                    return
+        if not entries and not dirs:
+            print("Nothing to zip (no files%s)." % (", links are left out" if links else ""))
+            return
+        # where it goes
+        if len(srcs) == 1:
+            name = (os.path.splitext(srcs[0][1])[0] if os.path.isfile(lp(srcs[0][0])) else srcs[0][1]) + ext
+            folder = os.path.dirname(srcs[0][0].rstrip("\\/"))
+        else:
+            name = (os.path.basename(self.cur.path().rstrip("\\/")) or "dsize") + ext
+            folder = self.cur.path()
+        if dest_txt:
+            d = self._dest_path(dest_txt)
+            if os.path.isdir(lp(d)):
+                folder = d
+            else:
+                folder, name = os.path.dirname(d), os.path.basename(d)
+                if not name.lower().endswith(ext):
+                    name += ext
+        if not os.path.isdir(lp(folder)):
+            print("The folder %s is not there." % folder)
+            return
+        dest = unique_path(folder, name)
+        for p, _ in srcs:
+            if os.path.isdir(lp(p)) and inside(dest, p):
+                print("Refusing: the archive would be written inside %s, which is being zipped. Use  to <another"
+                      " folder>." % p)
+                return
+        total = sum(e[2] for e in entries)
+        free = free_space(folder)
+        if free is not None and total > free - 64 * 1024 * 1024:
+            print("%s Not enough space: up to %s may be needed, %s is free there. Nothing was made." % (
+                T.mark("error"), hs(total), hs(free)))
+            return
+        print("%sZip%s %s item%s: %s file%s, %s%s" % (
+            C["b"], C["x"], T.count(len(srcs)), "" if len(srcs) == 1 else "s", T.count(len(entries)),
+            "" if len(entries) == 1 else "s", T.size(hs(total), 0),
+            T.c("meta", "  (%d link%s left out)" % (links, "" if links == 1 else "s")) if links else ""))
+        for p, base in srcs[:self._cap(20)]:
+            print("   %s" % p)
+        if len(srcs) > 20:
+            print(T.c("meta", "   ... and %d more" % (len(srcs) - 20)))
+        print("  %s %s%s" % (T.g("arrow"), dest, "   (" + os.path.basename(dest) + " was free; the name you"
+                                                 " asked for is taken)" if os.path.basename(dest) != name else ""))
+        try:
+            ok = input("Make it? [y/N] ").strip().lower() in ("y", "yes")
+        except (EOFError, KeyboardInterrupt):
+            ok = False
+        if not ok:
+            print("Nothing was made.")
+            return
+        tmp = dest + self.UNZIP_TAG + base64.b32encode(os.urandom(3)).decode().lower()[:4]
+        job = Job("zipping", total=len(entries)).start()
+        try:
+            err = (self._zip_make_7z(exe7, srcs, tmp, job) if seven else self._zip_make(entries, dirs, tmp, job))
+            if not err:
+                job.set(len(entries), "checking the archive")
+                err = (self._zip_check_7z(exe7, tmp, entries) if seven else self._zip_check(tmp, entries, dirs))
+        except KeyboardInterrupt:
+            err = "stopped"
+        finally:
+            job.close()
+        if err:
+            try:
+                os.remove(lp(tmp))
+            except OSError:
+                pass
+            print("%s Not made: %s (nothing was left behind; the originals are untouched)." % (T.mark("error"), err))
+            return
+        try:
+            os.rename(lp(tmp), lp(dest))
+        except OSError as ex:
+            print("%s Made and checked, but it could not be given its name: %s (it is %s)" % (T.mark("error"), ex, tmp))
+            return
+        size = os.path.getsize(lp(dest))
+        log_action("zip", size, dest, "%d files" % len(entries))
+        hist_add("make", "", dest, "file", size)
+        try:
+            self._tree_add_file(dest, size, os.path.getmtime(lp(dest)))
+        except OSError:
+            pass
+        if self.cache_file:
+            try:
+                save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+            except Exception:
+                pass
+        print("%s%s %s: %s file%s, %s -> %s%s, checked (every file there, sizes and CRC OK)." % (
+            _face_pre(), T.mark("done"), dest, T.count(len(entries)), "" if len(entries) == 1 else "s", hs(total),
+            hs(size), " (%d%%)" % round(100.0 * size / total) if total else ""))
+        rows2 = []
+        for p, _ in srcs:
+            try:
+                st = os.lstat(lp(p))
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                now = folder_now(p)[1]
+                rows2.append(("folder", now.size, now.newest, p))
+            else:
+                rows2.append(("file", st.st_size, st.st_mtime, p))
+        if not rows2:
+            return
+        print("\nThe original%s can go now (all %s in the archive, checked)." % (
+            "" if len(rows2) == 1 else "s", "of it is" if len(rows2) == 1 else "of them are"))
+        self.last_rows = ("zipped OK into %s" % os.path.basename(dest), rows2)
+        self.nav_desc = None
+        self.do_delete("all" + ("" if IS_WIN else " --permanent"))
+
+    def _zip_make(self, entries, dirs, tmp, job):
+        import zipfile
+        try:
+            with zipfile.ZipFile(lp(tmp), "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                for d in dirs:
+                    zf.writestr(zipfile.ZipInfo(d), b"")
+                for k, (src, arc, size) in enumerate(entries, 1):
+                    job.set(k - 1, arc)
+                    ct = zipfile.ZIP_STORED if os.path.splitext(arc)[1].lower() in self.ZIP_STORED_EXT \
+                        else zipfile.ZIP_DEFLATED
+                    try:
+                        zf.write(lp(src), arc, compress_type=ct)
+                    except ValueError:              # a date before 1980: zip can't hold it - store 1980
+                        zi = zipfile.ZipInfo(arc, (1980, 1, 1, 0, 0, 0))
+                        zi.compress_type = ct
+                        with open(lp(src), "rb") as fh, zf.open(zi, "w", force_zip64=True) as out:
+                            shutil.copyfileobj(fh, out, 1 << 20)
+        except (OSError, zipfile.LargeZipFile, RuntimeError) as ex:
+            return str(ex) or ex.__class__.__name__
+        return None
+
+    @staticmethod
+    def _zip_check(tmp, entries, dirs):
+        """Read the new zip back: every file there, right size, CRC tests OK, and the originals didn't change."""
+        import zipfile
+        try:
+            with zipfile.ZipFile(lp(tmp)) as zf:
+                bad = zf.testzip()
+                if bad:
+                    return "%s did not test OK inside the archive" % bad
+                got = {i.filename: i.file_size for i in zf.infolist() if not i.is_dir()}
+        except (zipfile.BadZipFile, OSError, RuntimeError, zlib.error) as ex:
+            return "the archive did not read back (%s)" % (str(ex) or ex.__class__.__name__)
+        for src, arc, size in entries:
+            if got.get(arc) != size:
+                return "%s is missing or the wrong size inside" % arc
+            try:
+                if os.path.getsize(lp(src)) != size:
+                    return "%s changed while it was zipped" % src
+            except OSError:
+                return "%s went away while it was zipped" % src
+        if len(got) != len(entries):
+            return "the archive holds %d files, %d were expected" % (len(got), len(entries))
+        return None
+
+    def _zip_make_7z(self, exe, srcs, tmp, job):
+        for k, (p, base) in enumerate(srcs, 1):
+            job.set(k - 1, base)
+            parent, name = os.path.dirname(p.rstrip("\\/")), os.path.basename(p.rstrip("\\/"))
+            code, out = _run_out([exe, "a", "-t7z", "-y", "-bso0", "-bsp0", lp(tmp), name], timeout=86400,
+                                 cwd=parent)
+            if code != 0:
+                return "7-Zip stopped (%s)" % ((out or "").strip().splitlines() or ["code %s" % code])[-1][:200]
+        return None
+
+    @staticmethod
+    def _zip_check_7z(exe, tmp, entries):
+        code, out = _run_out([exe, "t", "-bso0", "-bsp0", lp(tmp)], timeout=86400)
+        if code != 0:
+            return "7-Zip's own test of the archive failed (%s)" % ((out or "").strip()[:200] or code)
+        listing = archive_list_7z(exe, tmp)
+        if listing is None:
+            return "7-Zip could not list the archive"
+        got = {a.replace("\\", "/"): sz for a, sz, isdir, enc in listing if not isdir}
+        for src, arc, size in entries:
+            if got.get(arc) != size:
+                return "%s is missing or the wrong size inside" % arc
+        return None
 
     def do_unzip(self, arg):
         r"""unzip [<#s>] [skip|replace|new]   unzip every .zip in the folder you are in, each into its own folder
@@ -19045,7 +22919,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                  can't use are refused; each zip is unpacked into a temporary folder (Name.dsize-partial-xxxx), checked (CRC and size),
                  and only then given its name; it stops before the disk would fill.
                  Afterwards it offers to delete the zips that unzipped OK - with the usual list and typed phrase
-                 (anything else keeps them). Undo takes back the new folders."""
+                 (anything else keeps them). Undo takes back the new folders.
+                 2.1.2: .7z and .rar too, through 7-Zip when it is paired (apps); checked the same way."""
         words = arg.split()
         answer_all = None
         for w in list(words):
@@ -19054,6 +22929,10 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 answer_all = "new" if lw == "again" else lw
                 words.remove(w)
         here = self.cur.path()
+        words = [w for w in words if w.lower() not in ("delete", "tidy")]   # the zips are always offered for delete
+        exe7 = app_ready("7zip")                         # 2.1.2: .7z and .rar through 7-Zip when it is paired
+        exts = (".zip", ".7z", ".rar") if exe7 else (".zip",)
+        what = "a .zip, .7z or .rar file" if exe7 else "a .zip file"
         if words:
             if words[0].lower() in ("here", "all", "."):
                 words = words[1:]
@@ -19061,22 +22940,29 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             rows = self._pick(" ".join(words), "unzip")
             if not rows:
                 return
-            zips = [r[3] for r in rows if r[0] == "file" and r[3].lower().endswith(".zip")]
+            zips = [r[3] for r in rows if r[0] == "file" and r[3].lower().endswith(exts)]
             if len(zips) < len(rows):
-                print(T.c("meta", "  (%d picked item%s not a .zip file - left out)" % (
-                    len(rows) - len(zips), " is" if len(rows) - len(zips) == 1 else "s are")))
+                print(T.c("meta", "  (%d picked item%s not %s - left out)" % (
+                    len(rows) - len(zips), " is" if len(rows) - len(zips) == 1 else "s are", what)))
         else:
             try:
-                zips = sorted((e.path for e in os.scandir(lp(here)) if e.is_file() and e.name.lower().endswith(".zip")),
+                zips = sorted((e.path for e in os.scandir(lp(here)) if e.is_file() and e.name.lower().endswith(exts)),
                               key=lambda p: p.lower())
+                if not exe7:
+                    other = [e.name for e in os.scandir(lp(here)) if e.is_file() and
+                             e.name.lower().endswith((".7z", ".rar"))]
+                    if other:
+                        print(T.c("meta", "  (%d .7z / .rar file%s here: dsize opens those through 7-Zip - apps)" % (
+                            len(other), "" if len(other) == 1 else "s")))
             except OSError as ex:
                 print("Can't read %s: %s" % (here, ex))
                 return
             zips = [disp(p) for p in zips]
         if not zips:
-            print("No .zip files %s." % ("picked" if words else "in %s (unzip <#s> picks them from a list)" % here))
+            print("No %s files %s." % ("/".join(e[1:] for e in exts), "picked" if words else
+                                         "in %s (unzip <#s> picks them from a list)" % here))
             return
-        plans = [self._zip_plan(z) for z in zips]
+        plans = [self._zip_plan_7z(z, exe7) if not z.lower().endswith(".zip") else self._zip_plan(z) for z in zips]
         print("%s%d zip file%s%s" % (C["b"], len(plans), "" if len(plans) == 1 else "s", C["x"]))
         todo = []
         for i, pl in enumerate(plans, 1):
@@ -21222,6 +25108,8 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
             name = arg.strip().split()[0].lower()
             if name == "dee":
                 return self._help_dee()
+            if self._labs_help(name):      # 2.1: help labs / help sift (sift only while Darkroom is switched on)
+                return
             fn = getattr(self, "help_" + name, None)
             if fn is not None:
                 return fn()
@@ -21292,6 +25180,7 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         print("          last | last list | last <batch>  (where the last copy/move/paste/keep put things, numbered)"
               " | move last <folder>")
         print("          mkdir <name> | rename <#> <new name> | unzip [<#s>] [skip|replace|new] (every zip here into its own folder)")
+        print("          zip <#s|here> [to <file>] [7z] (one checked archive; then the originals can go)")
         print("%sMemory  %s  mem | mem add <#s|path> | mem cd <#> | mem check [in <#|folder|here|all>] | mem remove <#s> | mem clear"
               % (C["b"], C["x"]))
         print("          basket (kept until cleared): mem paste | mem copy <#s> to <folder> | mem move | mem delete <#s>"
@@ -21341,10 +25230,19 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
               % (C["b"], C["x"]))
         print("%sSettings%s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"
               % (C["b"], C["x"]))
+        print("          zebra [on|light|off] (faint shade behind every second row of a numbered list) | apps (helper apps)")
         print("          wt [on|off|test|now] (double-click opens Windows Terminal) | admin (reopen as Administrator)")
         print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
         print("          version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
+        if labs_on("darkroom"):            # 2.1: shown only after the user switched this Labs feature on
+            builtins.print(T.c("meta", "-- Labs (experimental, switched on by you: labs) --"))
+            print("%sDarkroom%s  sift [here|#s|mem|path] [photos|videos|audio] [unrated] [in mpv] (rate with one key) |"
+                  " sift status | sift stop | sift resume" % (C["b"], C["x"]))
+            print("          sift split <keepers folder> [rejects <folder>] [min 3] | sift rejects [bin|perma]"
+                  " | sift xmp on|off | sift auto on|off")
+            print("          sift trueflac [here|#s] [suspect] (really lossless?) | sift spec <#> | sift apps"
+                  " (mpv, ExifTool, FFmpeg)   (help sift)")
         print("Other names: big = offenders | colors = colours | ren, renames = rename | whouse, whousing = whouses"
               " | exit, q = quit | welcome (the first-run welcome again)")
         print("Scanning is read-only. delete/move always show the list and need a typed confirmation.")
@@ -21370,6 +25268,9 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         print("%sGo back %s  prev | next   (like a browser) | goto <code>   (the code on a list's title line)"
               " | more | all  (rest of a long list)" % (b, x))
         print("%sSettings%s  anim on|off | plain on|off | colours | rescan | welcome | quit" % (b, x))
+        if labs_on("darkroom"):            # 2.1: only after the user switched it on
+            print("%sLabs    %s  sift (Darkroom: rate photos, videos, music with one key) | sift trueflac | help sift"
+                  % (b, x))
         print("Numbers: 3 | 1-5 | 1,4,7 | all.   Nothing is deleted or moved until you see the list and type the phrase.")
         print("More: help adv  (every command: lock, seal, hunt, review, rename rules ...) | help <command>  (e.g.  help dupes)")
 

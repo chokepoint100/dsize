@@ -4,13 +4,84 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
-## [Unreleased]
+## [2.1.2] - 2026-12-25
+
+The Windows retest of 2.1.1 was mostly OK. This release takes in the retest notes and adds two requested features: `zip` and faint row shading.
+
+### Added
+- **`zip <#s|here|path> [to <file or folder>] [7z]`** makes one archive from picked files and folders (plain .zip by default, built in, nothing to install). Before it is given its name, the archive is checked: every file is there with the right size and CRC, and nothing changed while it was written. Only then does dsize offer to delete the originals, with the usual list and typed phrase (Recycle Bin by default). It never overwrites: an existing Trip.zip makes Trip (2).zip. Photos, videos and other compressed files are stored, not squeezed again. It refuses to write the archive inside a folder it zips, and stops before the disk would fill.
+- **7-Zip as an optional helper app**, for `.7z` and `.rar`: `zip <#s> 7z` makes a .7z, and `unzip` opens .7z and .rar files the same safe way as .zip (temporary folder, size check against 7-Zip's own list, password-protected or unsafe paths refused). Plain .zip never needs it.
+- **`apps`** (outside Labs) lists, pairs and tests helper apps (`apps test 7zip`, `apps get 7zip`). The download step shows the same warning-coloured note as Darkroom's apps (dsize has no control over other people's downloads; use the original developer's site) and which installer fits this PC (x64 / ARM64 / x86, WinGet `7zip.7zip`).
+- **Row shading**: every other row of a numbered list gets a very faint background so the number lines up with its name. `zebra on` (default, dark windows), `zebra light` (for a light background) or `zebra off`; the choice is remembered. It is off with `--plain`, with colours off and in 16-colour consoles.
+
+### Changed
+- **`sift trueflac`**: a file you judged yourself in `sift spec` now shows **LOSSLESS\*** or **LOSSY\*** instead of UNSURE. The explanation stays (without the "Unsure" words), with a line "Your verdict (date, from the spectrum)" and what dsize said on its own.
+- **dsize's Keys lines list every mpv control** when Darkroom opens in mpv: next/previous, ratings, keep/reject/clear/undo, next unrated, J/L and Up/Down seek, Shift+Up/Down, Space, volume (/ and *), M mute, F full screen, Z zoom, ? help, Esc and q. mpv also gets M, F, Space and the volume keys bound the same way.
+- **`sift stop` closes the page tab** (as in the test). The covering notice is only a fallback when a browser won't let a page close itself; the message says so.
+- **Darkroom sessions are kept per folder.** `sift status`, `sift resume` and bare `sift` use the session of the folder you are in (or the nearest one above it). When there is none, `sift status` shows the last one and says so. `sift status` shows the sidecar count again ("N .xmp written this session, last IMG_0001.xmp").
+- **`sift rejects`** says it includes files rated *D or *0 with `rate` (not only in Darkroom). Rated folders are not listed.
+
+### Tested
+- 427 tests (Linux, Python 3.13 and 3.9), 5 skipped. New: zip round trip and delete offer, no overwrite, refuse inside, failed check leaves nothing, 7-Zip zip/unzip (with 7-Zip 23.01), apps without Labs, shading codes and settings.
+- By hand: zip and unzip of folders with a photo, a .7z made and opened with 7-Zip, shading in a 24-bit terminal, trueflac with a saved verdict, mpv Keys lines.
+
+## [2.1.1] - 2026-12-25
+
+The first Windows test of 2.1 (Darkroom) was mostly OK. This release fixes the four X items and takes in the tester's notes. 2.1 itself was never released, so 2.1.1 is the first Darkroom release.
+
+### Added
+- **Clickable buttons on the Darkroom page**: Prev, Next, Next unrated, 1-5, 0, Keep, Reject, Clear, Undo, Zoom 100%, Auto-advance, Open in mpv, Help and Pause. The keys still work, but they can clash with the browser, an extension or a screen reader's own single-letter keys (in the test, K did nothing and X closed the tab). **Keyboard keys: on/off** switches them off; dsize remembers the choice (`sift_keys`). The buttons always work.
+- **Screen reader announcements** on the page: after each move or rating it says the name, "3 of 20" and the rating (for example "4 stars saved. IMG_0002.JPG, 3 of 20, not rated").
+- **J / L** go back / forward 10 seconds in a video or song, in mpv and on the page. In mpv, Up/Down still do 10 s and Shift+Up/Down 60 s. Ctrl+Left/Right do 10 s too. The keys show in mpv's first message and in `?`.
+- **Your own verdict from the spectrum**: after `sift spec <#>` opens the spectrogram, dsize asks "L lossless / Y lossy" and records your answer (`audio-verdicts.json` in the Darkroom data folder). `sift trueflac` shows it under dsize's own verdict. `sift spec <#> lossless|lossy|clear` records it without the page. A verdict lapses when the file changes.
+- **`sift spec`**, a short form of `sift spectrum`.
+- **Download advice for helper apps**: `sift apps get <app>` now says which download fits this PC (Windows version, x64 / ARM64 / x86, AVX2 for mpv's -v3 build; for ExifTool the Windows executable zip or Oliver Betz's installer; for FFmpeg the right Windows build) and recommends WinGet when it is there. It starts with a warning-coloured note: dsize has no control over other people's downloads, so check the source and download only from the original developer. `sift apps` repeats the note while any helper app is missing.
+- **`sift xmp write`** writes sidecars for photos rated before `sift xmp on`.
+
+### Changed
+- **`sift rejects`** now covers the folder you are in and everything below it. It lists files rated *D or *0 that are still in place, as well as the files `sift split` moved from here to a holding folder. `sift rejects bin` and `sift rejects perma` act on that list with the usual typed phrase, so rejects can go straight to the Recycle Bin without a split. In the test, rejects that had not been split showed "No Darkroom rejects are waiting".
+- **`sift music` is now `sift audio`.** `music` still works.
+- **`sift stop` puts a curtain over the page** ("Darkroom was closed in dsize ... sift resume opens a fresh one"), because a page opened by Windows can't be closed by the program. Pausing on the page and dsize ending do the same.
+- **`sift xmp on`** explains the sidecar name (IMG_0001.CR3 -> IMG_0001.xmp) and that only new ratings get one. The page message, `sift <rating>` at the prompt and `sift status` say which sidecar was written and how many.
+- **Labs off, then on again**: the saved session is kept, and switching Darkroom on says where you were ("item 12 of 80, 11 rated"), so `sift resume` carries on. Files that moved since are left out.
+
+### Fixed
+- **Closing mpv with q (or its X button) now tells dsize at once.** "mpv was closed at 5 of 12 (4 rated). Darkroom closed." appears at the prompt. Before, the note waited for the next command, and on Windows the control pipe may not report the close at all; dsize now also watches the mpv process itself.
+- The mpv key help showed "100%%".
+
+### Tested
+- 8 new tests (page buttons, keys switch, curtain flag, sidecar feedback, `sift xmp write`, rejects of this folder before a split, spectrum verdicts, `sift audio`, download advice for x64 / ARM64 / no AVX2, labs off and on, background news waiting for the prompt) and the mpv test now closes mpv with q. The page was checked in Chrome: buttons rate and move, the screen-reader text, the curtain after `sift stop`. Full suite: 414 passed, 5 skipped (Python 3.13), and all tests OK on Python 3.9. Windows retest: windows-retest-2.1.1.md.
+
+## [2.1] - 2026-12-20
+
+Darkroom, the first **Labs** feature. Labs features are experimental and opt-in: they are off until you switch them on yourself, so they can be tried out before they become normal features. Nothing about them is secret: the code says so where they start, `docs/labs.md` describes them, and once a Labs feature is on, `help` and `help adv` list its commands.
+
+### Added
+- **`settings labs`** (also `labs`): lists the Labs features and whether each is on. `labs on darkroom` explains what Darkroom does and asks you to type `ENABLE DARKROOM`; anything else changes nothing. `labs off darkroom` switches it off again (ratings stay). The switch is saved in settings.json (`labs`). While a feature is off, its commands act like any unknown command and are not in help.
+- **Darkroom, `sift`**: step through the photos, videos and music in a folder and rate each with one key, then sort keepers from rejects.
+  - **Photos** show one at a time in a private page in your browser (local server on 127.0.0.1 only, a random address per session, other hosts and requests without the session key are refused). Keys: Right/Left, 1-5, 0, K keep, X or Del reject, `-` take off, U undo, Shift+Right next unrated, Z zoom 100%, A auto-advance, ? all keys.
+  - **RAW files** (CR2, CR3, NEF, NRW, ARW, SR2, DNG, RAF, RW2, ORF, PEF, SRW, ERF, 3FR, IIQ, X3F...) show the full-size JPEG the camera stored inside them, turned the right way up. dsize reads it itself; ExifTool (optional) covers the rest. A RAW and a JPEG with the same name are one item: shown once, rated together, moved together.
+  - **Video, music and HEIC** play in **mpv** (free) when it is paired, and you rate inside its window with the same keys. MP4, WebM, MP3, FLAC, WAV and M4A also play in the browser page without mpv.
+  - `sift [here|#s|mem|path] [photos|videos|music|all] [unrated] [old|new|name] [in mpv|in browser]`, `sift status`, `sift stop`, `sift resume` (saved per folder), `sift next|prev|unrated|undo|rate <0-5|k|x|->` from the dsize prompt.
+  - Ratings go into the review ratings dsize already has (`review`, `delete review *D` ...). Rating never changes a file.
+  - **`sift xmp on`** (off by default) also writes the rating to `<photo>.xmp` (`xmp:Rating`, -1 for rejects) for Lightroom, darktable and digiKam, keeping anything else already in the sidecar.
+  - **`sift split <keepers folder> [rejects <folder>] [min 3]`**: keepers (*K, *1-*5 or `min` and up) move to the folder you name; rejects (*D, *0) move to a holding folder `<drive>\_dsize_moved\darkroom-rejects-<time>`. Both use the usual move confirmation (typed `MOVE n`, verified copy, `restore` undoes). Sidecars and RAW+JPEG partners go along. Unrated items stay.
+  - **`sift rejects`** lists what waits in the holding folders; `sift rejects bin` (Recycle Bin) and `sift rejects perma` empty them, each with its usual typed phrase.
+  - **`sift trueflac [here|#s|path] [suspect]`**: is a FLAC really lossless? Reads the spectrum of slices through each file and looks for the shelf lossy encoders leave. Verdicts: LOSSLESS, LOSSY? (with the MP3 bitrate it looks like), UPSAMPLED (fake hi-res), PADDED (24-bit holding 16-bit), UNSURE. dsize decodes FLAC and WAV itself (stdlib, bit-exact against the reference decoder); with FFmpeg paired also ALAC, APE, WavPack, and MP3/AAC/Ogg (RE-ENCODED when the sound stops lower than the bitrate allows). It is a strong hint, not proof: some recordings stop early by nature.
+  - **`sift spectrum <#|path>`**: the spectrogram and average spectrum of one file as a page, with the shelf marked.
+  - **`sift apps`**: finds mpv, ExifTool and FFmpeg (dsize's own apps folder, App Paths, PATH, WinGet, Scoop, Program Files), shows their versions, and pairs them after a short test (for mpv, a real control-pipe test). `sift apps get <app>` opens the app's official download page and shows the WinGet line; **dsize never downloads anything itself**. `sift apps set <app> <path>`; a paired app that changed is tested again before use.
+
+### Changed
+- `help` and `help adv` show a Labs section only while a Labs feature is on.
 
 ### Fixed
 - **Copying a folder failed on Python 3.9 and 3.10** (running `dsize.py` from source; the portable zip uses Python 3.11 and was not affected): `keep`, `collect`, `copy` and other folder copies stopped with "The filename, directory name, or volume label syntax is incorrect" because the top folder's path ended in `\.`, which older Python leaves in a `\\?\` long path. Found by the first GitHub test run.
 
-### Tests
+### CI
 - The automated tests now run on GitHub for Windows and Linux with Python 3.9 and 3.11. They needed Windows-aware fixes: test folders outside AppData (which dsize rightly leaves out), no real browser, Explorer or registry use, names Windows can store, and the no-Recycle-Bin phrases where a test types them.
+
+### Tested
+- 16 new tests (Labs switch and help, code comment, RAW previews from TIFF-style, CR3 and RAF files, pairs, the browser page's key and refusals, prompt ratings, xmp, split and rejects, confirmation needed, FLAC/WAV verdicts on real fixtures made from MP3, upsampled and padded audio, decoder exactness, apps pairing, mpv keys over the control pipe). By hand on Linux with real mpv 0.37, ExifTool 12.76 and FFmpeg 6.1: browser session, mpv keys, split, rejects, trueflac on 96-320 kbps MP3 sources. Full suite: 406 passed, 5 skipped (Python 3.13) and 411 run OK on Python 3.9. Windows test pending (windows-retest-2.1.md).
 
 ## [2.0.3] - 2026-12-20
 
@@ -1424,7 +1495,8 @@ A safety and testing release with no new search features, from the 2026-11-29 re
 - Initial version: a read-only, single-file, stdlib-only TreeSize-style disk auditor with an interactive browser: `ls`, `cd`, `up`, `tree`, `top`, `old`, `find`, `ext`, `age`, `hogs`, `info`, `print`, `export` and `open`.
 - Written and tested in a Linux sandbox. It had not been run on Windows.
 
-[Unreleased]: ../../compare/v1.8...HEAD
+[Unreleased]: ../../compare/v2.1.2...HEAD
+[2.1.2]: ../../compare/v2.1.1...v2.1.2
 [1.8]: ../../compare/v1.7...v1.8
 [1.7]: ../../compare/v1.6...v1.7
 [1.6]: ../../compare/v1.5...v1.6

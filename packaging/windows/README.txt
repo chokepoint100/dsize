@@ -83,10 +83,20 @@ LOOK AND FEEL
     plain on | plain off       plain text, no colour (good for screen readers)
     glyphs ascii | unicode     Dee as (o_o) or with round eyes
     colours                    every colour dsize uses, and how to change them
+    zebra on | light | off     faint shading on every other row of a list
+    apps                       optional helper apps (7-Zip for .7z / .rar)
     theme                      what this window supports
   Options after dsize, or kept for double-clicks with
     setx DSIZE_OPTIONS "--no-splash"
   --plain  --no-splash  --no-anim  --no-wt  --glyphs ascii  --no-tab
+
+
+LABS (EXPERIMENTAL, OFF UNTIL YOU SWITCH THEM ON)
+  settings labs    features still being tried out, and whether each is on
+  Darkroom (sift): rate photos, RAW, videos and music with one key, split
+  keepers from rejects, check if FLAC files are really lossless.
+  Free helper apps (optional): mpv, ExifTool, FFmpeg. dsize opens their
+  official page; you install them, then  sift apps  pairs them.
 
 
 YOUR DATA
