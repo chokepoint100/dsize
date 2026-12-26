@@ -5742,9 +5742,9 @@ class TestFeedback1182(Base):
             self.assertTrue(clear(px, s, 0, 0))                          # see-through corners
             self.assertTrue(clear(px, s, s - 1, s - 1))
         px = dsize._dee_pixels(48, "dsize")
-        r, g, b = px[(43 * 48 + 17) * 4:][:3]                            # Dee's chin: blue
+        r, g, b = px[(36 * 48 + 14) * 4:][:3]                            # Dee's chin: blue
         self.assertGreater(b, r)
-        r, g, b = px[(15 * 48 + 45) * 4:][:3]                            # the platter's right edge: gold
+        r, g, b = px[(24 * 48 + 45) * 4:][:3]                            # the platter's right edge: gold
         self.assertGreater(r, b)
         self.assertNotEqual(px, dsize._dee_pixels(48, "unlock"))
 

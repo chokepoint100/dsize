@@ -8060,8 +8060,8 @@ def lock_register(on=True):
 # 1.18.2 (Chokepoint Labs): Dee on the right-click entries so they stand out. Drawn here (no image file to ship): Dee's
 # round face with pie-chart eyes, teal for Unlock, violet for Relock. PNG images inside an .ico (Vista and later).
 DEE_ICON_COLOURS = {"unlock": ((0x2D, 0xD4, 0xBF), (0x25, 0x63, 0xEB)), "relock": ((0xC0, 0x84, 0xFC), (0x7C, 0x3A, 0xED))}
-# 2.1.4: the icon of dsize's own window: Dee in front of a disk platter, two overlapping circles (centre x, y, radius).
-DUO_DEE, DUO_DISC, DUO_GAP = (0.37, 0.60, 0.36), (0.70, 0.33, 0.29), 0.035
+# 2.1.4: the icon of dsize's own window: Dee in front of a disk platter, two overlapping circles side by side (centre x, y, radius).
+DUO_DEE, DUO_DISC = (0.31, 0.50, 0.30), (0.69, 0.50, 0.30)
 ICON_INK, ICON_WHITE = (0x0F, 0x17, 0x2A), (255, 255, 255)
 
 
@@ -8116,13 +8116,12 @@ def _duo_disc(x, y, size):
 
 
 def _duo_colour(u, v, size):
-    """Colour of the window icon at u, v (0..1), None = see-through (also in the thin gap around Dee)."""
+    """Colour of the window icon at u, v (0..1), None = see-through."""
     cx, cy, r = DUO_DEE
-    d = math.hypot(u - cx, v - cy)
-    if d <= r:
+    if math.hypot(u - cx, v - cy) <= r:
         return _duo_dee((u - cx) / r, (v - cy) / r, size < 24)
     cx, cy, r = DUO_DISC
-    if d >= DUO_DEE[2] + DUO_GAP and math.hypot(u - cx, v - cy) <= r:
+    if math.hypot(u - cx, v - cy) <= r:
         return _duo_disc((u - cx) / r, (v - cy) / r, size)
     return None
 
