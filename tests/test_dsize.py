@@ -11,6 +11,7 @@ import csv
 import glob
 import importlib.util
 import io
+import json
 import collections
 import os
 import random
@@ -2244,6 +2245,175 @@ class TestWt1127(Base):
             out = self.run_cmd(b, "wt now")
         self.assertEqual(seen, [("wt.exe", [b.cur.path()])])
         self.assertIn("stays open", out)
+
+
+class TestOwnTerminal213(Base):
+    """2.1.3: dsize's own window (the bundled Windows Terminal) - settings, looks, the hand-off and its fallback."""
+
+    def setUp(self):
+        super().setUp()
+        self.term = os.path.join(self.tmp, "app", "terminal")
+        write(os.path.join(self.term, "WindowsTerminal.exe"), 10)
+        write(os.path.join(self.term, ".portable"), 0)
+        p = mock.patch.object(dsize, "term_dir", lambda: self.term)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(dsize.OWN_TERM.update, on=False)
+        self.addCleanup(dsize.OWN_START.update, reason="", error="")
+
+    @staticmethod
+    def contrast(a, b):
+        def lum(c):
+            v = [int(c[i:i + 2], 16) / 255.0 for i in (1, 3, 5)]
+            v = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in v]
+            return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]
+        x, y = sorted((lum(a), lum(b)), reverse=True)
+        return (x + 0.05) / (y + 0.05)
+
+    def test_every_colour_is_readable_on_every_look(self):
+        for name, v in dsize.TERM_LOOKS.items():
+            grounds = [v["bg"], "#%02X%02X%02X" % v["shade"][0]]
+            for g in grounds:
+                self.assertGreaterEqual(self.contrast(v["fg"], g), 7, name)
+                for tok, t in dsize.Theme.TOKENS.items():
+                    if tok != "dust":                      # the empty part of a bar, not text
+                        self.assertGreaterEqual(self.contrast("#%02X%02X%02X" % t[0], g), 4.0, (name, tok))
+                for k, c in dsize.TERM_ANSI:
+                    if k not in ("black", "purple"):       # purple is the background of the code badge
+                        self.assertGreaterEqual(self.contrast(c, g), 4.5, (name, k))
+        self.assertGreaterEqual(self.contrast("#FFFFFF", dict(dsize.TERM_ANSI)["purple"]), 4.5)
+
+    def test_settings_file(self):
+        d = json.loads(json.dumps(dsize.term_settings()))
+        prof = d["profiles"]["list"][0]
+        self.assertEqual(d["defaultProfile"], prof["guid"])
+        self.assertIn("--own-term tab", prof["commandline"])
+        names = [x["name"] for x in d["schemes"]]
+        self.assertEqual(names, [x["name"] for x in d["themes"]])
+        self.assertIn(prof["colorScheme"], names)
+        self.assertIn(d["theme"], names)
+        for sch in d["schemes"]:
+            self.assertEqual(len([k for k in sch if k in dict(dsize.TERM_ANSI)]), 16)
+
+    def test_look_and_size_keep_other_settings(self):
+        b = self.browser()
+        dsize.term_apply()                                  # writes the first settings file and the icon
+        f = dsize.term_settings_file()
+        with open(f, encoding="utf-8") as h:
+            d = json.load(h)
+        d["copyOnSelect"] = True
+        d["profiles"]["list"][0]["font"]["size"] = 15       # set in the terminal's own Settings
+        dsize.term_write(d)
+        self.assertIn("plum", self.run_cmd(b, "terminal look 3"))
+        with open(f, encoding="utf-8") as h:
+            d = json.load(h)
+        self.assertTrue(d["copyOnSelect"])
+        self.assertEqual(d["theme"], "DSIZE Plum")
+        self.assertEqual(d["profiles"]["list"][0]["colorScheme"], "DSIZE Plum")
+        self.assertEqual(d["profiles"]["list"][0]["font"]["size"], 15)
+        self.run_cmd(b, "terminal size 18")
+        self.run_cmd(b, "terminal bigger")
+        with open(f, encoding="utf-8") as h:
+            self.assertEqual(json.load(h)["profiles"]["list"][0]["font"]["size"], 20)
+        self.assertIn("8 to 36", self.run_cmd(b, "terminal size 90"))
+        self.assertIn("no look called", self.run_cmd(b, "terminal look pink"))
+        with open(f, "w", encoding="utf-8") as h:
+            h.write("{ // mine\n}")
+        self.assertIn("changed by hand", self.run_cmd(b, "terminal look ink"))
+        with open(f, encoding="utf-8") as h:
+            self.assertIn("mine", h.read())                 # never overwritten without 'terminal reset'
+        self.assertIn("original settings", self.run_cmd(b, "terminal reset"))
+        with open(f, encoding="utf-8") as h:
+            self.assertEqual(json.load(h)["theme"], "DSIZE Deep Sea")
+
+    def test_mode_and_old_wt_setting(self):
+        b = self.browser()
+        self.assertEqual(dsize.term_mode({}), "own")
+        self.assertEqual(dsize.term_mode({"wt": False}), "classic")
+        self.assertEqual(dsize.term_mode({"wt": True}), "own")
+        self.run_cmd(b, "wt off")
+        self.assertEqual(dsize.term_mode(), "classic")
+        self.run_cmd(b, "terminal own")
+        self.assertEqual(dsize.term_mode(), "own")
+        self.run_cmd(b, "wt on")
+        self.assertEqual(dsize.term_mode(), "pc")
+        for word in ("own terminal", "can run here", "setting", "screen reader"):
+            self.assertIn(word, self.run_cmd(b, "terminal test"))
+
+    def usable(self, build=22631, arch="AMD64", **st):
+        ver = mock.Mock(build=build)
+        with mock.patch.object(dsize, "IS_WIN", True), mock.patch.object(dsize, "native_arch", lambda: arch), \
+                mock.patch.object(dsize.sys, "getwindowsversion", lambda: ver, create=True):
+            if st:
+                st["terminal_fail"]["key"] = dsize.term_fail_key()
+            return dsize.own_usable(st)
+
+    def test_which_pcs_can_run_it(self):
+        self.assertTrue(self.usable()[0])
+        self.assertIn("2004", self.usable(build=18363)[1])
+        self.assertIn("ARM64", self.usable(arch="ARM64")[1])
+        self.assertTrue(self.usable(terminal_fail={"n": 1})[0])
+        self.assertIn("twice", self.usable(terminal_fail={"n": 2, "why": "x"})[1])
+        os.remove(os.path.join(self.term, ".portable"))      # without it, it would use the PC's own settings folder
+        self.assertFalse(self.usable()[0])
+
+    def fake_window(self, do):
+        """subprocess.Popen stand-in; do(id) plays the new window. Returns the command lines it was given."""
+        import subprocess
+        seen = []
+
+        def popen(line, **kw):
+            seen.append(line)
+            do(re.search(r"--own-term ([0-9a-f]{16})", line).group(1))
+            return mock.Mock(poll=lambda: None, terminate=lambda: seen.append("ended"))
+        return seen, mock.patch.object(subprocess, "Popen", popen)
+
+    def test_hand_off_waits_for_the_new_window(self):
+        seen, p = self.fake_window(lambda i: self.assertTrue(dsize.own_arrived(i)))
+        with p:
+            self.assertEqual(dsize.start_own("WindowsTerminal.exe", ["C:\\a;b"], cwd="C:\\"), "")
+        self.assertIn("a\\;b", seen[0])
+        self.assertIn("--no-wt", seen[0])
+        self.assertIn(dsize.TERM_PROFILE, seen[0])
+        self.assertEqual([f for f in os.listdir(dsize.data_dir()) if f.startswith("term-")], [])
+
+    def test_window_fits_the_screen(self):
+        self.assertEqual(dsize.own_cells(12, (1920, 1040)), (124, 36))
+        for area in ((1024, 720), (1093, 574), (1280, 680)):
+            c, r = dsize.own_cells(12, area)
+            self.assertLessEqual(c * 9.4 + 40, area[0])
+            self.assertLessEqual(r * 19 + 50, area[1])
+        self.assertLess(dsize.own_cells(24, (1366, 728))[0], 80)
+
+    def test_launchers_check_a_copy_of_cmdcmdline(self):
+        folder = os.path.join(os.path.dirname(HERE), "packaging", "windows")
+        for f in glob.glob(os.path.join(folder, "*.cmd")):
+            with open(f, encoding="utf-8") as h:
+                self.assertNotIn("!cmdcmdline:", h.read(), f)       # replacing in it changes it for good
+
+    def test_window_that_comes_too_late_closes_again(self):
+        ids = []
+        seen, p = self.fake_window(ids.append)
+        with p:
+            self.assertIn("no answer", dsize.start_own("x.exe", [], cwd="C:\\", wait=0.1))
+        self.assertEqual(seen[-1], "ended")
+        self.assertFalse(dsize.own_arrived(ids[0]))
+        self.assertTrue(dsize.own_arrived("tab"))
+        self.assertTrue(dsize.own_arrived("0" * 16))          # a duplicated tab: nobody waits, dsize just runs
+
+    def test_falls_back_to_the_pcs_terminal(self):
+        with mock.patch.object(dsize, "own_check", lambda no_wt=False: (True, "own", "x.exe")), \
+                mock.patch.object(dsize, "start_own", lambda exe, argv: "boom"), \
+                mock.patch.object(dsize, "wt_check", lambda no_wt=False: (True, "found", "wt.exe")), \
+                mock.patch.object(dsize, "_start_wt", lambda wt, argv, cwd=None: ""), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(dsize.open_in_terminal([]))
+            self.assertEqual(dsize.load_settings()["terminal_fail"]["n"], 1)
+            self.assertTrue(dsize.open_in_terminal([]))
+        self.assertEqual(dsize.load_settings()["terminal_fail"]["n"], 2)
+        self.assertIn("boom", self.run_cmd(self.browser(), "terminal test"))
+        self.run_cmd(self.browser(), "terminal own")
+        self.assertNotIn("terminal_fail", dsize.load_settings())
 
 
 class TestConsole1127(Base):

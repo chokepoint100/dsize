@@ -38,7 +38,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.1.2"
+VERSION = "2.1.3"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -281,7 +281,7 @@ for _fam, _words in (
                    " unseal copy cut paste undo tweak lock unlock relock locks unzip zip"),
         ("tools", "match print ticked import export hash diskinfo bench threads whouses whouse whousing snap compare"
                   " rate review history safepoint"),
-        ("settings", "colours colors anim glyphs zebra apps plain theme wt admin console version quit exit q help layout welcome")):
+        ("settings", "colours colors anim glyphs zebra apps plain theme terminal wt admin console version quit exit q help layout welcome")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
 HINT_ALIASES = ("same", "big", "more", "all")       # aliases that are everyday words: never coloured as commands in hints
@@ -637,6 +637,8 @@ class Theme(object):
         z = self.ZEBRA.get(self.zebra_mode)
         if not z:
             return ""
+        if OWN_TERM["on"] and self.zebra_mode == "on":       # 2.1.3: a shade made for this look's background
+            z = TERM_LOOKS[term_look()]["shade"]
         return "\033[48;2;%d;%d;%dm" % z[0] if self.color == "true" else "\033[48;5;%dm" % z[1]
 
     def shade_row(self, text):
@@ -1727,7 +1729,9 @@ def data_dir():
 
 SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
                  "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu", "welcomed",
-                 "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys", "zebra")     # 2.1: Labs (opt-in) + Darkroom   # chosen with anim / glyphs / plain / wt / threads
+                 "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys", "zebra",
+                 "terminal", "terminal_look", "terminal_size", "terminal_fail")
+# 2.1: Labs (opt-in) and Darkroom; 2.1.3: dsize's own window; the rest is chosen with the command of that name
 
 
 def load_settings():
@@ -1897,8 +1901,8 @@ def wt_check(no_wt=False):
         return False, "not a double-click start (typed in an open window, or not through dsize.cmd)", None
     if os.environ.get("WT_SESSION"):
         return False, "already in Windows Terminal (WT_SESSION is set)", None
-    if load_settings().get("wt") is False:
-        return False, "the 'wt off' setting", None
+    if term_mode() == "classic":
+        return False, "the 'wt off' setting (terminal classic)", None
     if Theme._conpty():
         return False, "already in Windows Terminal (Windows 11 default terminal)", None
     n = console_processes()
@@ -1911,6 +1915,7 @@ def wt_check(no_wt=False):
     return True, "Windows Terminal found (%s)" % how, wt
 
 
+OWN_START = {"reason": "", "error": ""}                    # 2.1.3: the same for dsize's own window
 WT_START = {"tried": False, "reason": "", "error": ""}       # what the hand-off did for this start, for 'wt test'
 
 
@@ -1938,12 +1943,359 @@ def _start_wt(wt, argv, cwd=None):
     return "; ".join(errors)
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# 2.1.3: dsize's own window. The portable zip carries an unchanged copy of Microsoft's Windows Terminal (MIT) in the
+# "terminal" folder, in portable mode: its settings live in terminal\settings and never touch the PC's own Windows
+# Terminal. Double-click starts open there; if it can't start, the PC's Windows Terminal is next, then this console.
+
+TERM_PROFILE = "{5d51ce00-d5e2-4c0e-9a1b-d512e0000213}"
+TERM_WINDOW_CLASS = "CASCADIA_HOSTING_WINDOW_CLASS"
+TERM_TITLE = "DSIZE - disk space auditor"
+TERM_MIN_BUILD = 19041                   # Windows 10 2004: the oldest Windows its portable mode runs on
+TERM_WAIT = 15.0                         # seconds dsize may take to report from the new window (first start: slow)
+# name: title, page background, text, header strip, window frame, cursor, zebra shade (24-bit, 256)
+TERM_LOOKS = collections.OrderedDict((
+    ("deepsea", {"title": "DSIZE Deep Sea", "about": "deep navy page, teal header", "bg": "#081521", "fg": "#DCE6F2",
+                 "header": "#0F766E", "frame": "#2DD4BF", "cursor": "#2DD4BF", "shade": ((17, 34, 51), 235)}),
+    ("ink", {"title": "DSIZE Ink", "about": "near-black page, blue header", "bg": "#07080C", "fg": "#E2E8F0",
+             "header": "#1D4ED8", "frame": "#3B82F6", "cursor": "#22D3EE", "shade": ((22, 25, 34), 234)}),
+    ("plum", {"title": "DSIZE Plum", "about": "dark aubergine page, violet header", "bg": "#160D22", "fg": "#EDE4F7",
+              "header": "#6D28D9", "frame": "#C084FC", "cursor": "#F472B6", "shade": ((36, 24, 52), 235)}),
+    ("contrast", {"title": "DSIZE High Contrast", "about": "black page, white text, yellow frame", "bg": "#000000",
+                  "fg": "#FFFFFF", "header": "#000000", "frame": "#FDE047", "cursor": "#FDE047",
+                  "shade": ((26, 26, 26), 234)}),
+))
+# the 16 basic colours (prompt with Tab completion, confirmations): dsize's own palette, readable on every page above
+TERM_ANSI = (("black", "#1E293B"), ("red", "#F87171"), ("green", "#4ADE80"), ("yellow", "#FBBF24"),
+             ("blue", "#60A5FA"), ("purple", "#7C3AED"), ("cyan", "#2DD4BF"), ("white", "#CBD5E1"),
+             ("brightBlack", "#8B95A5"), ("brightRed", "#FF8A8A"), ("brightGreen", "#86EFAC"),
+             ("brightYellow", "#FDE047"), ("brightBlue", "#93C5FD"), ("brightPurple", "#C084FC"),
+             ("brightCyan", "#67E8F9"), ("brightWhite", "#FFFFFF"))
+OWN_TERM = {"on": False}                 # this dsize runs in its own window (--own-term)
+
+
+def term_mode(st=None):
+    """Where double-click starts open: own (the bundled terminal, default), pc (the PC's Windows Terminal), classic."""
+    st = load_settings() if st is None else st
+    if st.get("terminal") in ("own", "pc", "classic"):
+        return st["terminal"]
+    return "classic" if st.get("wt") is False else "own"         # 'wt off' from before 2.1.3 still counts
+
+
+def term_look(st=None):
+    v = (load_settings() if st is None else st).get("terminal_look")
+    return v if v in TERM_LOOKS else "deepsea"
+
+
+def term_size(st=None):
+    v = (load_settings() if st is None else st).get("terminal_size")
+    return v if isinstance(v, int) and not isinstance(v, bool) and 8 <= v <= 36 else 12
+
+
+def term_dir():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "terminal")
+
+
+def term_exe():
+    """The bundled WindowsTerminal.exe, or None (dsize.py on its own, or a zip built without it)."""
+    p = os.path.join(term_dir(), "WindowsTerminal.exe")
+    return p if os.path.isfile(p) and os.path.exists(os.path.join(term_dir(), ".portable")) else None
+
+
+def term_settings_file():
+    return os.path.join(term_dir(), "settings", "settings.json")
+
+
+def term_settings(look="deepsea", size=12):
+    """The bundled terminal's settings.json. tools/build_portable.py writes it into the zip."""
+    here = "%WT_SETTINGS_DIR%\\..\\.."
+    schemes, themes = [], []
+    for v in TERM_LOOKS.values():
+        sch = collections.OrderedDict((("name", v["title"]), ("background", v["bg"]), ("foreground", v["fg"]),
+                                       ("cursorColor", v["cursor"]), ("selectionBackground", "#2A9DE8")))
+        sch.update(TERM_ANSI)
+        schemes.append(sch)
+        themes.append({"name": v["title"],
+                       "tab": {"background": "terminalBackground", "unfocusedBackground": v["header"],
+                               "showCloseButton": "hover", "iconStyle": "default"},
+                       "tabRow": {"background": v["header"], "unfocusedBackground": v["header"]},
+                       "window": {"applicationTheme": "dark", "useMica": False,
+                                  "frame": v["frame"], "unfocusedFrame": v["header"]}})
+    return collections.OrderedDict((
+        ("$schema", "https://aka.ms/terminal-profiles-schema"),
+        ("defaultProfile", TERM_PROFILE),
+        ("disabledProfileSources", ["Windows.Terminal.Wsl", "Windows.Terminal.Azure", "Windows.Terminal.PowershellCore",
+                                    "Windows.Terminal.VisualStudio", "Windows.Terminal.SSH"]),
+        ("newTabMenu", [{"type": "profile", "profile": TERM_PROFILE}]),
+        ("theme", TERM_LOOKS[look]["title"]),
+        ("initialCols", 110), ("initialRows", 30), ("centerOnLaunch", True),
+        ("tabWidthMode", "titleLength"), ("showTabsInTitlebar", True), ("alwaysShowTabs", True),
+        ("useAcrylicInTabRow", False), ("copyFormatting", "none"),
+        ("profiles", {"defaults": {}, "list": [collections.OrderedDict((
+            ("guid", TERM_PROFILE), ("name", "DSIZE"), ("tabTitle", TERM_TITLE), ("suppressApplicationTitle", True),
+            ("icon", "dee.ico"),
+            ("commandline", '"%s\\python\\python.exe" -I "%s\\dsize.py" --own-term tab' % (here, here)),
+            ("startingDirectory", "%USERPROFILE%"), ("colorScheme", TERM_LOOKS[look]["title"]),
+            ("font", {"face": "Cascadia Mono", "size": size}),
+            ("adjustIndistinguishableColors", "never"), ("antialiasingMode", "grayscale"),
+            ("cursorShape", "bar"), ("padding", "12, 8, 12, 8"), ("opacity", 100), ("useAcrylic", False),
+            ("historySize", 20000), ("closeOnExit", "graceful")))]}),
+        ("schemes", schemes), ("themes", themes)))
+
+
+def term_write(data):
+    p = term_settings_file()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4)
+    os.replace(p + ".tmp", p)
+
+
+def term_apply(st=None, reset=False):
+    """Put the look and text size chosen in dsize into the bundled terminal's settings.json ('' or an error text).
+    Only those values change, so anything set in the terminal's own Settings stays. An open window follows at once.
+    The choice is kept in dsize's settings, so it survives unzipping a newer dsize."""
+    st = load_settings() if st is None else st
+    look, size = term_look(st), term_size(st)
+    title = TERM_LOOKS[look]["title"]
+    try:
+        icon = os.path.join(term_dir(), "settings", "dee.ico")
+        if not os.path.isfile(icon):
+            os.makedirs(os.path.dirname(icon), exist_ok=True)
+            with open(icon, "wb") as f:
+                f.write(dee_icon("dsize"))
+        if reset or not os.path.isfile(term_settings_file()):
+            term_write(term_settings(look, size))
+            return ""
+        with open(term_settings_file(), encoding="utf-8-sig") as f:
+            d = json.load(f)
+        prof = next(p for p in d["profiles"]["list"] if p.get("guid") == TERM_PROFILE)
+        font = prof.setdefault("font", {})
+        changed = False
+        # a value dsize never chose is left alone: it may come from the terminal's own Settings
+        if st.get("terminal_look") and (prof.get("colorScheme"), d.get("theme")) != (title, title):
+            prof["colorScheme"] = d["theme"] = title
+            changed = True
+        if st.get("terminal_size") and font.get("size") != size:
+            font["size"] = size
+            changed = True
+        if changed:
+            term_write(d)
+        return ""
+    except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        return "the window's settings.json was changed by hand and dsize can't read it (terminal reset makes a new one)"
+    except OSError as ex:
+        return "can't write the window's settings (%s)" % (ex.strerror or ex)
+
+
+def native_arch():
+    """'ARM64', 'AMD64' ... of Windows itself (an x64 Python on an ARM PC is told AMD64), or ''."""
+    if not IS_WIN:
+        return ""
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        mine, host = ctypes.c_ushort(), ctypes.c_ushort()
+        if k.IsWow64Process2(ctypes.c_void_p(k.GetCurrentProcess()), ctypes.byref(mine), ctypes.byref(host)):
+            return {0x8664: "AMD64", 0xAA64: "ARM64", 0x14C: "x86"}.get(host.value, "")
+    except Exception:
+        pass
+    return platform.machine()
+
+
+def term_fail_key():
+    return "%s/%s" % (VERSION, sys.getwindowsversion().build if IS_WIN else 0)
+
+
+def own_check(no_wt=False):
+    """(go, reason, exe) - whether this start should move to dsize's own window, and in words why (not)."""
+    if not IS_WIN:
+        return False, "not Windows", None
+    if no_wt:
+        return False, "started with --no-wt (or already moved once)", None
+    if os.environ.get("DSIZE_CLICK") != "1":
+        return False, "not a double-click start (typed in an open window, or not through dsize.cmd)", None
+    st = load_settings()
+    if term_mode(st) != "own":
+        return False, "the 'terminal %s' setting" % term_mode(st), None
+    if os.environ.get("WT_SESSION"):
+        return False, "typed in an open Windows Terminal (WT_SESSION is set)", None
+    n = console_processes()
+    if not 0 < n <= 2:              # only cmd.exe + python.exe: a console made just for this double-click
+        return False, ("this console window is shared by %d programs (started from another window)" % n if n else
+                       "Windows did not say which programs share this console window"), None
+    ok, reason, exe = own_usable(st)
+    return ok, reason, exe
+
+
+def own_usable(st=None):
+    """(ok, reason, exe): can the bundled terminal run on this PC?"""
+    exe = term_exe()
+    if not exe:
+        return False, "no 'terminal' folder next to dsize.py", None
+    build = sys.getwindowsversion().build
+    if build < TERM_MIN_BUILD:
+        return False, "it needs Windows 10 version 2004 (build %d) or newer; this is build %d" % (TERM_MIN_BUILD, build), None
+    if native_arch() == "ARM64":
+        return False, "the bundled copy is for x64 PCs; this is an ARM64 PC", None
+    fail = (load_settings() if st is None else st).get("terminal_fail")
+    if isinstance(fail, dict) and fail.get("key") == term_fail_key() and fail.get("n", 0) >= 2:
+        return False, "it did not start twice (%s); terminal own tries again" % fail.get("why", ""), None
+    return True, "dsize's own window", exe
+
+
+def _term_signal(ident, kind):
+    return os.path.join(data_dir(), "term-%s.%s" % (ident, kind))
+
+
+def own_arrived(ident):
+    """In the new window: tell the start that opened it that dsize runs here. False when that start gave up waiting
+    and opened dsize somewhere else (then this one closes, so there are never two). A renamed file decides which."""
+    OWN_TERM["on"] = True
+    if not re.match(r"^[0-9a-f]{16}$", ident or ""):
+        return True                                 # a new tab (+): nobody is waiting
+    try:
+        os.rename(_term_signal(ident, "wait"), _term_signal(ident, "ok"))
+    except OSError:
+        return not os.path.exists(_term_signal(ident, "gone"))       # a duplicated tab reuses an old number
+    return True
+
+
+def own_cells(size, area=None):
+    """(columns, rows) for a new window: 124 x 36, less where the screen (its work area, in 96-dpi pixels) is
+    smaller, so the window never opens partly off the screen."""
+    if area is None:
+        try:
+            import ctypes
+            r = (ctypes.c_long * 4)()
+            if not ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, r, 0):       # SPI_GETWORKAREA
+                return 110, 30
+            area = r[2] - r[0], r[3] - r[1]
+        except Exception:
+            return 110, 30
+    cw, ch = 9.4 * size / 12.0, 19.0 * size / 12.0              # one Cascadia Mono cell at 12 pt is 9.4 x 19
+    return max(60, min(124, int((area[0] - 60) / cw))), max(15, min(36, int((area[1] - 70) / ch)))
+
+
+def start_own(exe, argv, cwd=None, wait=None):
+    """Open dsize in its own window and wait until it reports from there. '' when it did, else why not."""
+    import subprocess
+    for old in glob.glob(_term_signal("*", "*")):               # left by an interrupted start
+        try:
+            if time.time() - os.path.getmtime(old) > 86400:
+                os.remove(old)
+        except OSError:
+            pass
+    ident = os.urandom(8).hex()
+    term_apply()                                    # not writable (USB stick locked, ...): opens with what is there
+    title = TERM_TITLE + (" (Administrator)" if is_elevated() else "")
+    inner = [sys.executable] + (["-I"] if sys.flags.isolated else []) + [os.path.abspath(__file__)] + list(argv) + \
+        ["--no-wt", "--own-term", ident]
+    line = subprocess.list2cmdline([exe, "-w", "new", "--size", "%d,%d" % own_cells(term_size()), "new-tab", "-p", TERM_PROFILE, "--title", title,
+                                    "-d", cwd or os.getcwd()]) + " " + \
+        subprocess.list2cmdline(inner).replace(";", "\\;")
+    try:
+        with open(_term_signal(ident, "wait"), "w"):
+            pass
+        proc = subprocess.Popen(line, close_fds=True)
+    except OSError as ex:
+        try:
+            os.remove(_term_signal(ident, "wait"))
+        except OSError:
+            pass
+        return "start: %s" % ex
+    end = time.monotonic() + (TERM_WAIT if wait is None else wait)
+    ended = None
+    while time.monotonic() < end:
+        if os.path.exists(_term_signal(ident, "ok")):
+            try:
+                os.remove(_term_signal(ident, "ok"))
+            except OSError:
+                pass
+            return ""
+        if ended is None and proc.poll() is not None:
+            ended = proc.returncode              # 0 can mean: handed over to a dsize window that is already open
+            end = min(end, time.monotonic() + (5 if ended == 0 else 0.5))
+        time.sleep(0.05)
+    try:
+        os.rename(_term_signal(ident, "wait"), _term_signal(ident, "gone"))
+    except OSError:
+        return ""                                # it arrived in this very moment
+    if proc.poll() is None:
+        proc.terminate()                         # only the window this start opened, still without a dsize in it
+    return ("it closed again (code %d)" % ended) if ended is not None else \
+        "no answer within %d seconds" % (TERM_WAIT if wait is None else wait)
+
+
+def own_window():
+    """Handle of the terminal window this dsize runs in (its own window only), or None."""
+    if not (IS_WIN and OWN_TERM["on"]):
+        return None
+    try:
+        import ctypes
+        u, k = ctypes.windll.user32, ctypes.windll.kernel32
+        k.GetConsoleWindow.restype = u.GetAncestor.restype = ctypes.c_void_p
+        h = u.GetAncestor(ctypes.c_void_p(k.GetConsoleWindow()), 3)          # GA_ROOTOWNER
+        buf = ctypes.create_unicode_buffer(64)
+        u.GetClassNameW(ctypes.c_void_p(h), buf, 64)
+        return h if buf.value == TERM_WINDOW_CLASS else None
+    except Exception:
+        return None
+
+
+def own_icon():
+    """Dee as the window's title bar and taskbar icon while dsize runs. Microsoft's signed files stay unchanged."""
+    h = own_window()
+    p = os.path.join(term_dir(), "settings", "dee.ico")
+    if not h or not os.path.isfile(p):
+        return False
+    try:
+        import atexit
+        import ctypes
+        u = ctypes.windll.user32
+        u.LoadImageW.restype = ctypes.c_void_p
+        u.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p] + [ctypes.c_uint] + [ctypes.c_int] * 2 + [ctypes.c_uint]
+        send = u.SendMessageTimeoutW
+        send.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_uint,
+                         ctypes.c_uint, ctypes.c_void_p]
+
+        def put(which, icon):                       # WM_SETICON; returns the icon that was there
+            old = ctypes.c_size_t()
+            send(h, 0x0080, which, icon, 2, 1000, ctypes.byref(old))
+            return old.value
+        for which, metric in ((0, 49), (1, 11)):     # small (SM_CXSMICON), big (SM_CXICON)
+            n = u.GetSystemMetrics(metric)
+            icon = u.LoadImageW(None, p, 1, n, n, 0x10)      # IMAGE_ICON, LR_LOADFROMFILE
+            if icon:
+                atexit.register(put, which, put(which, icon))    # ours ends with this process: put the old one back
+        return True
+    except Exception:
+        return False
+
+
 def open_in_terminal(argv, no_wt=False):
     """1.10.3: a double-clicked dsize.cmd / dsize-admin.cmd opens dsize in Windows Terminal (round eyes, smooth
     colour) when it is installed. True when that window was started and this one can close. Anything else - typed
     in an open cmd/PowerShell window, already in Windows Terminal, no wt.exe, 'wt off', --no-wt - runs right here.
     1.12.7: finds wt.exe also as an app alias / App Paths entry, falls back to ShellExecute, and remembers why it
-    stayed (wt test)."""
+    stayed (wt test).
+    2.1.3: dsize's own window (the bundled terminal) comes first, then the PC's Windows Terminal, then this console."""
+    OWN_START.update(reason="", error="")
+    go, reason, exe = own_check(no_wt)
+    OWN_START["reason"] = reason
+    if go:
+        print("Opening dsize's own window ...")
+        err = start_own(exe, argv)
+        if not err:
+            if load_settings().get("terminal_fail"):
+                save_setting("terminal_fail", None)
+            return True
+        OWN_START["error"] = err
+        old = load_settings().get("terminal_fail")
+        n = old.get("n", 0) if isinstance(old, dict) and old.get("key") == term_fail_key() else 0
+        save_setting("terminal_fail", {"key": term_fail_key(), "n": n + 1, "why": err})
+        print("dsize's own window did not start (%s). Using this PC's terminal." % err)
     go, reason, wt = wt_check(no_wt)
     WT_START.update(tried=go, reason=reason, error="")
     if not go:
@@ -2304,6 +2656,8 @@ class Console:
         except Exception:
             return "output is not a console window"
         if os.environ.get("WT_SESSION") or Theme._conpty():
+            if OWN_TERM["on"]:
+                return "this is dsize's own window: terminal look <name> and terminal size <n> set colours and text size"
             return "this is Windows Terminal: its own Settings (Ctrl+,) set font and colours"
         return ""
 
@@ -7694,7 +8048,8 @@ def lock_register(on=True):
 
 # 1.18.2 (Chokepoint Labs): Dee on the right-click entries so they stand out. Drawn here (no image file to ship): Dee's
 # round face with pie-chart eyes, teal for Unlock, violet for Relock. PNG images inside an .ico (Vista and later).
-DEE_ICON_COLOURS = {"unlock": ((0x2D, 0xD4, 0xBF), (0x25, 0x63, 0xEB)), "relock": ((0xC0, 0x84, 0xFC), (0x7C, 0x3A, 0xED))}
+DEE_ICON_COLOURS = {"unlock": ((0x2D, 0xD4, 0xBF), (0x25, 0x63, 0xEB)), "relock": ((0xC0, 0x84, 0xFC), (0x7C, 0x3A, 0xED)),
+                    "dsize": ((0x5E, 0xEA, 0xD4), (0x2A, 0x9D, 0xE8))}       # 2.1.3: dsize's own window
 
 
 def _png(w, h, px):
@@ -15754,9 +16109,129 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         if ok:
             print("  This window stays open. Type  quit  here when you have switched.")
 
+    def do_terminal(self, arg):
+        """terminal [own|pc|classic|look <name>|size <n>|now|test|reset]   dsize's own window (2.1.3)
+                 The portable zip brings its own terminal, so dsize looks the same on every PC. Double-click starts
+                 open there. If it can't start, dsize uses the PC's Windows Terminal, then the classic window.
+                 terminal own | pc | classic   which window double-click starts use (own is the default)
+                 terminal look <name>    deepsea, ink, plum or contrast (high contrast); changes at once
+                 terminal size <8-36>    text size; also  bigger  and  smaller.  Ctrl + and Ctrl - work for one visit
+                 terminal now            open dsize's own window on this folder (this one stays open)
+                 terminal test           what dsize found, in lines to copy into a message
+                 terminal reset          the window's settings as they came (your look and size too)"""
+        w = arg.strip().lower().split()
+        a = w[0] if w else ""
+        if a in ("own", "pc", "classic") and len(w) == 1:
+            save_setting("terminal", a)
+            save_setting("wt", None)
+            if a == "own":
+                save_setting("terminal_fail", None)
+                ok, why, _ = own_usable() if IS_WIN else (False, "not Windows", None)
+                print("  Double-click starts open dsize's own window (from the next start).")
+                if not ok:
+                    print("  %s It can't run here: %s. dsize uses the PC's terminal instead." % (T.mark("warn"), why))
+            else:
+                print("  Double-click starts use %s (from the next start)." % (
+                    "this PC's Windows Terminal when it is installed" if a == "pc" else "the classic console window"))
+        elif a in ("look", "looks"):
+            names = list(TERM_LOOKS)
+            v = {"high": "contrast", "sea": "deepsea", "deep": "deepsea"}.get(w[1], w[1]) if len(w) > 1 else ""
+            if v.isdigit() and 1 <= int(v) <= len(names):
+                v = names[int(v) - 1]
+            if v not in TERM_LOOKS:
+                if v:
+                    print("There is no look called %s." % v)
+                now = term_look()
+                for i, n in enumerate(names, 1):
+                    print("  %d  %-9s %s%s" % (i, n, TERM_LOOKS[n]["about"], "   (now)" if n == now else ""))
+                print(T.hint("Use:  terminal look <name or number>"))
+                return
+            save_setting("terminal_look", v)
+            self._terminal_apply("Look: %s (%s)." % (v, TERM_LOOKS[v]["about"]))
+        elif a in ("size", "bigger", "smaller"):
+            now = term_size()
+            n = now + 2 if a == "bigger" else now - 2 if a == "smaller" else \
+                int(w[1]) if len(w) > 1 and w[1].isdigit() else None
+            if n is None or not 8 <= n <= 36:
+                print(T.hint("Text size is %d.  Use:  terminal size <8 to 36>   terminal bigger   terminal smaller" % now))
+                return
+            save_setting("terminal_size", n)
+            self._terminal_apply("Text size: %d." % n)
+        elif a == "now":
+            here = self.cur.path() if getattr(self, "cur", None) is not None else os.getcwd()
+            ok, why, exe = own_usable({}) if IS_WIN else (False, "it is a Windows program", None)
+            err = start_own(exe, [here]) if ok else why
+            if err:
+                print("  %s dsize's own window did not start: %s" % (T.mark("warn"), err))
+            else:
+                print("  %s dsize's own window is open on %s. This window stays open." % (T.mark("done"), here))
+        elif a in ("test", "check"):
+            self._terminal_test()
+        elif a == "reset":
+            save_setting("terminal_look", None)
+            save_setting("terminal_size", None)
+            if not term_exe():
+                print("Look and text size are back to the defaults. There is no bundled terminal next to this dsize.")
+                return
+            err = term_apply(reset=True)
+            print("  %s %s" % (T.mark("warn" if err else "done"), "Not reset: %s." % err if err else
+                               "dsize's own window has its original settings again."))
+        else:
+            if a:
+                print("terminal doesn't know '%s'." % arg.strip())
+            st = load_settings()
+            print("Double-click starts use: %s. This window: %s. Look: %s. Text size: %d." % (
+                {"own": "dsize's own window", "pc": "the PC's Windows Terminal",
+                 "classic": "the classic console window"}[term_mode(st)], self._this_window(), term_look(st), term_size(st)))
+            if IS_WIN and term_mode(st) == "own" and not own_usable(st)[0]:
+                print("  %s dsize's own window can't run here: %s." % (T.mark("warn"), own_usable(st)[1]))
+            print(T.hint("Use:  terminal own|pc|classic   terminal look <name>   terminal size <n>   terminal now"
+                         "   terminal test"))
+
+    @staticmethod
+    def _this_window():
+        return "dsize's own window" if OWN_TERM["on"] else "Windows Terminal" if T.wt else \
+            "classic console" if IS_WIN else "terminal"
+
+    def _terminal_apply(self, done):
+        if not term_exe():
+            print("  %s Saved, but there is no bundled terminal next to this dsize." % done)
+            return
+        err = term_apply()
+        if err:
+            print("  %s Saved, but not shown yet: %s." % (T.mark("warn"), err))
+        elif OWN_TERM["on"]:
+            print("  %s %s" % (T.mark("done"), done))
+        else:
+            print("  %s %s You see it in dsize's own window (terminal now opens it)." % (T.mark("done"), done))
+
+    def _terminal_test(self):
+        yn = lambda b: "yes" if b else "no"
+        st = load_settings()
+        ok, why, _ = own_usable(st) if IS_WIN else (False, "not Windows", None)
+        rows = [("dsize", "%s, Python %s" % (VERSION, platform.python_version())),
+                ("Windows", platform.version() if IS_WIN else platform.system()),
+                ("own terminal", term_exe() or "not found in %s" % term_dir()),
+                ("can run here", "yes" if ok else "no: %s" % why),
+                ("setting", "%s, look %s, size %d" % (term_mode(st), term_look(st), term_size(st))),
+                ("this window", self._this_window()),
+                ("window found", yn(own_window()) if OWN_TERM["on"] else "-"),
+                ("Administrator", yn(is_elevated())),
+                ("screen reader", yn(T.reader))]
+        fail = st.get("terminal_fail")
+        if isinstance(fail, dict):
+            rows.append(("last failure", "%s (%s times)" % (fail.get("why", ""), fail.get("n", "?"))))
+        if OWN_START.get("reason") and not OWN_TERM["on"]:
+            rows.append(("this start", OWN_START["reason"]))
+        print("dsize's own window check  (copy these lines into a message if it doesn't open)")
+        for k, v in rows:
+            print("  %-14s %s" % (k, v))
+        print(T.hint("  wt test  checks this PC's own Windows Terminal the same way"))
+
     def do_wt(self, arg):
-        """wt [on|off|test|now]   double-click starts (dsize.cmd, dsize-admin.cmd) open in Windows Terminal when it
-                 is installed (on), or stay in the classic console window (off). Remembered for next time.
+        """wt [on|off|test|now]   the PC's own Windows Terminal for double-click starts (dsize.cmd, dsize-admin.cmd):
+                 on = there instead of dsize's own window, off = the classic console window. Remembered.
+                 dsize's own window is the default since 2.1.3:  help terminal
                  wt test  shows what dsize found (wt.exe, this start, the setting) and why a double-click stays.
                  wt now   opens dsize on this folder in a new Windows Terminal window (this one stays open)."""
         a = arg.strip().lower()
@@ -15769,13 +16244,15 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         elif a in ("off", "no", "0"):
             want = False
         else:
-            now = load_settings().get("wt", True)
+            now = term_mode() != "classic"
             print(T.hint("Windows Terminal for double-click starts: %s. This window: %s.  Use:  wt on   wt off   wt test"
                   % ("on" if now else "off", "Windows Terminal" if T.wt else "classic console" if IS_WIN else "terminal")))
             return
         save_setting("wt", want)
+        save_setting("terminal", "pc" if want else "classic")
         if want:
-            print("  Double-click starts open in Windows Terminal when it is installed (from the next start).")
+            print("  Double-click starts open in this PC's Windows Terminal when it is installed (from the next start)."
+                  "\n  terminal own  goes back to dsize's own window.")
         else:
             print("  Double-click starts stay in the classic console window (from the next start).")
 
@@ -16024,7 +16501,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
 
     # --- 1.12.5: limit for every list (Chokepoint Labs) ---
     LIMIT_REFUSE = ("delete", "perma", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
-                    "quit", "exit", "admin", "anim", "glyphs", "zebra", "apps", "plain", "wt", "threads", "bench", "theme", "console",
+                    "quit", "exit", "admin", "anim", "glyphs", "zebra", "apps", "plain", "wt", "terminal", "threads", "bench", "theme", "console",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
                     "sort", "lookup", "whouses", "whouse", "whousing", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
                     "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames", "import",
@@ -25231,7 +25708,8 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         print("%sSettings%s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"
               % (C["b"], C["x"]))
         print("          zebra [on|light|off] (faint shade behind every second row of a numbered list) | apps (helper apps)")
-        print("          wt [on|off|test|now] (double-click opens Windows Terminal) | admin (reopen as Administrator)")
+        print("          terminal [own|pc|classic|look <name>|size <n>|now|test|reset] (dsize's own window: colours, text size)")
+        print("          wt [on|off|test|now] (the PC's own Windows Terminal instead) | admin (reopen as Administrator)")
         print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
         print("          version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
@@ -26087,7 +26565,8 @@ def main():
     look.add_argument("--tab", dest="tab", action="store_true", default=None, help="turn Tab completion on")
     look.add_argument("--no-tab", dest="tab", action="store_false", help="turn Tab completion off")
     look.add_argument("--no-wt", action="store_true",
-                      help="double-click starts stay in this window instead of Windows Terminal (inside: wt off)")
+                      help="double-click starts stay in this window instead of dsize's own (inside: terminal classic)")
+    ap.add_argument("--own-term", metavar="ID", help=argparse.SUPPRESS)      # 2.1.3: set by dsize's own window
     look.add_argument("--console", choices=tuple(CONSOLE_PRESETS) + ("off",),
                       help="classic cmd window only: font/colour preset while dsize runs (inside: console)")
     ap.add_argument("--from-admin", action="store_true", help=argparse.SUPPRESS)   # started by the admin command
@@ -26103,7 +26582,11 @@ def main():
     # DSIZE_OPTIONS keeps look-and-feel flags for double-click starts, e.g.  setx DSIZE_OPTIONS "--plain"
     extra = os.environ.get("DSIZE_OPTIONS", "").split()
     a = ap.parse_args(extra + sys.argv[1:])
-    if open_in_terminal(sys.argv[1:], a.no_wt):
+    if a.own_term is not None:                     # 2.1.3: we are in dsize's own window (or a new tab in it)
+        if not own_arrived(a.own_term):
+            return
+        own_icon()
+    elif open_in_terminal(sys.argv[1:], a.no_wt):
         return
     saved = load_settings()
     start_console(a.console or saved.get("console"))   # 1.12.7: classic window only, put back on quit        # anim / glyphs / plain chosen inside dsize earlier; flags on the command line win

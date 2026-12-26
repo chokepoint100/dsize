@@ -113,7 +113,7 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 
 **Settings**
 
-`anim on|off`, `plain on|off`, `glyphs unicode|ascii|auto`, `colours`, `zebra on|light|off` (faint shading on every other row), `apps` (optional helper apps such as 7-Zip), `wt on|off` (open in Windows Terminal), `console` (classic window presets), `admin`, `welcome`, `version`, `quit` (asks first; `quit y` doesn't). dsize remembers these between runs.
+`anim on|off`, `plain on|off`, `glyphs unicode|ascii|auto`, `colours`, `zebra on|light|off` (faint shading on every other row), `apps` (optional helper apps such as 7-Zip), `terminal` (dsize's own window: `terminal look <name>`, `terminal size <n>`, `terminal own|pc|classic`), `wt on|off` (the PC's own Windows Terminal instead), `console` (classic window presets), `admin`, `welcome`, `version`, `quit` (asks first; `quit y` doesn't). dsize remembers these between runs.
 
 **Labs (experimental, opt-in)**
 
@@ -141,10 +141,13 @@ dsize has one teal-to-blue theme and Dee, a small robot vacuum that cleans the p
 
 | Situation | What you get |
 |---|---|
+| dsize's own window (portable zip, 64-bit Windows 10 2004 or newer) | 24-bit colour, Unicode Dee, start-up animation, dsize's own header, icon and four looks |
 | Windows Terminal | 24-bit colour, Unicode Dee, start-up animation |
 | Classic console whose font has Dee's eyes | 256 colours, Unicode Dee |
 | Classic console with Consolas, Lucida Console or a raster font | 256 colours, ASCII Dee `(o_o)` |
 | Piped, `NO_COLOR`, or `--plain` | plain text, no colour, no motion |
+
+**dsize's own window.** The portable zip brings its own copy of Microsoft's open-source [Windows Terminal](https://github.com/microsoft/terminal) (MIT License, unchanged, in portable mode), set up only for dsize. Double-click `dsize.cmd` and dsize opens there, with the same look on every PC. It doesn't install anything and doesn't touch the PC's own terminal or its settings. If it can't start, dsize opens in the PC's Windows Terminal, or else in the classic console. Typed in a window that is already open, dsize stays in that window.
 
 With a screen reader, `plain on` gives plain text with words instead of faces, and `anim off` stops every moving line.
 
