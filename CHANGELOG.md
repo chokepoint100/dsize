@@ -23,10 +23,11 @@ dsize now brings its own window. Until now it opened in whatever terminal the PC
 - The portable zip grows from 10 MB to about 21 MB. `tools/build_portable.py --no-terminal` builds the small one.
 
 ### Fixed
+- **Dee always starts with the full look in dsize's own window.** An ASCII look saved earlier (`glyphs ascii`, for an older console) was used there too. dsize now remembers the look separately for its own window, and `anim on` says so when Dee has the ASCII look.
 - **The double-click check in the launchers.** On the Windows Server 2025 test machine `dsize.cmd` never noticed a double-click, so dsize stayed in the window it started in. The launcher searched for "/c" in a way that also removed it from the text it compared with. All four launchers now check a copy.
 
 ### Tested
-- 10 new tests (437 in all): colour contrast on every look, the settings file, keeping what was set in the terminal's own Settings, which PCs can run it, the hand-off, a window that comes too late, the fallback, small screens.
+- 11 new tests (438 in all): colour contrast on every look, the settings file, keeping what was set in the terminal's own Settings, which PCs can run it, the hand-off, a window that comes too late, the fallback, small screens.
 - On a real Windows desktop (Windows Server 2025, on GitHub's test machine), with every change from now on: `tools/smoke_window.ps1` starts `dsize.cmd` like a double-click, reads the window's text through UI Automation (what screen readers use), switches through all four looks, quits, then breaks the bundled copy and checks that dsize still opens. Screenshots are kept with the run.
 - Not tested yet: Windows 10, and listening with NVDA or Narrator. Windows retest: windows-retest-2.1.3.md.
 

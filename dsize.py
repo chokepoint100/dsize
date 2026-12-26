@@ -1730,7 +1730,7 @@ def data_dir():
 SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
                  "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu", "welcomed",
                  "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys", "zebra",
-                 "terminal", "terminal_look", "terminal_size", "terminal_fail")
+                 "terminal", "terminal_look", "terminal_size", "terminal_fail", "terminal_glyphs")
 # 2.1: Labs (opt-in) and Darkroom; 2.1.3: dsize's own window; the rest is chosen with the command of that name
 
 
@@ -1972,6 +1972,16 @@ TERM_ANSI = (("black", "#1E293B"), ("red", "#F87171"), ("green", "#4ADE80"), ("y
              ("brightYellow", "#FDE047"), ("brightBlue", "#93C5FD"), ("brightPurple", "#C084FC"),
              ("brightCyan", "#67E8F9"), ("brightWhite", "#FFFFFF"))
 OWN_TERM = {"on": False}                 # this dsize runs in its own window (--own-term)
+
+
+def glyph_key():
+    """Dee's look is remembered separately for dsize's own window, which can always draw the round eyes: an ASCII
+    look chosen for an older console must not follow the user into it."""
+    return "terminal_glyphs" if OWN_TERM["on"] else "glyphs"
+
+
+def glyph_choice(st=None):
+    return (load_settings() if st is None else st).get(glyph_key())
 
 
 def term_mode(st=None):
@@ -16012,6 +16022,9 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
             return
         if got:
             print("  %s Animation on: Dee moves during scans and searches." % T.face("idle"))
+            if not T.unicode:
+                print(T.hint("  Dee has the simple ASCII look here (%s).  glyphs unicode  brings the round eyes back."
+                             % T.why.get("glyphs", "")))
         else:
             print("  Animation off: progress is one plain line, results still show Dee's verdict.")
 
@@ -16061,7 +16074,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
             print("Plain mode is on. Type  plain off  first.")
             return
         if a == "auto":
-            save_setting("glyphs", None)
+            save_setting(glyph_key(), None)
             T.setup(glyphs=None, anim=T.animate, tab=T.tab, splash=False, stream=getattr(T, "stream", None))
             self.set_prompt()
             print("  %s Automatic: %s look (%s)." % (T.face("done"), "Unicode" if T.unicode else "ASCII",
@@ -16069,7 +16082,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
             return
         T.unicode = a == "unicode"
         T.why["glyphs"] = "glyphs %s" % a
-        save_setting("glyphs", a)
+        save_setting(glyph_key(), a)
         if T.unicode and T.font and not T.font[1]:
             print("  %s Unicode look, as you asked. This window's font (%s) has no round eyes, so they may show as"
                   " boxes: Windows Terminal shows them, or type  glyphs ascii" % (T.face("done"), T.font[0]))
@@ -16088,7 +16101,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
             return
         st = load_settings()
         save_setting("plain", want)
-        T.setup(plain=want, glyphs=st.get("glyphs"), anim=st.get("anim"), tab=T.tab, splash=False,
+        T.setup(plain=want, glyphs=glyph_choice(st), anim=st.get("anim"), tab=T.tab, splash=False,
                 stream=getattr(T, "stream", None))
         self.set_prompt()
         if want:
@@ -16377,7 +16390,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
     def _retheme(self):
         """Fonts changed: decide again whether Dee's round eyes can be drawn."""
         try:
-            T.setup(plain=T.plain, glyphs=load_settings().get("glyphs"), anim=T.animate, tab=T.tab, splash=False,
+            T.setup(plain=T.plain, glyphs=glyph_choice(), anim=T.animate, tab=T.tab, splash=False,
                     stream=getattr(T, "stream", None))
         except Exception:
             pass
@@ -26593,7 +26606,7 @@ def main():
     start_console(a.console or saved.get("console"))   # 1.12.7: classic window only, put back on quit        # anim / glyphs / plain chosen inside dsize earlier; flags on the command line win
     anim = a.anim if a.anim is not None else True if a.fancy else saved.get("anim")
     T.setup(plain=a.plain or bool(saved.get("plain")),
-            glyphs=None if a.glyphs == "auto" else a.glyphs or saved.get("glyphs"),
+            glyphs=None if a.glyphs == "auto" else a.glyphs or glyph_choice(saved),
             splash=not a.no_splash, tab=a.tab, anim=anim)
     T.apply_colours(saved.get("colours"))         # 1.12.8: your own colours (colours set / load / preview)
     if a.version:

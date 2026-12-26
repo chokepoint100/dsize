@@ -2377,6 +2377,19 @@ class TestOwnTerminal213(Base):
         self.assertIn(dsize.TERM_PROFILE, seen[0])
         self.assertEqual([f for f in os.listdir(dsize.data_dir()) if f.startswith("term-")], [])
 
+    def test_ascii_look_of_an_old_console_stays_there(self):
+        dsize.save_setting("glyphs", "ascii")
+        self.assertEqual(dsize.glyph_choice(), "ascii")
+        dsize.OWN_TERM["on"] = True
+        self.assertIsNone(dsize.glyph_choice())                  # own window: round eyes unless chosen here
+        self.addCleanup(dsize.T.setup, stream=io.StringIO())
+        self.run_cmd(self.browser(), "glyphs ascii")
+        self.assertEqual(dsize.glyph_choice(), "ascii")
+        self.run_cmd(self.browser(), "glyphs unicode")
+        self.assertEqual(dsize.glyph_choice(), "unicode")
+        dsize.OWN_TERM["on"] = False
+        self.assertEqual(dsize.glyph_choice(), "ascii")
+
     def test_window_fits_the_screen(self):
         self.assertEqual(dsize.own_cells(12, (1920, 1040)), (124, 36))
         for area in ((1024, 720), (1093, 574), (1280, 680)):
