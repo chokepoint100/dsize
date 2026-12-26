@@ -4,6 +4,20 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.1.4] - 2026-12-26
+
+The Windows retest of 2.1.3 was all OK, screen reader included. This release takes in its two notes, both about Dee.
+
+### Changed
+- **A new icon for dsize's own window**: two overlapping circles, Dee in front of a gold disk platter with a grey slice for free space. At the smallest sizes Dee gets simple dots for eyes, so the face stays clear. The right-click entries (Unlock, Relock) keep their icons.
+
+### Fixed
+- **Dee always starts with the full look in dsize's own window.** An ASCII look saved earlier (`glyphs ascii`, for an older console) was used there too. dsize now remembers the look separately for its own window, and `anim on` says so when Dee has the ASCII look.
+
+### Tested
+- 439 tests, 1 new (the icon at every size). The right-click icons are byte for byte the same as before.
+- Windows retest: windows-retest-2.1.4.md.
+
 ## [2.1.3] - 2026-12-26
 
 dsize now brings its own window. Until now it opened in whatever terminal the PC had, so it looked different on every PC.
@@ -23,7 +37,6 @@ dsize now brings its own window. Until now it opened in whatever terminal the PC
 - The portable zip grows from 10 MB to about 21 MB. `tools/build_portable.py --no-terminal` builds the small one.
 
 ### Fixed
-- **Dee always starts with the full look in dsize's own window.** An ASCII look saved earlier (`glyphs ascii`, for an older console) was used there too. dsize now remembers the look separately for its own window, and `anim on` says so when Dee has the ASCII look.
 - **The double-click check in the launchers.** On the Windows Server 2025 test machine `dsize.cmd` never noticed a double-click, so dsize stayed in the window it started in. The launcher searched for "/c" in a way that also removed it from the text it compared with. All four launchers now check a copy.
 
 ### Tested

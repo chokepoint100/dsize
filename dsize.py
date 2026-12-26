@@ -24,6 +24,7 @@ import hashlib
 import heapq
 import io
 import json
+import math
 import os
 import pickle
 import platform
@@ -38,7 +39,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.1.3"
+VERSION = "2.1.4"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -8058,8 +8059,10 @@ def lock_register(on=True):
 
 # 1.18.2 (Chokepoint Labs): Dee on the right-click entries so they stand out. Drawn here (no image file to ship): Dee's
 # round face with pie-chart eyes, teal for Unlock, violet for Relock. PNG images inside an .ico (Vista and later).
-DEE_ICON_COLOURS = {"unlock": ((0x2D, 0xD4, 0xBF), (0x25, 0x63, 0xEB)), "relock": ((0xC0, 0x84, 0xFC), (0x7C, 0x3A, 0xED)),
-                    "dsize": ((0x5E, 0xEA, 0xD4), (0x2A, 0x9D, 0xE8))}       # 2.1.3: dsize's own window
+DEE_ICON_COLOURS = {"unlock": ((0x2D, 0xD4, 0xBF), (0x25, 0x63, 0xEB)), "relock": ((0xC0, 0x84, 0xFC), (0x7C, 0x3A, 0xED))}
+# 2.1.4: the icon of dsize's own window: Dee in front of a disk platter, two overlapping circles (centre x, y, radius).
+DUO_DEE, DUO_DISC, DUO_GAP = (0.37, 0.60, 0.36), (0.70, 0.33, 0.29), 0.035
+ICON_INK, ICON_WHITE = (0x0F, 0x17, 0x2A), (255, 255, 255)
 
 
 def _png(w, h, px):
@@ -8073,12 +8076,77 @@ def _png(w, h, px):
             chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
-def _dee_pixels(size, variant):
-    import math
+def _shade(top, bot, f):
+    f = min(1.0, max(0.0, f))
+    return tuple(top[i] + (bot[i] - top[i]) * f for i in range(3))
+
+
+def _duo_dee(x, y, small):
+    """Dee's colour at x, y (-1..1 from the middle of the face). small: dots for eyes, pies would blur."""
+    col = _shade((0x5E, 0xEA, 0xD4), (0x2A, 0x9D, 0xE8), (y + 1) / 2)
+    for ex in (-0.40, 0.40):
+        dx, dy = x - ex, y + 0.12
+        d = math.hypot(dx, dy)
+        if small:
+            if d <= 0.27:
+                col = ICON_INK
+        elif d <= 0.30:
+            col = ICON_WHITE
+            if d <= 0.21 and math.atan2(dx, -dy) % (2 * math.pi) <= 1.5 * math.pi:        # pie eye, 3/4 full
+                col = ICON_INK
+    if y > 0.36 and 0.36 <= math.hypot(x, y - 0.16) <= (0.52 if small else 0.48):         # the smile
+        col = ICON_INK
+    return col
+
+
+def _duo_disc(x, y, size):
+    """The platter's colour at x, y (-1..1): a hub, two tracks, gold for used space and grey for free."""
+    d = math.hypot(x, y)
+    if d < 0.13 and size >= 24:
+        return ICON_INK
+    if d < 0.34:
+        return (0xF1, 0xF5, 0xF9)
+    if math.atan2(x, -y) % (2 * math.pi) < 1.25 * math.pi:
+        col = _shade((0xFD, 0xE0, 0x47), (0xF5, 0x9E, 0x0B), (y + 1) / 2)
+    else:
+        col = _shade((0x94, 0xA3, 0xB8), (0x64, 0x74, 0x8B), (y + 1) / 2)
+    if size >= 32 and min(abs(d - 0.62), abs(d - 0.82)) < 0.018:
+        col = _shade(col, ICON_WHITE, 0.35)
+    return col
+
+
+def _duo_colour(u, v, size):
+    """Colour of the window icon at u, v (0..1), None = see-through (also in the thin gap around Dee)."""
+    cx, cy, r = DUO_DEE
+    d = math.hypot(u - cx, v - cy)
+    if d <= r:
+        return _duo_dee((u - cx) / r, (v - cy) / r, size < 24)
+    cx, cy, r = DUO_DISC
+    if d >= DUO_DEE[2] + DUO_GAP and math.hypot(u - cx, v - cy) <= r:
+        return _duo_disc((u - cx) / r, (v - cy) / r, size)
+    return None
+
+
+def _dee_colour(u, v, variant):
+    """Colour of Dee's round face alone (the right-click entries) at u, v (0..1), None = see-through."""
+    if (u - 0.5) ** 2 / 0.47 ** 2 + (v - 0.52) ** 2 / 0.42 ** 2 > 1:
+        return None
     top, bot = DEE_ICON_COLOURS.get(variant, DEE_ICON_COLOURS["unlock"])
+    col = tuple(int(c) for c in _shade(top, bot, (v - 0.1) / 0.85))
+    for ex, ey in ((0.34, 0.46), (0.66, 0.46)):
+        d = math.hypot(u - ex, v - ey)
+        if d <= 0.13:
+            col = ICON_WHITE
+            if d <= 0.09 and math.atan2(u - ex, -(v - ey)) % (2 * math.pi) <= 1.5 * math.pi:   # pie eye, 3/4 full
+                col = ICON_INK
+    if 0.17 <= math.hypot(u - 0.5, v - 0.6) <= 0.22 and v > 0.66 and abs(u - 0.5) < 0.16:      # the smile
+        col = ICON_INK
+    return col
+
+
+def _dee_pixels(size, variant):
     out = bytearray()
     ss = 4                                       # 4 x 4 samples per pixel (smooth edges)
-    eyes = ((0.34, 0.46), (0.66, 0.46))
     for y in range(size):
         for x in range(size):
             acc = [0.0, 0.0, 0.0, 0.0]
@@ -8086,20 +8154,7 @@ def _dee_pixels(size, variant):
                 for sx in range(ss):
                     u = (x + (sx + 0.5) / ss) / size
                     v = (y + (sy + 0.5) / ss) / size
-                    col = None
-                    if (u - 0.5) ** 2 / 0.47 ** 2 + (v - 0.52) ** 2 / 0.42 ** 2 <= 1:       # the round body
-                        f = min(1.0, max(0.0, (v - 0.1) / 0.85))
-                        col = tuple(int(top[i] + (bot[i] - top[i]) * f) for i in range(3))
-                        for ex, ey in eyes:
-                            d = math.hypot(u - ex, v - ey)
-                            if d <= 0.13:
-                                col = (255, 255, 255)
-                                ang = (math.atan2(u - ex, -(v - ey)) + 2 * math.pi) % (2 * math.pi)
-                                if d <= 0.09 and ang <= 1.5 * math.pi:                       # pie eye, 3/4 full
-                                    col = (0x0F, 0x17, 0x2A)
-                        d = math.hypot(u - 0.5, v - 0.6)                                       # the smile
-                        if 0.17 <= d <= 0.22 and v > 0.66 and abs(u - 0.5) < 0.16:
-                            col = (0x0F, 0x17, 0x2A)
+                    col = _duo_colour(u, v, size) if variant == "dsize" else _dee_colour(u, v, variant)
                     if col:
                         acc[0] += col[0]
                         acc[1] += col[1]

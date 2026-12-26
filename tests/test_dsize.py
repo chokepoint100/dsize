@@ -5734,6 +5734,20 @@ class TestFeedback1182(Base):
         self.assertEqual(dsize.LOCK_VERBS["unlock"][1], "Unlock with DSIZE")
         self.assertEqual(dsize.LOCK_VERBS["relock"][1], "Relock with DSIZE")
 
+    def test_window_icon(self):
+        clear = lambda px, s, x, y: px[(y * s + x) * 4 + 3] == 0
+        for s in (16, 24, 48):
+            px = dsize._dee_pixels(s, "dsize")
+            self.assertEqual(len(px), s * s * 4)
+            self.assertTrue(clear(px, s, 0, 0))                          # see-through corners
+            self.assertTrue(clear(px, s, s - 1, s - 1))
+        px = dsize._dee_pixels(48, "dsize")
+        r, g, b = px[(43 * 48 + 17) * 4:][:3]                            # Dee's chin: blue
+        self.assertGreater(b, r)
+        r, g, b = px[(15 * 48 + 45) * 4:][:3]                            # the platter's right edge: gold
+        self.assertGreater(r, b)
+        self.assertNotEqual(px, dsize._dee_pixels(48, "unlock"))
+
     def test_code_on_title_line(self):
         t = dsize.T
         saved = (t.color, t.vt, t.reader)

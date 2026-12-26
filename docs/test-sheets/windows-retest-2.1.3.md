@@ -9,7 +9,6 @@ Mark OK or X, and for X note what you saw. If the window doesn't open, type `ter
 - [ ] Dee's face is on the tab, in the window's top corner and on the taskbar button.
 - [ ] `version` says dsize 2.1.3. `terminal test` says "this window: dsize's own window" and "window found: yes".
 - [ ] Scan a drive as usual: the start-up animation, Dee's round eyes, the bars and the row shading all look right.
-- [ ] Dee has round eyes `(◕‿◕)` from the first start, also if you once chose `glyphs ascii` in another window.
 
 ## 2. Looks and text size
 - [ ] `terminal look` lists four looks. Try `terminal look ink`, `terminal look plum`, `terminal look contrast`, `terminal look deepsea`: the header and page change at once, and all text is easy to read. Which one do you like best as the default?
