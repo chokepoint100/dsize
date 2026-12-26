@@ -38,10 +38,13 @@ function Wait-For([string]$what, [scriptblock]$test, [int]$seconds = 40) {
     Write-Host "text: $(Window-Text)"
     throw "FAILED: $what"
 }
-function Window-Text {
-    $w = Find-Window; if (-not $w) { return "" }
+function Find-Text {
+    $w = Find-Window; if (-not $w) { return }
     $c = New-Object Windows.Automation.PropertyCondition($uia::ClassNameProperty, "TermControl")
-    $t = $w.FindFirst($scope::Descendants, $c); if (-not $t) { return "" }
+    $w.FindFirst($scope::Descendants, $c)
+}
+function Window-Text {
+    $t = Find-Text; if (-not $t) { return "" }
     $t.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern).DocumentRange.GetText(-1)
 }
 function Shot([string]$name) {
@@ -51,7 +54,7 @@ function Shot([string]$name) {
     $bmp.Save((Join-Path (Resolve-Path $Shots) "$name.png"))
 }
 function Type-Line([string]$text) {
-    (Find-Window).SetFocus(); Start-Sleep -Milliseconds 300
+    (Find-Text).SetFocus(); Start-Sleep -Milliseconds 300
     [Windows.Forms.SendKeys]::SendWait($text + "{ENTER}"); Start-Sleep -Milliseconds 1500
 }
 function Start-Dsize { Start-Process cmd.exe -ArgumentList "/c", "`"`"$App\dsize.cmd`" `"$demo`"`"" -WorkingDirectory $env:TEMP -PassThru }
