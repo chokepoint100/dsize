@@ -27,7 +27,11 @@ function Find-Window {
 function Wait-For([string]$what, [scriptblock]$test, [int]$seconds = 40) {
     $end = (Get-Date).AddSeconds($seconds)
     while ((Get-Date) -lt $end) { $r = & $test; if ($r) { Write-Host "OK   $what"; return $r }; Start-Sleep -Milliseconds 300 }
+    [Windows.Forms.SendKeys]::SendWait("terminal test{ENTER}")      # if dsize is up elsewhere, it says why
+    Start-Sleep 2
     Shot "failed"
+    Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='cmd.exe' or Name='WindowsTerminal.exe'" |
+        ForEach-Object { Write-Host "$($_.ProcessId) < $($_.ParentProcessId)  $($_.CommandLine)" }
     Get-ChildItem $data -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.Name }
     if (Test-Path "$data\settings.json") { Write-Host (Get-Content "$data\settings.json" -Raw) }
     Get-Process | Where-Object MainWindowTitle | ForEach-Object { Write-Host "window: $($_.Name) - $($_.MainWindowTitle)" }
