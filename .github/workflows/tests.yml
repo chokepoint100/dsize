@@ -29,7 +29,7 @@ jobs:
         run: python dsize.py --version
 
   portable:
-    needs: test
+    # TEMP needs: test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

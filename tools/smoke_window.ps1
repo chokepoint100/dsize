@@ -6,6 +6,8 @@ param([Parameter(Mandatory)][string]$App, [string]$Shots = "shots")
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
 $App = (Resolve-Path $App).Path
+# a double-click comes from Explorer, but this script may itself run inside Windows Terminal
+foreach ($v in "WT_SESSION", "WT_PROFILE_ID") { if (Test-Path "env:$v") { Write-Host "clearing $v"; Remove-Item "env:$v" } }
 New-Item -ItemType Directory -Force $Shots | Out-Null
 $data = Join-Path $env:LOCALAPPDATA "dsize"
 $demo = Join-Path $env:TEMP "smoke_demo"
