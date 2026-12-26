@@ -6,7 +6,6 @@ on:
 
 jobs:
   test:
-    if: false
     strategy:
       fail-fast: false
       matrix:
@@ -30,7 +29,7 @@ jobs:
         run: python dsize.py --version
 
   portable:
-    # TEMP needs: test
+    needs: test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,23 +46,6 @@ jobs:
       - name: Open dsize's own window, change its look, break it
         shell: pwsh
         run: tools/smoke_window.ps1 -App smoke/dsize -Shots shots
-      - name: TEMP screenshots in the log
-        if: always()
-        shell: pwsh
-        run: |
-          Add-Type -AssemblyName System.Drawing
-          foreach ($f in Get-ChildItem shots/*.png) {
-            $b = [Drawing.Image]::FromFile($f.FullName)
-            $o = Join-Path $env:TEMP ($f.BaseName + ".jpg")
-            $enc = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | ? MimeType -eq "image/jpeg"
-            $q = New-Object Drawing.Imaging.EncoderParameters 1
-            $q.Param[0] = New-Object Drawing.Imaging.EncoderParameter ([Drawing.Imaging.Encoder]::Quality), 70L
-            $b.Save($o, $enc, $q)
-            $t = [Convert]::ToBase64String([IO.File]::ReadAllBytes($o))
-            Write-Host "IMG $($f.BaseName) BEGIN"
-            for ($i = 0; $i -lt $t.Length; $i += 4000) { Write-Host ("IMGD " + $t.Substring($i, [Math]::Min(4000, $t.Length - $i))) }
-            Write-Host "IMG END"
-          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
