@@ -59,7 +59,8 @@ def add_terminal(z, data):
                 z.writestr("dsize/terminal/" + rel, tz.read(name))
     z.writestr("dsize/terminal/.portable", b"")
     z.writestr("dsize/terminal/settings/settings.json", json.dumps(dsize.term_settings(), indent=4))
-    z.writestr("dsize/terminal/settings/dee.ico", dsize.dee_icon("dsize", (16, 20, 24, 32, 40, 48, 64, 128, 256)))
+    for name, variant in dsize.TERM_ICONS:
+        z.writestr("dsize/terminal/settings/" + name, dsize.dee_icon(variant, (16, 20, 24, 32, 40, 48, 64, 128, 256)))
     lic = os.path.join(ROOT, "packaging", "windows-terminal")
     for f in sorted(os.listdir(lic)):
         text = open(os.path.join(lic, f), encoding="utf-8").read().replace("\r\n", "\n")

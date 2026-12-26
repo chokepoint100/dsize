@@ -9,7 +9,7 @@ Each entry lists what changed, why, and how it was tested.
 The Windows retest of 2.1.3 was all OK, screen reader included. This release takes in its two notes, both about Dee.
 
 ### Changed
-- **A new icon for dsize's own window**: two overlapping circles side by side, Dee on the left in front of a gold disk platter with a grey slice for free space. At the smallest sizes Dee gets simple dots for eyes, so the face stays clear. The right-click entries (Unlock, Relock) keep their icons.
+- **A new icon for dsize's own window**: two overlapping circles side by side, Dee on the left in front of a gold disk platter with a grey slice for free space. On the tab, where Windows Terminal always draws icons 16 px wide, the circles overlap more, so Dee is about a quarter bigger. At the smallest sizes Dee gets simple dots for eyes, so the face stays clear. The right-click entries (Unlock, Relock) keep their icons.
 
 ### Fixed
 - **Dee always starts with the full look in dsize's own window.** An ASCII look saved earlier (`glyphs ascii`, for an older console) was used there too. dsize now remembers the look separately for its own window, and `anim on` says so when Dee has the ASCII look.

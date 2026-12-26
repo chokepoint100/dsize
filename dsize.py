@@ -2044,7 +2044,7 @@ def term_settings(look="deepsea", size=12):
         ("useAcrylicInTabRow", False), ("copyFormatting", "none"),
         ("profiles", {"defaults": {}, "list": [collections.OrderedDict((
             ("guid", TERM_PROFILE), ("name", "DSIZE"), ("tabTitle", TERM_TITLE), ("suppressApplicationTitle", True),
-            ("icon", "dee.ico"),
+            ("icon", "dee-tab.ico"),
             ("commandline", '"%s\\python\\python.exe" -I "%s\\dsize.py" --own-term tab' % (here, here)),
             ("startingDirectory", "%USERPROFILE%"), ("colorScheme", TERM_LOOKS[look]["title"]),
             ("font", {"face": "Cascadia Mono", "size": size}),
@@ -2052,6 +2052,9 @@ def term_settings(look="deepsea", size=12):
             ("cursorShape", "bar"), ("padding", "12, 8, 12, 8"), ("opacity", 100), ("useAcrylic", False),
             ("historySize", 20000), ("closeOnExit", "graceful")))]}),
         ("schemes", schemes), ("themes", themes)))
+
+
+TERM_ICONS = (("dee.ico", "dsize"), ("dee-tab.ico", "tab"))     # the window and taskbar; the tab
 
 
 def term_write(data):
@@ -2070,11 +2073,12 @@ def term_apply(st=None, reset=False):
     look, size = term_look(st), term_size(st)
     title = TERM_LOOKS[look]["title"]
     try:
-        icon = os.path.join(term_dir(), "settings", "dee.ico")
-        if not os.path.isfile(icon):
-            os.makedirs(os.path.dirname(icon), exist_ok=True)
-            with open(icon, "wb") as f:
-                f.write(dee_icon("dsize"))
+        for name, variant in TERM_ICONS:
+            icon = os.path.join(term_dir(), "settings", name)
+            if not os.path.isfile(icon):
+                os.makedirs(os.path.dirname(icon), exist_ok=True)
+                with open(icon, "wb") as f:
+                    f.write(dee_icon(variant))
         if reset or not os.path.isfile(term_settings_file()):
             term_write(term_settings(look, size))
             return ""
@@ -8061,7 +8065,8 @@ def lock_register(on=True):
 # round face with pie-chart eyes, teal for Unlock, violet for Relock. PNG images inside an .ico (Vista and later).
 DEE_ICON_COLOURS = {"unlock": ((0x2D, 0xD4, 0xBF), (0x25, 0x63, 0xEB)), "relock": ((0xC0, 0x84, 0xFC), (0x7C, 0x3A, 0xED))}
 # 2.1.4: the icon of dsize's own window: Dee in front of a disk platter, two overlapping circles side by side (centre x, y, radius).
-DUO_DEE, DUO_DISC = (0.31, 0.50, 0.30), (0.69, 0.50, 0.30)
+# A tab's icon is always 16 px wide, so there the circles overlap more: that makes both of them a quarter bigger.
+DUO_LAYOUT = {"dsize": ((0.31, 0.50, 0.30), (0.69, 0.50, 0.30)), "tab": ((0.38, 0.50, 0.38), (0.62, 0.50, 0.38))}
 ICON_INK, ICON_WHITE = (0x0F, 0x17, 0x2A), (255, 255, 255)
 
 
@@ -8115,12 +8120,13 @@ def _duo_disc(x, y, size):
     return col
 
 
-def _duo_colour(u, v, size):
-    """Colour of the window icon at u, v (0..1), None = see-through."""
-    cx, cy, r = DUO_DEE
+def _duo_colour(u, v, size, variant):
+    """Colour of the window or tab icon at u, v (0..1), None = see-through."""
+    dee, disc = DUO_LAYOUT[variant]
+    cx, cy, r = dee
     if math.hypot(u - cx, v - cy) <= r:
         return _duo_dee((u - cx) / r, (v - cy) / r, size < 24)
-    cx, cy, r = DUO_DISC
+    cx, cy, r = disc
     if math.hypot(u - cx, v - cy) <= r:
         return _duo_disc((u - cx) / r, (v - cy) / r, size)
     return None
@@ -8153,7 +8159,7 @@ def _dee_pixels(size, variant):
                 for sx in range(ss):
                     u = (x + (sx + 0.5) / ss) / size
                     v = (y + (sy + 0.5) / ss) / size
-                    col = _duo_colour(u, v, size) if variant == "dsize" else _dee_colour(u, v, variant)
+                    col = _duo_colour(u, v, size, variant) if variant in DUO_LAYOUT else _dee_colour(u, v, variant)
                     if col:
                         acc[0] += col[0]
                         acc[1] += col[1]

@@ -6,7 +6,7 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 **Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
 
 ## New in 2.1.4 (2.1.3 retest)
-- Window icon: `_dee_pixels(size, "dsize")` -> `_duo_colour` (Dee `DUO_DEE` in front of the platter `DUO_DISC`; dots for eyes under 24 px). The right-click icons use `_dee_colour`. `term_apply()` writes `dee.ico` only when it is missing.
+- Window icon: `_dee_pixels(size, "dsize")` -> `_duo_colour` (Dee in front of the platter; `DUO_LAYOUT` has the window layout and the tighter "tab" one, `TERM_ICONS` the two files; dots for eyes under 24 px). The right-click icons use `_dee_colour`. `term_apply()` writes the icon files only when they are missing.
 - The Dee look (`glyphs`) is saved per kind of window: `glyph_key()` = `terminal_glyphs` in dsize's own window, else `glyphs`.
 
 ## New in 2.1.3 (dsize's own window)

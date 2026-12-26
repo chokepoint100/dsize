@@ -5747,6 +5747,10 @@ class TestFeedback1182(Base):
         r, g, b = px[(24 * 48 + 45) * 4:][:3]                            # the platter's right edge: gold
         self.assertGreater(r, b)
         self.assertNotEqual(px, dsize._dee_pixels(48, "unlock"))
+        rows = lambda p: sum(any(p[(y * 48 + x) * 4 + 3] for x in range(48)) for y in range(48))
+        self.assertGreater(rows(dsize._dee_pixels(48, "tab")), 1.2 * rows(px))      # the tab's Dee is bigger
+        icon = dsize.term_settings()["profiles"]["list"][0]["icon"]
+        self.assertIn(icon, [name for name, _ in dsize.TERM_ICONS])
 
     def test_code_on_title_line(self):
         t = dsize.T
