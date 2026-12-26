@@ -9,8 +9,10 @@ rem Hunter never runs hidden, minimised, at log-on, on a schedule or when a USB 
 setlocal
 setlocal EnableDelayedExpansion
 set "DSIZE_CLICK="
-if /i not "!cmdcmdline:/c =!"=="!cmdcmdline!" set "DSIZE_CLICK=1"
-set "DSIZE_CMDLINE=!cmdcmdline:"='!"
+rem Work on a copy: replacing text in cmdcmdline itself changes it for good, and the check below then never matches.
+set "DSIZE_CMDLINE=!cmdcmdline!"
+set "DSIZE_CMDLINE=!DSIZE_CMDLINE:"='!"
+if /i not "!DSIZE_CMDLINE:/c =!"=="!DSIZE_CMDLINE!" set "DSIZE_CLICK=1"
 endlocal & set "DSIZE_CLICK=%DSIZE_CLICK%" & set "DSIZE_CMDLINE=%DSIZE_CMDLINE%"
 "%~dp0python\python.exe" -I "%~dp0dsize.py" --hunt %*
 if errorlevel 1 pause

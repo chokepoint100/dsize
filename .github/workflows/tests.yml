@@ -43,6 +43,14 @@ jobs:
         run: |
           Expand-Archive dist/dsize-portable-*.zip -DestinationPath smoke
           smoke/dsize/python/python.exe -I smoke/dsize/dsize.py --version
+      - name: Open dsize's own window, change its look, break it
+        shell: pwsh
+        run: tools/smoke_window.ps1 -App smoke/dsize -Shots shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window-screenshots
+          path: shots/*.png
       - uses: actions/upload-artifact@v4
         with:
           name: dsize-portable

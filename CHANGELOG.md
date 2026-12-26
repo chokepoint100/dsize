@@ -4,6 +4,46 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.1.4] - 2026-12-26
+
+The Windows retest of 2.1.3 was all OK, screen reader included. This release takes in its two notes, both about Dee.
+
+### Changed
+- **A new icon for dsize's own window**: two overlapping circles side by side, Dee on the left in front of a gold disk platter with a grey slice for free space. On the tab, where Windows Terminal always draws icons 16 px wide, the circles overlap more, so Dee is about a quarter bigger. At the smallest sizes Dee gets simple dots for eyes, so the face stays clear. The right-click entries (Unlock, Relock) keep their icons.
+
+### Fixed
+- **Dee always starts with the full look in dsize's own window.** An ASCII look saved earlier (`glyphs ascii`, for an older console) was used there too. dsize now remembers the look separately for its own window, and `anim on` says so when Dee has the ASCII look.
+
+### Tested
+- 439 tests, 1 new (the icon at every size). The right-click icons are byte for byte the same as before.
+- Windows retest: windows-retest-2.1.4.md.
+
+## [2.1.3] - 2026-12-26
+
+dsize now brings its own window. Until now it opened in whatever terminal the PC had, so it looked different on every PC.
+
+### Added
+- **dsize's own window.** The portable zip includes an unchanged copy of Microsoft's open-source Windows Terminal (1.25.3551.0, MIT License) in the `terminal` folder, set up only for dsize: its own header, title ("DSIZE - disk space auditor"), Dee as the icon, and dsize's own colours. Double-clicking `dsize.cmd`, `dsize-admin.cmd` and the other launchers opens it. It runs in portable mode: nothing is installed, and the PC's own terminal and its settings are not touched.
+- **Four looks**: `terminal look deepsea` (default: navy page, teal header), `ink` (near-black, blue header), `plum` (dark aubergine, violet header) and `contrast` (black page, white text, yellow frame). The window changes at once. Every dsize colour is checked for contrast on every look, and row shading has its own shade per look.
+- **`terminal`** also has `size <8-36>` (or `bigger` / `smaller`), `own | pc | classic` (which window double-click starts use), `now`, `test` and `reset`. The choices are kept in dsize's settings, so they survive unzipping a newer version.
+- **Fallback**: dsize waits until it has really started in its own window. If it hasn't, it says why and opens in the PC's Windows Terminal, or else in the classic console. After two failures in a row it stops trying until you type `terminal own`. It needs 64-bit (x64) Windows 10 version 2004 or newer.
+- The + button in the window opens another dsize. The menu next to it offers only dsize.
+
+### Changed
+- `wt on` now means "this PC's own Windows Terminal instead of dsize's own window". An earlier `wt off` still counts: dsize stays in the classic console until you type `terminal own`.
+- `sift trueflac` and `sift spec` say **User verdict** instead of "Your verdict", so it is clear who gave it.
+- The mpv key lines say that **Esc closes the window**, like q (they said "pause"). Space plays and pauses. `sift resume` carries on.
+- The window opens at 124 x 36 characters, or smaller when the screen is smaller.
+- The portable zip grows from 10 MB to about 21 MB. `tools/build_portable.py --no-terminal` builds the small one.
+
+### Fixed
+- **The double-click check in the launchers.** On the Windows Server 2025 test machine `dsize.cmd` never noticed a double-click, so dsize stayed in the window it started in. The launcher searched for "/c" in a way that also removed it from the text it compared with. All four launchers now check a copy.
+
+### Tested
+- 11 new tests (438 in all): colour contrast on every look, the settings file, keeping what was set in the terminal's own Settings, which PCs can run it, the hand-off, a window that comes too late, the fallback, small screens.
+- On a real Windows desktop (Windows Server 2025, on GitHub's test machine), with every change from now on: `tools/smoke_window.ps1` starts `dsize.cmd` like a double-click, reads the window's text through UI Automation (what screen readers use), switches through all four looks, quits, then breaks the bundled copy and checks that dsize still opens. Screenshots are kept with the run.
+- Not tested yet: Windows 10, and listening with NVDA or Narrator. Windows retest: windows-retest-2.1.3.md.
+
 ## [2.1.2] - 2026-12-25
 
 The Windows retest of 2.1.1 was mostly OK. This release takes in the retest notes and adds two requested features: `zip` and faint row shading.

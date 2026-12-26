@@ -1,4 +1,4 @@
-dsize 2.0.3 - portable disk space auditor for Windows
+dsize 2.1.4 - portable disk space auditor for Windows
 ===================================================
 By Chokepoint Labs. Free software under the MIT License (LICENSE.txt).
 
@@ -25,9 +25,11 @@ START
   name and password. Choose No: dsize keeps working, and folders it can't
   read are counted as unreadable.
 
-  Both launchers open in Windows Terminal when it is installed, otherwise
-  in the classic window. Type  wt off  inside dsize to stay in the classic
-  window.
+  Both launchers open dsize's own window: a terminal that comes with dsize,
+  with its own colours, header and icon (64-bit Windows 10 2004 or newer).
+  If it can't start, dsize uses this PC's Windows Terminal, or else the
+  classic window. Nothing is installed, and this PC's own terminal is not
+  changed. To choose:  terminal own  |  terminal pc  |  terminal classic
 
   From a terminal in this folder:
     dsize D:\              scan one drive or folder (PowerShell: .\dsize D:\)
@@ -84,6 +86,8 @@ LOOK AND FEEL
     glyphs ascii | unicode     Dee as (o_o) or with round eyes
     colours                    every colour dsize uses, and how to change them
     zebra on | light | off     faint shading on every other row of a list
+    terminal look <name>       own window: deepsea, ink, plum or contrast
+    terminal size <8-36>       own window: text size (or bigger / smaller)
     apps                       optional helper apps (7-Zip for .7z / .rar)
     theme                      what this window supports
   Options after dsize, or kept for double-clicks with
@@ -116,5 +120,7 @@ IN THIS FOLDER
   dsize.py                     dsize itself (one Python file)
   dsize-colours.html           colour chart for  colours load
   tools\bench_scan.py          scan speed test with different thread counts
+  terminal\                    dsize's own window: Microsoft's Windows Terminal,
+                               unchanged (MIT License, see LICENSE.txt there)
   python\                      the bundled Python 3.11 (PSF License)
   CHANGELOG.md                 what changed in each version

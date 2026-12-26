@@ -1,9 +1,20 @@
-# dsize – project handover (v2.1.2, 2026-12-25)
+# dsize – project handover (v2.1.4, 2026-12-26)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
 **Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 2.1.4 (2.1.3 retest)
+- Window icon: `_dee_pixels(size, "dsize")` -> `_duo_colour` (Dee in front of the platter; `DUO_LAYOUT` has the window layout and the tighter "tab" one, `TERM_ICONS` the two files; dots for eyes under 24 px). The right-click icons use `_dee_colour`. `term_apply()` writes the icon files only when they are missing.
+- The Dee look (`glyphs`) is saved per kind of window: `glyph_key()` = `terminal_glyphs` in dsize's own window, else `glyphs`.
+
+## New in 2.1.3 (dsize's own window)
+- `terminal\` in the zip = Microsoft's unpackaged Windows Terminal x64, unchanged, plus `.portable`, `settings\settings.json` and `settings\dee.ico` (`add_terminal` in tools/build_portable.py; version + SHA-256 there; licences in packaging/windows-terminal). Files are not patched, so Microsoft's signature stays valid.
+- `term_settings()` is the single source of settings.json (profile, `TERM_LOOKS` schemes + themes). `term_apply()` changes only colorScheme / theme / font.size, and only when chosen in dsize (settings `terminal_look`, `terminal_size`); a file it can't parse is left alone.
+- Hand-off: `open_in_terminal` -> `own_check` -> `start_own` -> else `wt_check` -> else this console. `start_own` writes `term-<id>.wait` in the data folder, the new window (`--own-term <id>`, `own_arrived`) renames it to `.ok`; on timeout the starter renames it to `.gone` and a late window closes itself, so there are never two. Two failures in a row for a version + Windows build (`terminal_fail`) skip it until `terminal own`.
+- `own_icon()` puts Dee on the title bar / taskbar with WM_SETICON (pseudo console window -> GA_ROOTOWNER) and puts the old icon back at exit.
+- Real-window test on GitHub's Windows machine: tools/smoke_window.ps1 (UI Automation text, looks, quit, broken copy falls back).
 
 ## New in 2.1.2 (2.1.1 retest + zip + shading)
 - `do_zip` -> `_zip_make` (stdlib, ZIP_STORED for `ZIP_STORED_EXT`) / `_zip_make_7z`, into `dest + UNZIP_TAG + xxxx`, then `_zip_check` / `_zip_check_7z`, rename, then the originals go through `do_delete`. `unzip` takes .7z/.rar via `_zip_plan_7z` (`archive_list_7z`, `_ArcEntry`) + `_zip_extract_7z` when `app_ready("7zip")`.
