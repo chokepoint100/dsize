@@ -1,4 +1,4 @@
-dsize 2.1.4 - portable disk space auditor for Windows
+dsize 2.2 - portable disk space auditor for Windows
 ===================================================
 By Chokepoint Labs. Free software under the MIT License (LICENSE.txt).
 
@@ -99,8 +99,10 @@ LABS (EXPERIMENTAL, OFF UNTIL YOU SWITCH THEM ON)
   settings labs    features still being tried out, and whether each is on
   Darkroom (sift): rate photos, RAW, videos and music with one key, split
   keepers from rejects, check if FLAC files are really lossless.
-  Free helper apps (optional): mpv, ExifTool, FFmpeg. dsize opens their
-  official page; you install them, then  sift apps  pairs them.
+  Library (tags, cover, shelve): see and change tags and covers in music and
+  films, sort them into Album Artist\Album (Year) or Show\Season 01.
+  Free helper apps (optional): mpv, ExifTool, FFmpeg, MKVToolNix. dsize opens
+  their official page; you install them, then  apps  pairs them.
 
 
 YOUR DATA

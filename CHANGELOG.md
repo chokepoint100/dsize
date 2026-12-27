@@ -4,6 +4,33 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.2] - 2026-12-27
+
+Library: the second Labs feature. It shows and changes the tags and covers inside music and films, and sorts the files into folders by them. **It is experimental and off until you switch it on** (`labs on library`, then type `ENABLE LIBRARY`); while it is off, its commands don't exist and nothing about dsize changes.
+
+### Added
+- **`tags`**: a numbered list of the music and films in a folder, album by album, with track, title, artist, cover size and format, and what is missing. `tags 3` shows every tag of one file.
+  - `tags set 1-12 album="..." year=2001` changes one file or many; `tags set album 3 ...` a whole album. An empty value takes a tag off.
+  - `tags number`, `tags from name "%n - %t"` (without a pattern: films get title and year, episodes show, season and episode, songs only what is empty), `tags from cue album.cue`, and `tags rename "%n %t"` (the existing rename, with its preview and `RENAME n`).
+  - `tags save` writes a table for Excel; `tags load` reads it back, matched by file name. This is how tags you looked up yourself get in: dsize never goes online.
+- **`cover`**: shows the covers inside files on a page. `cover set <#s|album 3> <picture>` puts in a JPEG or PNG you downloaded, `auto` uses the `cover.jpg` or `folder.jpg` next to the songs. `cover save`, `cover remove`, and `cover check` (albums without a cover, mixed covers, and pictures many portable players can't show).
+- **`shelve music <folder>`** sorts by tags into `Album Artist\Album (Year)\01 Title.flac`, or `by artist`, `by albumartist`, `by year`. Covers, cue sheets, logs and lyrics go along. **`shelve movies <folder>`** sorts into `Title (Year)\Title (Year).mkv` and `Show\Season 01\Show S01E02.mkv`; subtitles and posters go along. `names` keeps the file names, `copy` copies.
+- Tags are written in MP3, FLAC, M4A/MP4/MOV, Ogg Vorbis and Opus by dsize itself. MKV needs the free MKVToolNix, a new optional helper app (`apps get mkvtoolnix`: dsize says which download fits the PC and opens the official page, you install it). WAV, AIFF, APE, WavPack, WMA, AVI and WebM are shown only.
+
+### Safety
+- Every change shows old and new values first and needs a typed `TAG n`; moves need the usual `MOVE n`. `undo` takes both back.
+- dsize writes the new tags into a copy, reads it back, checks that the sound and picture are byte for byte the same, and only then lets it take the old file's place. `undo` rebuilds the exact old file and checks it by SHA-256. MKV files are changed in place by MKVToolNix and read again; there `undo` puts the old tags and cover back.
+- Read-only, online-only and protected files and links are left out, with the reason.
+- Ratings, the mem basket and the FLAC verdicts still recognise a file after its tags changed.
+
+### Changed
+- `labs`, `apps` and `help` now handle more than one Labs feature; each shows only what is switched on.
+
+### Tested
+- 19 new tests (458 in all) with small generated sound and film files: every format there and back, damaged copies, covers, cue sheets, Excel tables, shelving and undo.
+- During development each format was also compared with FFmpeg (the decoded sound and picture stay the same) and read back with another tag library.
+- Not tested yet: Windows with real players and a real collection. Windows retest: windows-retest-2.2.md.
+
 ## [2.1.4] - 2026-12-26
 
 The Windows retest of 2.1.3 was all OK, screen reader included. This release takes in its two notes, both about Dee.

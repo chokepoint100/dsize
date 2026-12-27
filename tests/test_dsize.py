@@ -6723,3 +6723,318 @@ class TestLabsDarkroom(Base):
                 mock.patch.object(sys, "__stdout__", io.StringIO()) as fake:
             self.assertTrue(b._labs_announce("mpv was closed"))
             self.assertIn("Darkroom: mpv was closed", fake.getvalue())
+
+
+LIBRARY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "library")
+
+
+class LibraryTest(Base):
+    """2.2 Labs: tags, cover and shelve (off until the user switches Library on)."""
+    NO_BIN = True
+
+    def setUp(self):
+        super().setUp()
+        self.lib = os.path.join(self.root, "lib")
+        for i, name in enumerate(("song.flac", "song.mp3", "song.m4a", "song.ogg", "song.opus"), 1):
+            self.put(name, "album", "%02d - Song %d%s" % (i, i, os.path.splitext(name)[1]))
+        self.names = sorted(os.listdir(os.path.join(self.lib, "album")))
+
+    def put(self, name, *to):
+        p = os.path.join(self.lib, *to)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        shutil.copyfile(os.path.join(LIBRARY, name), p)
+        age(p, 7200)
+        return p
+
+    def on(self):
+        b = self.browser()
+        self.run_cmd(b, "labs on library", "ENABLE LIBRARY")
+        self.run_cmd(b, "cd lib")
+        return b
+
+    def song(self, i):
+        return os.path.join(self.lib, "album", self.names[i])
+
+    def tag(self, i):
+        return dsize.tag_info(self.song(i)).fields
+
+    def hashes(self):
+        return dict((os.path.relpath(os.path.join(d, f), self.lib), dsize.full_hash(os.path.join(d, f)))
+                    for d, _, fs in os.walk(self.lib) for f in fs)
+
+    @staticmethod
+    def make(folder, name, data=b"x"):
+        with open(os.path.join(folder, name), "wb") as f:
+            f.write(data)
+
+    def test_off_until_switched_on(self):
+        b = self.browser()
+        for line in ("tags", "cover 1", "shelve music here"):
+            self.assertIn("Unknown command", self.run_cmd(b, line))
+        self.assertNotIn("shelve", self.run_cmd(b, "help adv"))
+        self.assertNotIn("tags ", b.completenames("ta"))
+        self.run_cmd(b, "labs on library", "yes")
+        self.assertFalse(dsize.labs_on("library"))
+        self.run_cmd(b, "labs on library", "ENABLE LIBRARY")
+        self.assertTrue(dsize.labs_on("library"))
+        self.assertFalse(dsize.labs_on("darkroom"))
+        self.assertIn("Unknown command", self.run_cmd(b, "sift"))
+        self.assertIn("shelve", self.run_cmd(b, "help adv"))
+        self.assertIn("tags ", b.completenames("ta"))
+        self.assertIn("TAG n", self.run_cmd(b, "help tags"))
+        self.assertIn("MKVToolNix", self.run_cmd(b, "apps"))
+        self.run_cmd(b, "labs off library")
+        self.assertIn("Unknown command", self.run_cmd(b, "tags"))
+
+    def test_every_format_set_and_undo_gives_the_exact_file_back(self):
+        b = self.on()
+        before = self.hashes()
+        sound = [dsize.tag_info(self.song(i)) for i in range(5)]
+        self.assertEqual([i.why for i in sound], [None] * 5)
+        out = self.run_cmd(b, 'tags set here artist="Bj\u00f6rk" album=Post year=1995 track=3/11 genre=Pop', "TAG 5")
+        self.assertIn("5 of 5 changed", out)
+        for i in range(5):
+            f = self.tag(i)
+            self.assertEqual((f["artist"], f["album"], f["year"], f["track"], f["tracktotal"], f["genre"]),
+                             ("Bj\u00f6rk", "Post", "1995", "3", "11", "Pop"), self.names[i])
+        self.assertEqual(len(os.listdir(os.path.join(self.lib, "album"))), 5)      # no temporary file left
+        # the scan follows the new sizes
+        node = dsize.find_node(b.top_node, os.path.join(self.lib, "album"))
+        self.assertEqual(node.size, sum(os.path.getsize(self.song(i)) for i in range(5)))
+        out = self.run_cmd(b, "undo", "UNDO 5")
+        self.assertIn("5 of 5", out)
+        self.assertEqual(self.hashes(), before)
+
+    def test_nothing_changes_without_the_phrase(self):
+        b = self.on()
+        before = self.hashes()
+        for ans in ("", "y", "TAG 4", "tag 5"):
+            self.assertIn("Cancelled", self.run_cmd(b, "tags set here artist=X", ans))
+        self.assertEqual(self.hashes(), before)
+        self.run_cmd(b, "tags set here artist=X", "TAG 5")
+        self.assertIn("5 already have", self.run_cmd(b, "tags set here artist=X", "TAG 5"))
+
+    def test_damaged_copy_never_replaces_the_file(self):
+        b = self.on()
+        before = self.hashes()
+        with mock.patch.object(dsize, "_swap_in", side_effect=OSError("disk error")):
+            out = self.run_cmd(b, "tags set here artist=X", "TAG 5")
+        self.assertIn("FAILED", out)
+        self.assertIn("0 of 5 changed", out)
+        self.assertEqual(self.hashes(), before)
+
+    def test_bad_input_is_explained(self):
+        b = self.on()
+        self.run_cmd(b, "tags")
+        self.assertIn("not a tag dsize knows", self.run_cmd(b, "tags set 1 colour=red"))
+        self.assertIn("Year must look like", self.run_cmd(b, "tags set 1 year=soon"))
+        self.assertIn("outside 1-5", self.run_cmd(b, "tags set 9 title=x"))
+        self.assertIn("no show tag", self.run_cmd(b, "tags set 1 show=Lost"))
+        self.assertIn("Say which files", self.run_cmd(b, "tags set title=x"))
+
+    def test_read_only_files_are_left_out(self):
+        b = self.on()
+        os.chmod(self.song(0), stat.S_IREAD)
+        out = self.run_cmd(b, "tags set here artist=X", "TAG 4")
+        self.assertIn("read-only", out)
+        self.assertIn("4 of 4 changed", out)
+        self.assertNotIn("artist", self.tag(0))
+
+    def test_number_from_name_and_rename(self):
+        b = self.on()
+        self.run_cmd(b, "tags")
+        self.run_cmd(b, 'tags from name "%n - %t"', "TAG 5")
+        self.assertEqual((self.tag(1)["track"], self.tag(1)["title"]), ("2", "Song 2"))
+        self.run_cmd(b, "tags number all from 5 total", "TAG 5")
+        self.assertEqual((self.tag(0)["track"], self.tag(4)["track"], self.tag(4)["tracktotal"]), ("5", "9", "9"))
+        out = self.run_cmd(b, 'tags rename "%t (%n)"', "RENAME 5")
+        self.assertTrue(os.path.isfile(os.path.join(self.lib, "album", "Song 1 (05).flac")), out)
+        self.run_cmd(b, "undo", "UNDO 5")
+        self.assertTrue(os.path.isfile(self.song(0)))
+        self.assertIn("no artist tag", self.run_cmd(b, 'tags rename "%a - %t" here dry'))
+
+    def test_cue(self):
+        b = self.on()
+        self.make(os.path.join(self.lib, "album"), "a.cue", (
+            'REM GENRE Jazz\nREM DATE 1959\nPERFORMER "Miles"\nTITLE "Blue"\nFILE "x.wav" WAVE\n' + "".join(
+                '  TRACK %02d AUDIO\n    TITLE "Cue %d"\n    INDEX 01 00:00:00\n' % (i, i) for i in range(1, 6))).encode())
+        self.run_cmd(b, "tags from cue album/a.cue", "TAG 5")
+        f = self.tag(4)
+        self.assertEqual((f["title"], f["artist"], f["albumartist"], f["album"], f["year"], f["track"], f["tracktotal"]),
+                         ("Cue 5", "Miles", "Miles", "Blue", "1959", "5", "5"))
+
+    def test_save_and_load(self):
+        b = self.on()
+        self.run_cmd(b, "tags set here artist=X comment=old", "TAG 5")
+        self.assertIn("5 files listed", self.run_cmd(b, "tags save here list.csv"))
+        fn = os.path.join(self.lib, "list.csv")
+        with open(fn, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+        t, c = rows[0].index("title"), rows[0].index("comment")
+        for r in rows[1:]:
+            r[t], r[c] = "New; " + r[0], "-"
+        rows.append(["missing.mp3"] + [""] * (len(rows[0]) - 1))
+        with open(fn, "w", encoding="cp1252", newline="") as f:      # how Excel saves it in much of Europe
+            csv.writer(f, delimiter=";").writerows(rows)
+        out = self.run_cmd(b, "tags load list.csv", "TAG 5")
+        self.assertIn("missing.mp3", out)
+        self.assertEqual(self.tag(2)["title"], "New; " + self.names[2])
+        self.assertEqual(self.tag(2)["artist"], "X")                 # an unchanged cell
+        self.assertNotIn("comment", self.tag(2))
+
+    def test_covers(self):
+        b = self.on()
+        folder = os.path.join(self.lib, "album")
+        shutil.copyfile(os.path.join(LIBRARY, "cover.jpg"), os.path.join(folder, "cover.jpg"))
+        before = self.hashes()
+        out = self.run_cmd(b, "cover check")
+        self.assertIn("no cover", out)
+        self.assertIn("cover set album 1 auto", out)
+        self.assertIn("5 of 5 changed", self.run_cmd(b, "cover set album 1 auto", "TAG 5"))
+        for i in range(5):
+            pic = dsize.tag_info(self.song(i), keep=True).pics[0]
+            self.assertEqual((pic["w"], pic["h"], pic["mime"]), (40, 30, "image/jpeg"), self.names[i])
+        with open(os.path.join(folder, "cover.jpg"), "rb") as f:
+            self.assertEqual(pic["data"], f.read())
+        self.assertIn("every one has a cover", self.run_cmd(b, "cover check"))
+        self.run_cmd(b, "tags")
+        with mock.patch.object(dsize, "open_report", lambda p: ""):
+            out = self.run_cmd(b, "cover 1")
+        self.assertIn("40 x 30", out)
+        with open(re.search(r"Cover page: (.*\.html)", out).group(1), encoding="utf-8") as f:
+            self.assertIn("data:image/jpeg;base64,", f.read())
+        self.run_cmd(b, "cover save 1")
+        self.assertTrue(os.path.isfile(os.path.join(folder, "folder.jpg")))
+        self.make(folder, "folder.jpg", b"mine")
+        self.assertIn("nothing is overwritten", self.run_cmd(b, "cover save 1"))
+        os.remove(os.path.join(folder, "folder.jpg"))
+        self.run_cmd(b, "cover remove 1", "TAG 1")
+        self.assertIn("1 of 5 songs have no cover", self.run_cmd(b, "cover check"))
+        self.run_cmd(b, "undo", "UNDO 1")
+        self.assertTrue(dsize.tag_info(self.song(0)).pics)
+        self.make(folder, "bad.jpg", b"not a picture")
+        self.assertIn("not a JPEG or PNG", self.run_cmd(b, "cover set 1 album/bad.jpg", "TAG 1"))
+        os.remove(os.path.join(folder, "bad.jpg"))
+        out = self.run_cmd(b, "history")
+        self.assertIn("tags changed", out)
+        self.assertEqual(set(self.hashes()), set(before))
+
+    def test_film_names(self):
+        n = dsize.film_name
+        d = os.path.join("x", "Films")
+        self.assertEqual(n(os.path.join(d, "The.Matrix.1999.1080p.BluRay.mkv")), {"title": "The Matrix", "year": "1999"})
+        self.assertEqual(n(os.path.join(d, "Blade Runner 2049 (2017).mkv")), {"title": "Blade Runner 2049", "year": "2017"})
+        self.assertEqual(n(os.path.join(d, "2012.2009.mkv")), {"title": "2012", "year": "2009"})
+        self.assertEqual(n(os.path.join("x", "Heat (1995)", "movie.mkv")), {"title": "Heat", "year": "1995"})
+        self.assertNotIn("year", n(os.path.join(d, "Holiday.avi")))
+        self.assertEqual(n(os.path.join(d, "Lost.S01E02E03.Pilot.720p.mkv")),
+                         {"show": "Lost", "season": "1", "episode": "2", "episode2": "3", "title": "Pilot"})
+        self.assertEqual(n(os.path.join("x", "Lost", "Season 2", "2x05 Found.mkv")),
+                         {"show": "Lost", "season": "2", "episode": "5", "title": "Found"})
+
+    def test_names_windows_accepts(self):
+        self.assertEqual(dsize.lib_name("AC/DC: Live?"), "AC-DC - Live")
+        self.assertEqual(dsize.lib_name("CON"), "_CON")
+        self.assertEqual(dsize.lib_name("The End..."), "The End")
+
+    def test_shelve_music_and_undo(self):
+        b = self.on()
+        folder = os.path.join(self.lib, "album")
+        self.run_cmd(b, "tags set here album=Post: Live? albumartist=AC/DC year=1995", "TAG 5")
+        self.run_cmd(b, 'tags from name "%n - %t" here', "TAG 5")
+        self.put("song.mp3", "loose.mp3")
+        self.make(folder, "cover.jpg")
+        self.make(folder, "notes.docx")
+        before = self.hashes()
+        dest = os.path.join(self.root, "My Music")
+        out = self.run_cmd(b, "shelve music %s" % dest, "MOVE 5")
+        self.assertIn("Cancelled", out)
+        self.assertIn("no album tag", out)
+        self.assertEqual(self.hashes(), before)
+        out = self.run_cmd(b, "shelve music %s" % dest, "MOVE 6")
+        new = os.path.join(dest, "AC-DC", "Post - Live (1995)")
+        self.assertEqual(sorted(os.listdir(new)), ["01 Song 1.flac", "02 Song 2.mp3", "03 Song 3.m4a", "04 Song 4.ogg",
+                                                   "05 Song 5.opus", "cover.jpg"], out)
+        self.assertTrue(os.path.isfile(os.path.join(folder, "notes.docx")))        # not music: stays
+        self.assertTrue(os.path.isfile(os.path.join(self.lib, "loose.mp3")))
+        self.run_cmd(b, "cd ..")
+        self.assertIn("6 already in the right place", self.run_cmd(b, "shelve music \"My Music\" to \"My Music\""))
+        self.run_cmd(b, "undo", "UNDO 6")
+        self.assertEqual(self.hashes(), before)
+
+    def test_shelve_various_artists_discs_and_other_orders(self):
+        for d in (1, 2):
+            for i in (1, 2):
+                self.put("song.mp3", "box", "CD %d" % d, "%d.mp3" % i)
+        self.put("cover.jpg", "box", "cover.jpg")
+        b = self.on()
+        self.run_cmd(b, "tags box")
+        self.run_cmd(b, "tags set all album=Box title=T", "TAG 4")
+        self.run_cmd(b, "tags number all", "TAG 4")
+        self.run_cmd(b, "tags set 1 artist=One", "TAG 1")
+        self.run_cmd(b, "tags set 2-4 artist=Two", "TAG 3")
+        dest = os.path.join(self.root, "M")
+        out = self.run_cmd(b, "shelve music box to %s copy" % dest, "y")
+        self.assertEqual(sorted(os.listdir(os.path.join(dest, "Various Artists", "Box"))),
+                         ["1-01 T.mp3", "1-02 T.mp3", "2-01 T.mp3", "2-02 T.mp3", "cover.jpg"], out)
+        self.assertEqual(len(os.listdir(os.path.join(self.lib, "box", "CD 1"))), 2)       # copy leaves them
+        self.assertIn(os.path.join("One", "Box"), self.run_cmd(b, "shelve music box to %s by artist" % dest))
+        self.assertIn("Unknown year", self.run_cmd(b, "shelve music box to %s by year" % dest))
+        self.assertIn("shelve music sorts", self.run_cmd(b, "shelve music box to %s by mood" % dest))
+        out = self.run_cmd(b, "shelve music box to %s names" % os.path.join(self.root, "N"), "MOVE 5", "y")
+        self.assertFalse(os.path.exists(os.path.join(self.lib, "box")), out)
+        box = os.path.join(self.root, "N", "Various Artists", "Box")
+        self.assertEqual(sorted(os.listdir(box)), ["CD 1", "CD 2", "cover.jpg"])
+        self.assertEqual(sorted(os.listdir(os.path.join(box, "CD 2"))), ["1.mp3", "2.mp3"])
+
+    def test_shelve_movies(self):
+        self.put("film.mp4", "in", "Heat.1995.1080p.mp4")
+        self.make(os.path.join(self.lib, "in"), "Heat.1995.1080p.en.srt")
+        self.put("film.mp4", "in", "holiday.mp4")
+        self.put("film.mkv", "in", "Lost", "Season 1", "Lost.S01E02.mkv")
+        b = self.on()
+        dest = os.path.join(self.root, "Films")
+        out = self.run_cmd(b, "shelve movies %s" % dest, "MOVE 3", "y")
+        self.assertIn("no year", out)
+        for p in (("Heat (1995)", "Heat (1995).mp4"), ("Heat (1995)", "Heat (1995).en.srt"),
+                  ("Lost", "Season 01", "Lost S01E02.mkv")):
+            self.assertTrue(os.path.isfile(os.path.join(dest, *p)), out)
+        self.assertTrue(os.path.isfile(os.path.join(self.lib, "in", "holiday.mp4")))
+        self.assertFalse(os.path.exists(os.path.join(self.lib, "in", "Lost")))
+
+    def test_mp4_film_tags(self):
+        p = self.put("film.mp4", "in", "Heat.1995.1080p.mp4")
+        sha = dsize.full_hash(p)
+        b = self.on()
+        self.run_cmd(b, "tags from name in", "TAG 1")
+        f = dsize.tag_info(p).fields
+        self.assertEqual((f["title"], f["year"]), ("Heat", "1995"))
+        self.run_cmd(b, "undo", "UNDO 1")
+        self.assertEqual(dsize.full_hash(p), sha)
+
+    def test_mkv_needs_mkvtoolnix(self):
+        self.put("film.mkv", "in", "Heat (1995).mkv")
+        b = self.on()
+        with mock.patch.object(dsize, "app_ready", lambda n, quiet=True: None):
+            self.assertIn("free MKVToolNix", self.run_cmd(b, "tags from name in", "TAG 1"))
+
+    @unittest.skipUnless(shutil.which("mkvpropedit"), "MKVToolNix is not installed")
+    def test_mkv_tags(self):
+        p = self.put("film.mkv", "in", "Heat (1995).mkv")
+        b = self.on()
+        self.run_cmd(b, "apps test mkvtoolnix")
+        self.assertIn("1 of 1 changed", self.run_cmd(b, "tags from name in", "TAG 1"))
+        f = dsize.tag_info(p).fields
+        self.assertEqual((f["title"], f["year"]), ("Heat", "1995"))
+        self.run_cmd(b, "undo", "UNDO 1")
+        self.assertNotIn("title", dsize.tag_info(p).fields)
+
+    def test_ratings_and_mem_follow_a_changed_file(self):
+        b = self.on()
+        self.run_cmd(b, "tags")
+        self.run_cmd(b, "rate 1 4")
+        self.run_cmd(b, "mem add 1")
+        self.run_cmd(b, "tags set 1 artist=X", "TAG 1")
+        self.assertEqual(dsize.review_store().get(self.song(0))["size"], os.path.getsize(self.song(0)))
+        self.assertEqual(b._mem_load()[0]["size"], os.path.getsize(self.song(0)))
+        self.assertIn("artist", dsize.tag_info(self.song(0)).fields)

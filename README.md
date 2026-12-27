@@ -117,7 +117,7 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 
 **Labs (experimental, opt-in)**
 
-`settings labs` lists features that are still being tried out. Each stays off until you switch it on. The first is Darkroom (`sift`): rate photos, RAW files, videos and music with one key, split keepers from rejects, and check whether FLAC files are really lossless. See [docs/labs.md](docs/labs.md).
+`settings labs` lists features that are still being tried out. Each stays off until you switch it on. Darkroom (`sift`): rate photos, RAW files, videos and music with one key, split keepers from rejects, and check whether FLAC files are really lossless. Library (`tags`, `cover`, `shelve`): see and change the tags and covers inside music and films, and sort them into folders by album, film or season. See [docs/labs.md](docs/labs.md).
 
 ## Safety
 

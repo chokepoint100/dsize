@@ -1,9 +1,15 @@
-# dsize – project handover (v2.1.4, 2026-12-26)
+# dsize – project handover (v2.2, 2026-12-27)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
 **Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 2.2 (Labs: Library)
+- Opt-in Labs feature `library` (docs/labs.md). `LABS_COMMANDS` maps each Labs command to its feature; `LAB_APPS[..]["labs"]` does the same for helper apps.
+- Tag engine before `class Browser` (starts at the `LIB_FIELDS` comment): `tag_info(path)` -> `TagInfo` (fields, pics, `why` = can't be written); `tag_write(path, changes, pic)` builds the new file as parts (`("l", bytes)` new, `("c", off, len)` copied), writes a temporary copy, reads it back, compares the sound, `_swap_in` (ReplaceFileW). Undo data in `tag-undo` in the data folder (at most `TAG_UNDO_MAX` bytes, oldest go first); `tag_undo_run` rebuilds the old file and checks its SHA-256. MKV: `mkv_*` through mkvpropedit.
+- `LibraryMixin`: `_tag_apply(items)` is the one place that previews, asks `TAG n` and writes; `_lib_after` keeps lists, scan, mem, ratings and verdicts in step. `shelve` plans in `_shelve_music` / `_shelve_films` and moves with `_collect_run`. History op `tags`.
+- Test media: tests/fixtures/library (generated tones and a blue picture).
 
 ## New in 2.1.4 (2.1.3 retest)
 - Window icon: `_dee_pixels(size, "dsize")` -> `_duo_colour` (Dee in front of the platter; `DUO_LAYOUT` has the window layout and the tighter "tab" one, `TERM_ICONS` the two files; dots for eyes under 24 px). The right-click icons use `_dee_colour`. `term_apply()` writes the icon files only when they are missing.

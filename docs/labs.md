@@ -8,6 +8,7 @@ feature is on its commands are listed in `help` and `help adv`.
 | Feature  | Switch on                          | What it does |
 |----------|------------------------------------|--------------|
 | Darkroom | `labs on darkroom`, then type `ENABLE DARKROOM` | Step through photos, videos and music, rate each with one key, split keepers from rejects; check whether FLAC files are really lossless. |
+| Library  | `labs on library`, then type `ENABLE LIBRARY` | See and change the tags and covers inside music and films; sort the files into folders by album, film or season. |
 
 - `settings labs` (or `labs`) lists the features and whether each is on.
 - `labs off darkroom` switches it off. Ratings, the saved session and your verdicts stay; switch it on again and
@@ -54,3 +55,35 @@ from the original developer (or with WinGet).
 **Is it really lossless?** `sift trueflac` looks for the shelf lossy encoders leave in the spectrum and gives
 LOSSLESS, LOSSY? (with the MP3 bitrate it looks like), UPSAMPLED, PADDED or UNSURE. `sift spec <#>` shows the
 picture and asks for your own verdict (lossless or lossy), which trueflac then shows beside its own. It is a strong hint, not proof: some recordings stop early by nature.
+
+## Library (`tags`, `cover`, `shelve`)
+
+Go to a folder with music or films and type `tags`. `help library` has every option.
+
+**Tags**
+- `tags` lists the files album by album, numbered, and says what is missing. `tags 3` shows one file in full.
+- `tags set 1-12 album="Kind of Blue" year=1959` changes many files at once, `tags set album 3 genre=Jazz` the album
+  item 3 belongs to. `comment=` with nothing after it takes a tag off.
+- `tags number`, `tags from name`, `tags from cue` and `tags rename` turn list order, file names and cue sheets into
+  tags, or tags into file names.
+- dsize never goes online. Tags you looked up yourself go in with `tags save` (a table for Excel) and `tags load`.
+
+**Covers**: `cover 3` shows them on a page, `cover set album 3 front.jpg` puts one in, `cover set album 3 auto` takes the
+`cover.jpg` next to the songs, `cover check` lists albums with no cover, mixed covers or covers portable players often
+can't show.
+
+**Sorting**
+- `shelve music D:\Music` moves to `Album Artist\Album (Year)\01 Title.flac`. The album artist tag decides; without one,
+  the artist; with several artists on one album, Various Artists. Songs without an album tag stay where they are.
+- `shelve movies D:\Films` moves to `Title (Year)\Title (Year).mkv` and `Show\Season 01\Show S01E02.mkv`.
+- Covers, cue sheets, logs, subtitles and posters go along. Nothing is overwritten.
+
+**Formats**: MP3, FLAC, M4A/MP4/MOV, Ogg Vorbis and Opus are written by dsize itself. MKV needs the free MKVToolNix
+(`apps get mkvtoolnix`). WAV, AIFF, APE, WavPack, WMA, AVI and WebM are shown only.
+
+**Safety**
+- Old and new values are shown first, and nothing changes until you type `TAG n` (or `MOVE n` for `shelve`).
+- The new tags go into a copy. dsize reads it back and checks that the sound and picture are byte for byte the same
+  before it takes the old file's place. MKV files are changed in place by MKVToolNix and read again afterwards.
+- `undo` puts the exact old file back (MKV: the old tags and cover), as long as the file hasn't changed since. The old
+  tags and covers are kept in `tag-undo` in dsize's data folder, for the most recent changes.
