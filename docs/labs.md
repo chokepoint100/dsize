@@ -14,6 +14,7 @@ feature is on its commands are listed in `help` and `help adv`.
 - `labs off darkroom` switches it off. Ratings, the saved session and your verdicts stay; switch it on again and
   `sift resume` carries on where you were.
 - The switch is saved in `settings.json` under `labs`.
+- `lib` is short for `library` everywhere (`labs on lib`, `help lib`).
 - While a feature is off, its commands behave like any unknown command and are not in help.
 
 ## Darkroom (`sift`)

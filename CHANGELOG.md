@@ -25,9 +25,11 @@ Library: the second Labs feature. It shows and changes the tags and covers insid
 
 ### Changed
 - `labs`, `apps` and `help` now handle more than one Labs feature; each shows only what is switched on.
+- In `help` and `help adv`, Labs has a section with only its own commands (`labs`, `labs on`, `labs off`), and Darkroom and Library each have their own section under it.
+- `lib` is short for `library`: `labs on lib`, `help lib`. `lib` or `library` on its own shows the Library help, `darkroom` the Darkroom help.
 
 ### Tested
-- 19 new tests (458 in all) with small generated sound and film files: every format there and back, damaged copies, covers, cue sheets, Excel tables, shelving and undo.
+- 20 new tests (459 in all) with small generated sound and film files: every format there and back, damaged copies, covers, cue sheets, Excel tables, shelving and undo.
 - During development each format was also compared with FFmpeg (the decoded sound and picture stay the same) and read back with another tag library.
 - Not tested yet: Windows with real players and a real collection. Windows retest: windows-retest-2.2.md.
 

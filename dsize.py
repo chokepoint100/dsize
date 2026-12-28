@@ -12271,6 +12271,7 @@ LABS_FEATURES = collections.OrderedDict([
     ("library", "Library (2.2): see and change the tags and covers of music and films (tags, cover), and sort them into"
                 " folders by album, film or season (shelve)."),
 ])
+LABS_ALIASES = {"lib": "library"}               # short forms, understood wherever the feature's name is
 LABS_PHRASE = {"darkroom": "ENABLE DARKROOM", "library": "ENABLE LIBRARY"}
 LABS_COMMANDS = collections.OrderedDict([      # commands that exist only while their Labs feature is on
     ("sift", "darkroom"), ("tags", "library"), ("cover", "library"), ("shelve", "library")])
@@ -14757,6 +14758,9 @@ class LabsMixin(object):
             rest = line.split(None, 2 if w0 == "settings" else 1)
             self._labs(rest[-1] if len(rest) > (2 if w0 == "settings" else 1) else "")
             return True
+        feature = LABS_ALIASES.get(w0, w0)
+        if feature in LABS_FEATURES and labs_on(feature) and words[1:] in ([], ["help"], ["?"]):
+            return self._labs_help(feature)        # library, lib, darkroom on their own: what the feature can do
         w0 = {"tag": "tags", "covers": "cover"}.get(w0, w0)
         if w0 in LABS_COMMANDS and labs_on(LABS_COMMANDS[w0]):
             rest = line.split(None, 1)[1] if len(words) > 1 else ""
@@ -14817,6 +14821,7 @@ class LabsMixin(object):
                      "   (your ratings and files stay)"))
 
     def _labs_switch(self, name, on):
+        name = LABS_ALIASES.get(name, name)
         if name not in LABS_FEATURES:
             print("No Labs feature called %s. Labs features: %s" % (name, ", ".join(LABS_FEATURES)))
             return
@@ -14855,7 +14860,7 @@ class LabsMixin(object):
             print("%s Could not save the setting in %s." % (T.mark("error"), data_dir()))
             return
         if name == "library":
-            print("%sLibrary is on. Go to a folder with music or films and type  tags  (help library for everything)."
+            print("%sLibrary is on. Go to a folder with music or films and type  tags  (help lib for everything)."
                   % _face_pre())
             return
         print("%sDarkroom is on. Start in a folder of photos with  sift  (help sift for everything; sift apps for"
@@ -14875,9 +14880,16 @@ class LabsMixin(object):
             print(T.hint("  Carry on with  sift resume  (your ratings are kept in review either way)."))
 
     def _labs_help(self, name):
-        if name in ("labs", "settings"):
-            builtins.print(T.hint("labs | settings labs     the experimental features you can switch on yourself"))
-            builtins.print(T.hint("labs on <feature>        switch one on (asks you to type its phrase) | labs off <feature>"))
+        name = LABS_ALIASES.get(name, name)
+        if name in ("labs", "settings"):       # Labs itself; each feature has its own help
+            for line in ("labs | settings labs     the experimental features, and whether each is on",
+                         "labs on <feature>        switch one on (asks you to type its phrase)",
+                         "labs off <feature>       switch it off again",
+                         "Features:  darkroom | library (or lib)"):
+                builtins.print(T.hint(line))
+            for feature, more in (("darkroom", "help darkroom"), ("library", "help library (or help lib)")):
+                if labs_on(feature):
+                    builtins.print(T.hint("%s is on:  %s" % (feature.capitalize(), more)))
             return True
         if name in ("tags", "tag", "cover", "covers", "shelve", "library") and labs_on("library"):
             for text in {"t": (TAGS_HELP,), "c": (COVER_HELP,), "s": (SHELVE_HELP,)}.get(
@@ -29023,7 +29035,7 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
                "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
                "Meta": "look", "Docs": "look", "Media": "look", "Open": "look", "Hash": "tools", "Disk": "tools",
                "Change": "change", "Gather": "change", "Tidy": "change", "Lock": "change", "Restore": "tools", "Snap": "tools", "Review": "tools", "Hunt": "change", "Seal": "change", "Bin": "change", "Limit": "look", "Sort": "look", "In": "tools", "Go": "look", "Colours": "settings", "Settings": "settings",
-               "Look": "look", "Basket": "change", "Undo": "tools", "Library": "change"}
+               "Look": "look", "Basket": "change", "Undo": "tools", "Labs": "settings", "Darkroom": "tools", "Library": "change"}
 
         def print(line):                   # 1.12.2: numbers in the guide have the list-number colour
             if T.families and C["b"] and line.startswith(C["b"]):     # 1.12.8: command-family colours
@@ -29136,8 +29148,12 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
         print("          version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
-        if labs_on("darkroom"):            # 2.1: shown only after the user switched this Labs feature on
-            builtins.print(T.c("meta", "-- Labs (experimental, switched on by you: labs) --"))
+        if any(labs_on(f) for f in LABS_FEATURES):     # shown only after the user switched a Labs feature on
+            builtins.print(T.c("meta", "-- Labs (experimental) --"))
+            print("%sLabs    %s  labs (every feature, on or off) | labs on <feature> | labs off <feature>   (help labs)"
+                  % (C["b"], C["x"]))
+        if labs_on("darkroom"):            # 2.1: each feature that is on has its own section
+            builtins.print(T.c("meta", "-- Labs: Darkroom --"))
             print("%sDarkroom%s  sift [here|#s|mem|path] [photos|videos|audio] [unrated] [in mpv] (rate with one key) |"
                   " sift status | sift stop | sift resume" % (C["b"], C["x"]))
             print("          sift split <keepers folder> [rejects <folder>] [min 3] | sift rejects [bin|perma]"
@@ -29145,14 +29161,13 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
             print("          sift trueflac [here|#s] [suspect] (really lossless?) | sift spec <#> | sift apps"
                   " (mpv, ExifTool, FFmpeg)   (help sift)")
         if labs_on("library"):             # 2.2: only after the user switched it on
-            if not labs_on("darkroom"):
-                builtins.print(T.c("meta", "-- Labs (experimental, switched on by you: labs) --"))
+            builtins.print(T.c("meta", "-- Labs: Library --"))
             print("%sLibrary %s  tags [here|#s|album 3] | tags set <#s|album 3> title= artist= album= year= ... | tags number"
                   " <#s> | tags from name [\"%%n - %%t\"]" % (C["b"], C["x"]))
             print("          tags from cue <file> | tags rename \"%n %t\" | tags save [file.csv] | tags load <file.csv>")
             print("          cover <#s> | cover set <#s|album 3> <picture|auto> | cover save <#> | cover remove <#> | cover check")
             print("          shelve music <folder> [by album|artist|albumartist|year] | shelve movies <folder>"
-                  " [by title|year|genre]   (help library)")
+                  " [by title|year|genre]   (help library, or help lib)")
         print("Other names: big = offenders | colors = colours | ren, renames = rename | whouse, whousing = whouses"
               " | exit, q = quit | welcome (the first-run welcome again)")
         print("Scanning is read-only. delete/move always show the list and need a typed confirmation.")
@@ -29178,12 +29193,14 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         print("%sGo back %s  prev | next   (like a browser) | goto <code>   (the code on a list's title line)"
               " | more | all  (rest of a long list)" % (b, x))
         print("%sSettings%s  anim on|off | plain on|off | colours | rescan | welcome | quit" % (b, x))
-        if labs_on("darkroom"):            # 2.1: only after the user switched it on
-            print("%sLabs    %s  sift (Darkroom: rate photos, videos, music with one key) | sift trueflac | help sift"
+        if any(labs_on(f) for f in LABS_FEATURES):     # only after the user switched a Labs feature on
+            print("%sLabs    %s  labs (experimental features, on or off) | labs on <feature> | labs off <feature> | help labs"
                   % (b, x))
-        if labs_on("library"):             # 2.2: the same
-            print("%sLibrary %s  tags (what is inside music and films) | tags set <#s> album=... | cover check |"
-                  " shelve music <folder> | help library" % (b, x))
+        if labs_on("darkroom"):            # each feature that is on: its own line under Labs
+            print("%s  Darkroom%s  sift (rate photos, videos, music with one key) | sift trueflac | help sift" % (b, x))
+        if labs_on("library"):
+            print("%s  Library %s  tags (inside music and films) | tags set <#s> album=... | cover check |"
+                  " shelve music <folder> | help lib" % (b, x))
         print("Numbers: 3 | 1-5 | 1,4,7 | all.   Nothing is deleted or moved until you see the list and type the phrase.")
         print("More: help adv  (every command: lock, seal, hunt, review, rename rules ...) | help <command>  (e.g.  help dupes)")
 

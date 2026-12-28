@@ -9,6 +9,10 @@ three films (MP4 and MKV, one with a `.srt` file) and one or two TV episodes wit
 - [ ] `labs` lists Library as [off]. `labs on library` explains it and asks for ENABLE LIBRARY; anything else cancels.
 - [ ] Type ENABLE LIBRARY: "Library is on". `help` now has a Library line. After closing and reopening it is still on.
 
+- [ ] With Darkroom also on, `help` shows Labs with only its own commands, then Darkroom and Library each on their own line
+      under it. `help adv` has a section for each.
+- [ ] `lib` and `help lib` show the Library help. `labs off lib` and `labs on lib` work.
+
 ## 2. See tags
 - [ ] `cd` to the test folder, `tags`: files grouped by album, numbered, with track, title, cover size and format. The
       last lines say what is missing. Check it with your screen reader: is a row easy to follow?

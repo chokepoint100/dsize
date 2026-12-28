@@ -6786,6 +6786,35 @@ class LibraryTest(Base):
         self.run_cmd(b, "labs off library")
         self.assertIn("Unknown command", self.run_cmd(b, "tags"))
 
+    def test_help_has_labs_and_each_feature_apart(self):
+        b = self.browser()
+        text = lambda line, *a: dsize._ANSI_RE.sub("", self.run_cmd(b, line, *a))      # noqa: E731
+        self.assertNotIn("Labs", text("help"))
+        self.assertIn("Unknown command", text("lib"))
+        self.assertIn("ENABLE LIBRARY", text("labs on lib", "ENABLE LIBRARY"))
+        self.assertTrue(dsize.labs_on("library"))
+        self.assertNotIn("Darkroom", text("help"))
+        self.assertNotIn("Labs: Darkroom", text("help adv"))
+        text("labs on darkroom", "ENABLE DARKROOM")
+        lines = text("help").splitlines()
+        at = [i for i, x in enumerate(lines) if x.startswith("Labs")][0]
+        self.assertNotIn("sift", lines[at])
+        self.assertNotIn("tags", lines[at])
+        self.assertTrue(lines[at + 1].startswith("  Darkroom  sift"))
+        self.assertTrue(lines[at + 2].startswith("  Library   tags"))
+        self.assertTrue(all(len(x) <= 122 for x in lines[at:at + 3]))      # one line each in dsize's own window
+        adv = text("help adv")
+        heads = [adv.index(h) for h in ("-- Labs (experimental) --", "-- Labs: Darkroom --", "-- Labs: Library --")]
+        self.assertEqual(heads, sorted(heads))
+        self.assertNotIn("sift", adv[heads[0]:heads[1]])
+        self.assertNotIn("sift", text("help labs"))
+        self.assertEqual(text("help lib"), text("help library"))
+        self.assertEqual(text("lib"), text("help library"))
+        self.assertIn("sift split", text("help darkroom"))
+        text("labs off lib")
+        self.assertFalse(dsize.labs_on("library"))
+        self.assertIn("Unknown command", text("lib"))
+
     def test_every_format_set_and_undo_gives_the_exact_file_back(self):
         b = self.on()
         before = self.hashes()
