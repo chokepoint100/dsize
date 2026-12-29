@@ -1,9 +1,15 @@
-# dsize – project handover (v2.2, 2026-12-27)
+# dsize – project handover (v2.2.1, 2026-12-29)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
 **Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 2.2.1 (2.2 Windows test)
+- Album codes: `_album_codes(infos)` keeps `_lib_codes` (code -> key, files) for the session; `_is_code` / `_album_code_files` turn A01 into the songs on disk, independent of the list on screen.
+- `_tags_find` / `_tag_match` / `_tags_replace`; `_pair_split` is the shared `field=value` parser.
+- Pictures: `_cover_source(word)` resolves P03 (`_lib_pics`), M01 (`cover_mem_load`, covers\covers.json in the data folder) or a file; `_cover_items` serves both `cover set` and `tags set ... cover=`.
+- `do_psterm` / `open_psterm` / `psterm_args`: Windows PowerShell by full path, `-NoExit -Command` with exactly what was typed.
 
 ## New in 2.2 (Labs: Library)
 - Opt-in Labs feature `library` (docs/labs.md). `LABS_COMMANDS` maps each Labs command to its feature; `LAB_APPS[..]["labs"]` does the same for helper apps.

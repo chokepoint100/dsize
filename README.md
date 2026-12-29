@@ -113,7 +113,7 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 
 **Settings**
 
-`anim on|off`, `plain on|off`, `glyphs unicode|ascii|auto`, `colours`, `zebra on|light|off` (faint shading on every other row), `apps` (optional helper apps such as 7-Zip), `terminal` (dsize's own window: `terminal look <name>`, `terminal size <n>`, `terminal own|pc|classic`), `wt on|off` (the PC's own Windows Terminal instead), `console` (classic window presets), `admin`, `welcome`, `version`, `quit` (asks first; `quit y` doesn't). dsize remembers these between runs.
+`anim on|off`, `plain on|off`, `glyphs unicode|ascii|auto`, `colours`, `zebra on|light|off` (faint shading on every other row), `apps` (optional helper apps such as 7-Zip), `psterm` (a PowerShell window in this folder; `psterm run <command>`), `terminal` (dsize's own window: `terminal look <name>`, `terminal size <n>`, `terminal own|pc|classic`), `wt on|off` (the PC's own Windows Terminal instead), `console` (classic window presets), `admin`, `welcome`, `version`, `quit` (asks first; `quit y` doesn't). dsize remembers these between runs.
 
 **Labs (experimental, opt-in)**
 

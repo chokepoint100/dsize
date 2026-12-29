@@ -6918,7 +6918,7 @@ class LibraryTest(Base):
         before = self.hashes()
         out = self.run_cmd(b, "cover check")
         self.assertIn("no cover", out)
-        self.assertIn("cover set album 1 auto", out)
+        self.assertIn("cover set A01 auto", out)
         self.assertIn("5 of 5 changed", self.run_cmd(b, "cover set album 1 auto", "TAG 5"))
         for i in range(5):
             pic = dsize.tag_info(self.song(i), keep=True).pics[0]
@@ -6947,6 +6947,79 @@ class LibraryTest(Base):
         out = self.run_cmd(b, "history")
         self.assertIn("tags changed", out)
         self.assertEqual(set(self.hashes()), set(before))
+
+    def test_album_codes(self):
+        self.put("song.mp3", "other", "1.mp3")
+        b = self.on()
+        self.run_cmd(b, "tags set other album=Second", "TAG 1")
+        self.run_cmd(b, "tags")
+        self.run_cmd(b, "tags set 1-5 album=First", "TAG 5")
+        text = dsize._ANSI_RE.sub("", self.run_cmd(b, "tags"))
+        self.assertRegex(text, "A01  .*First")
+        self.assertRegex(text, "A02  .*Second")
+        self.run_cmd(b, "ls")                                   # the codes don't depend on the list on screen
+        self.assertIn("5 of 5 changed", self.run_cmd(b, "tags set A01 album=Renamed year=1959", "TAG 5"))
+        text = dsize._ANSI_RE.sub("", self.run_cmd(b, "tags"))
+        self.assertRegex(text, "A01  .*Renamed")                # a renamed album keeps its code
+        self.assertRegex(text, "A02  .*Second")
+        self.assertIn("Tags of 6 files", self.run_cmd(b, "tags set a01-a02 genre=X"))
+        self.assertIn("Tags of 6 files", self.run_cmd(b, "tags set A01 A02 genre=X"))
+        self.assertIn("no album A07", self.run_cmd(b, "tags set A07 genre=X", "TAG 1"))
+        self.assertIn("MOVE 1 ", self.run_cmd(b, "shelve music A02 to %s" % os.path.join(self.root, "M")))
+        self.assertRegex(dsize._ANSI_RE.sub("", self.run_cmd(b, "cover check")), "A02  .*Second")
+
+    def test_find_and_change_the_results(self):
+        b = self.on()
+        self.run_cmd(b, "tags")
+        self.run_cmd(b, "tags set 1-3 artist=\"Bj\u00f6rk\" year=1995", "TAG 3")
+        self.run_cmd(b, "tags set 4 artist=Moby year=1999 genre=Pop", "TAG 1")
+        for query, n in (("bjork", 3), ("artist=bjork year=1990-1995", 3), ("year=1999", 1), ("genre=", 4), ("moby pop", 1),
+                         ("cover=no", 5), ('"Song 2"', 1), ("year=1995 song.2", 0)):
+            out = self.run_cmd(b, "tags find %s" % query)
+            self.assertIn("%d of 5 files fit" % n if n else "Nothing fits", out, query)
+        self.run_cmd(b, "tags find artist=bjork")
+        self.assertIn("3 of 3 changed", self.run_cmd(b, "tags set all genre=Electronic", "TAG 3"))
+        self.assertIn("3 of 3 changed", self.run_cmd(b, 'tags replace artist "bj\u00f6rk" "B."', "TAG 3"))
+        self.assertEqual((self.tag(0)["artist"], self.tag(3)["artist"]), ("B.", "Moby"))
+        self.assertIn("Use:", self.run_cmd(b, "tags replace artist B. C."))
+        self.assertIn("not a tag dsize knows", self.run_cmd(b, "tags find colour=red"))
+
+    def test_any_picture_as_cover_and_cover_memory(self):
+        shutil.copyfile(os.path.join(LIBRARY, "cover.jpg"), self.put("cover.jpg", "scans", "IMG 77.jpg"))
+        self.make(os.path.join(self.lib, "scans"), "web.webp", b"RIFF1234WEBPVP8 ")
+        b = self.on()
+        self.run_cmd(b, "tags")
+        out = self.run_cmd(b, "cover images")
+        self.assertIn("2 pictures", out)
+        self.assertIn("can't be a cover", out)
+        with open(re.search(r"Cover page: (.*?\.html)", out).group(1), encoding="utf-8") as f:
+            self.assertIn("IMG%2077.jpg", f.read())
+        self.assertIn("no picture P09", self.run_cmd(b, "cover set A01 P09", "TAG 5"))
+        self.assertIn("not a JPEG or PNG", self.run_cmd(b, "cover set A01 P02", "TAG 5"))
+        self.assertIn("1 of 1 changed", self.run_cmd(b, "cover set 1 p01", "TAG 1"))         # the song numbers still work
+        self.assertIn("M01", self.run_cmd(b, 'cover mem add P01 "red one"'))
+        self.assertIn("already", self.run_cmd(b, "cover mem add 1"))                         # same picture: kept once
+        self.assertIn("red one", self.run_cmd(b, "cover mem"))
+        os.remove(os.path.join(self.lib, "scans", "IMG 77.jpg"))                             # memory has its own copy
+        b = self.browser()                                                                  # and outlives the session
+        self.run_cmd(b, "cd lib")
+        self.run_cmd(b, "tags")
+        self.assertIn("5 of 5 changed", self.run_cmd(b, "tags set A01 year=1959 cover=M01", "TAG 5"))
+        info = dsize.tag_info(self.song(4))
+        self.assertEqual((info.fields["year"], info.pics[0]["w"]), ("1959", 40))
+        self.run_cmd(b, "tags set A01 cover=", "TAG 5")
+        self.assertFalse(dsize.tag_info(self.song(4)).pics)
+        self.run_cmd(b, "cover mem note M01 blue sleeve")
+        self.assertIn("1 cover", self.run_cmd(b, "cover mem sleeve"))
+        self.assertIn("No cover in memory fits", self.run_cmd(b, "cover mem red"))
+        self.assertIn("Nothing was changed", self.run_cmd(b, "cover mem remove M01", "n"))
+        self.run_cmd(b, "cover mem remove M01", "y")
+        self.assertIn("No covers in memory", self.run_cmd(b, "cover mem"))
+        self.assertIn("no cover M01", self.run_cmd(b, "cover set A01 M01", "TAG 5"))
+
+    def test_mkv_is_explained(self):
+        b = self.on()
+        self.assertIn("You need it", self.run_cmd(b, "help mkv"))
 
     def test_film_names(self):
         n = dsize.film_name
@@ -7067,3 +7140,30 @@ class LibraryTest(Base):
         self.assertEqual(dsize.review_store().get(self.song(0))["size"], os.path.getsize(self.song(0)))
         self.assertEqual(b._mem_load()[0]["size"], os.path.getsize(self.song(0)))
         self.assertIn("artist", dsize.tag_info(self.song(0)).fields)
+
+
+class PstermTest(Base):
+    """2.2.1: a PowerShell window from dsize."""
+
+    def test_opens_here_and_runs_what_was_typed(self):
+        b = self.browser()
+        with mock.patch("subprocess.Popen") as popen, mock.patch.object(dsize, "IS_WIN", True), \
+                mock.patch.object(dsize, "is_elevated", lambda: False):
+            self.run_cmd(b, "psterm")
+            self.assertEqual(popen.call_args[0][0][-1], "-NoExit")
+            self.assertEqual(os.path.normcase(popen.call_args[1]["cwd"]), os.path.normcase(self.root))
+            out = self.run_cmd(b, 'psterm run winget install "Some App"')
+            self.assertEqual(popen.call_args[0][0][-2:], ["-Command", 'winget install "Some App"'])
+            self.assertIn("no control over", out)
+            self.assertIn("powershell.exe", popen.call_args[0][0][0])
+            popen.reset_mock()
+            self.assertIn("Use:", self.run_cmd(b, "psterm winget list"))
+            self.assertFalse(popen.called)
+
+    @unittest.skipUnless(dsize.IS_WIN, "Windows only")
+    def test_quotes_reach_powershell(self):
+        import subprocess
+        got = subprocess.run(dsize.psterm_args("Write-Output \"a b\" 'c  d'; exit"), stdout=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL, timeout=120)
+        self.assertEqual(got.stdout.decode().split("\n")[0].strip(), "a b")
+        self.assertIn(b"c  d", got.stdout)

@@ -4,6 +4,25 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.2.1] - 2026-12-29
+
+The Windows test of 2.2 passed, apart from one step whose instructions weren't clear. This release takes in the notes from that test. Everything under Library is still experimental and off until you switch it on.
+
+### Added
+- **Album codes.** `tags` gives every album a code, A01, A02 and so on, that means all its songs in every `tags`, `cover` and `shelve` command: `tags set A01 year=1959`, `cover set A02 auto`, `shelve music A01-A03 to D:\Music`. An album keeps its code until dsize closes, also after its name was changed. Two disc folders of one album share a code.
+- **`tags find`** searches all tags and file names from the current folder down (`tags find miles blue`), or only certain tags (`tags find artist="miles" year=1950-1959`, `genre=` for the ones without a genre, `cover=no`). Capitals and accents don't matter. The results are a numbered list, so `tags set all ...` changes them together. **`tags replace artist "old" "new"`** changes words inside a tag.
+- **`cover images`** finds every picture in the folder and below, whatever its name, shows them on a page and gives each a code: `cover set A01 P03`.
+- **`cover mem`** keeps covers with a comment, also after dsize closes: `cover mem add P03 "comment"`, then `cover set A01 M01` or `tags set A01 year=1959 cover=M01`. dsize keeps its own copy in its data folder.
+- **`psterm`** opens a PowerShell window in the current folder, and `psterm run <command>` runs a command in it, for example `psterm run winget install MoritzBunkus.MKVToolNix`. dsize runs only what was typed, and repeats the note about other people's downloads before an install. This is a normal command, not a Labs one.
+- **`help mkv`** explains what MKV files are and when MKVToolNix is worth installing.
+
+### Changed
+- `tags from name` says what it does before the preview, and its help has examples.
+- `cover mem` now means the cover memory. The covers of the files in the mem basket: `cover show mem`.
+
+### Tested
+- 6 new tests (465 in all). Windows retest: windows-retest-2.2.1.md.
+
 ## [2.2] - 2026-12-27
 
 Library: the second Labs feature. It shows and changes the tags and covers inside music and films, and sorts the files into folders by them. **It is experimental and off until you switch it on** (`labs on library`, then type `ENABLE LIBRARY`); while it is off, its commands don't exist and nothing about dsize changes.

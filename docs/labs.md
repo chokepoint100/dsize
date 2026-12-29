@@ -63,15 +63,18 @@ Go to a folder with music or films and type `tags`. `help library` has every opt
 
 **Tags**
 - `tags` lists the files album by album, numbered, and says what is missing. `tags 3` shows one file in full.
-- `tags set 1-12 album="Kind of Blue" year=1959` changes many files at once, `tags set album 3 genre=Jazz` the album
-  item 3 belongs to. `comment=` with nothing after it takes a tag off.
+- Each album has a code, A01, A02 and so on, that means all its songs until dsize closes: `tags set A01 genre=Jazz`.
+  `tags set 1-12 album="Kind of Blue" year=1959` changes many files at once.
+- `tags find miles`, `tags find year=1990-1999` or `tags find genre=` (without a genre) search from the folder down. The
+  results are a numbered list: `tags set all genre=Jazz`. `tags replace artist "old" "new"` changes words inside a tag. `comment=` with nothing after it takes a tag off.
 - `tags number`, `tags from name`, `tags from cue` and `tags rename` turn list order, file names and cue sheets into
   tags, or tags into file names.
 - dsize never goes online. Tags you looked up yourself go in with `tags save` (a table for Excel) and `tags load`.
 
-**Covers**: `cover 3` shows them on a page, `cover set album 3 front.jpg` puts one in, `cover set album 3 auto` takes the
+**Covers**: `cover 3` shows them on a page, `cover set A01 front.jpg` puts one in, `cover set A01 auto` takes the
 `cover.jpg` next to the songs, `cover check` lists albums with no cover, mixed covers or covers portable players often
-can't show.
+can't show. `cover images` finds any picture here and below and gives it a code (`cover set A01 P03`). `cover mem add P03
+"comment"` keeps a cover for later (`cover set A01 M01`); the copies are in `covers` in dsize's data folder.
 
 **Sorting**
 - `shelve music D:\Music` moves to `Album Artist\Album (Year)\01 Title.flac`. The album artist tag decides; without one,
@@ -80,7 +83,7 @@ can't show.
 - Covers, cue sheets, logs, subtitles and posters go along. Nothing is overwritten.
 
 **Formats**: MP3, FLAC, M4A/MP4/MOV, Ogg Vorbis and Opus are written by dsize itself. MKV needs the free MKVToolNix
-(`apps get mkvtoolnix`). WAV, AIFF, APE, WavPack, WMA, AVI and WebM are shown only.
+(`apps get mkvtoolnix`), only for changing tags inside the file; `help mkv` says when that is worth it. WAV, AIFF, APE, WavPack, WMA, AVI and WebM are shown only.
 
 **Safety**
 - Old and new values are shown first, and nothing changes until you type `TAG n` (or `MOVE n` for `shelve`).

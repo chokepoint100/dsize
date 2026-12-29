@@ -26,6 +26,7 @@ import io
 import json
 import math
 import os
+import pathlib
 import pickle
 import platform
 import random
@@ -39,7 +40,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.2"
+VERSION = "2.2.1"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -282,7 +283,7 @@ for _fam, _words in (
                    " unseal copy cut paste undo tweak lock unlock relock locks unzip zip"),
         ("tools", "match print ticked import export hash diskinfo bench threads whouses whouse whousing snap compare"
                   " rate review history safepoint"),
-        ("settings", "colours colors anim glyphs zebra apps plain theme terminal wt admin console version quit exit q help layout welcome")):
+        ("settings", "psterm colours colors anim glyphs zebra apps plain theme terminal wt admin console version quit exit q help layout welcome")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
 HINT_ALIASES = ("same", "big", "more", "all")       # aliases that are everyday words: never coloured as commands in hints
@@ -2826,6 +2827,24 @@ def is_elevated():
             except Exception:
                 pass
     return _elevated
+
+
+def psterm_args(command=""):
+    """2.2.1: the PowerShell that comes with Windows, by its full path (never one lying in the folder you are in)."""
+    exe = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return [exe, "-NoLogo", "-NoExit"] + (["-Command", command] if command else [])
+
+
+def open_psterm(folder, command=""):
+    """A new PowerShell window in folder. Returns None or a reason."""
+    import subprocess
+    env = dict((k, v) for k, v in os.environ.items() if not k.upper().startswith("DSIZE_C"))   # launcher notes stay here
+    try:
+        subprocess.Popen(psterm_args(command), cwd=folder if os.path.isdir(folder) else None, env=env,
+                         creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10), close_fds=True)
+    except (OSError, ValueError) as ex:
+        return getattr(ex, "strerror", None) or str(ex)
+    return None
 
 
 def launch(p):
@@ -14793,12 +14812,13 @@ class LabsMixin(object):
         return [s for s in subs if s.startswith(text)]
 
     def complete_tags(self, text, line, begidx, endidx):
-        subs = ["set", "number", "from name", "from cue", "rename", "save", "load", "here", "album", "mem"] + [
+        subs = ["find", "replace", "set", "number", "from name", "from cue", "rename", "save", "load", "here", "album", "mem"] + [
             k + "=" for k in LIB_FIELDS]
         return [s for s in subs if s.startswith(text)]
 
     def complete_cover(self, text, line, begidx, endidx):
-        return [s for s in ("set", "save", "check", "remove", "here", "album", "auto", "mem") if s.startswith(text)]
+        return [s for s in ("set", "images", "save", "check", "remove", "here", "album", "auto", "mem",
+                             "mem add", "mem note", "mem show", "mem remove") if s.startswith(text)]
 
     def complete_shelve(self, text, line, begidx, endidx):
         return [s for s in ("music", "movies", "here", "mem", "by album", "by artist", "by albumartist", "by year", "by title",
@@ -14890,6 +14910,10 @@ class LabsMixin(object):
             for feature, more in (("darkroom", "help darkroom"), ("library", "help library (or help lib)")):
                 if labs_on(feature):
                     builtins.print(T.hint("%s is on:  %s" % (feature.capitalize(), more)))
+            return True
+        if name in ("mkv", "mkvtoolnix") and labs_on("library"):
+            for line in MKV_HELP.splitlines():
+                builtins.print(T.hint(line))
             return True
         if name in ("tags", "tag", "cover", "covers", "shelve", "library") and labs_on("library"):
             for text in {"t": (TAGS_HELP,), "c": (COVER_HELP,), "s": (SHELVE_HELP,)}.get(
@@ -15522,7 +15546,7 @@ class LabsMixin(object):
         if labs_on("darkroom"):
             print(T.hint("mpv is the one Darkroom needs for video, music and HEIC; ExifTool and FFmpeg are optional."))
         if labs_on("library"):
-            print(T.hint("MKVToolNix is optional: only for changing tags and covers in MKV films."))
+            print(T.hint("MKVToolNix is optional: only for changing tags and covers inside MKV films (help mkv)."))
         print(T.hint("7-Zip is optional too: only for .7z and .rar in zip / unzip."))
         if any(not app_ready(n) for n in shown):
             print(T.c("warn", "  ! " + THIRD_PARTY_NOTE))
@@ -15538,7 +15562,7 @@ class LabsMixin(object):
             print("  " + line)
         print("  Official download page: %s" % info["page"])
         if IS_WIN:
-            print("  Or in a terminal:  winget install %s" % info["winget"])
+            print(T.hint("  Or with WinGet, from here:  psterm run winget install %s" % info["winget"]))
         print("  Portable dsize: unzip it into  %s" % os.path.join(app_dir(), "apps", n))
         print("  Then:  apps test %s   (dsize finds it and checks that it works with it)" % n)
         print(T.c("meta", "  dsize never downloads or installs anything itself."))
@@ -17599,11 +17623,38 @@ def cover_words(p):
     return "%s%s, %s" % (kind, " %d x %d" % (p["w"], p["h"]) if p["w"] else "", hs(p["bytes"]))
 
 
+def cover_mem_dir():
+    d = os.path.join(data_dir(), "covers")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def cover_mem_load():
+    """2.2.1: covers kept with a comment (cover mem): {"next": 3, "items": [{id, sha, file, note, words, added}]}."""
+    try:
+        with open(os.path.join(cover_mem_dir(), "covers.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        items = [x for x in d["items"] if re.match(r"^M\d{2,}$", x["id"]) and re.match(r"^[0-9a-f]{40}\.(jpg|png)$", x["file"])]
+        return {"next": max([int(d["next"])] + [int(x["id"][1:]) + 1 for x in items]), "items": items}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"next": 1, "items": []}
+
+
+def cover_mem_save(store):
+    p = os.path.join(cover_mem_dir(), "covers.json")
+    with open(p + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(store, f, ensure_ascii=False, indent=1)
+    os.replace(p + ".tmp", p)
+
+
 class LibraryMixin(object):
     """2.2 Labs: `tags`, `cover` and `shelve`. See the note for code reviewers above LIB_FIELDS: none of this is
     reachable until the user switches it on with `labs on library`."""
 
     _lib_groups = (None, [])          # (list name, [files of each row]) of the last cover check
+    _lib_codes = None                 # 2.2.1: OrderedDict code -> (key, [files]): A01 is one album until dsize closes
+    _lib_pics = ()                    # 2.2.1: the pictures P01, P02 ... of the last  cover images
+    ALBUM_CODE = re.compile(r"^a\d{2,4}(-a?\d{2,4})?(,a\d{2,4}(-a?\d{2,4})?)*,?$", re.I)
 
     def _library(self, w0, rest):
         if w0 == "tags":
@@ -17611,6 +17662,47 @@ class LibraryMixin(object):
         if w0 == "cover":
             return self._cover(rest)
         return self._shelve(rest)
+
+    # --- 2.2.1: album codes ---
+    def _album_codes(self, infos):
+        """Gives every album in infos its code (A01, A02 ...) -> {(home, album): code}. An album keeps its code while
+        dsize runs, also after its tags were changed: it is recognised by its name, else by its files."""
+        if self._lib_codes is None:
+            self._lib_codes = collections.OrderedDict()
+        codes, groups = self._lib_codes, collections.OrderedDict()
+        for i in infos:
+            if os.path.splitext(i.path)[1].lower() in LIB_AUDIO_EXT:
+                groups.setdefault(self._album_key(i), []).append(i.path)
+        by_key = dict((v[0], c) for c, v in codes.items())
+        by_file = dict((os.path.normcase(f), c) for c, v in codes.items() for f in v[1])
+        out = dict((k, by_key[k]) for k in groups if k in by_key)
+        for k, files in groups.items():
+            if k not in out:
+                seen = collections.Counter(by_file.get(os.path.normcase(f)) for f in files)
+                old = [c for c, _ in seen.most_common() if c and c not in out.values()]
+                out[k] = old[0] if old else "A%02d" % (len(codes) + 1)
+            codes[out[k]] = (k, files)
+        return out
+
+    @staticmethod
+    def _album_key(info):
+        return os.path.normcase(album_home(info.path)[0]), info.fields.get("album", "").lower()
+
+    def _album_code_files(self, text):
+        """'A01 A03-A05' -> the songs of those albums, all of them, as they are on disk now. None = message printed."""
+        files = []
+        for a, b in re.findall(r"a(\d+)(?:-a?(\d+))?", text.lower()):
+            for n in range(int(a), int(b or a) + 1):
+                code = "A%02d" % n
+                got = (self._lib_codes or {}).get(code)
+                here = [f for f in got[1] if os.path.isfile(lp(f))] if got else []
+                if not here:
+                    print("%s  %s" % ("There is no album %s." % code if not got else
+                                      "The songs of %s are not where they were." % code,
+                                      T.hint("tags  lists the albums here with their codes.")))
+                    return None
+                files += self._album_files(here[0], tag_info(here[0]).fields.get("album", ""))
+        return files
 
     # --- which files ---
     def _lib_split(self, text, paths=True):
@@ -17623,6 +17715,9 @@ class LibraryMixin(object):
                 n = 1
             elif w == "album":
                 n = 2 if len(toks) > 1 and toks[1][0].isdigit() else 1
+            elif self._is_code(w):
+                while n < len(toks) and self._is_code(toks[n][0]):
+                    n += 1
             elif w in ("mem", "memory", "basket", "review", "rated") or self.SEL_TOKEN.match(w):
                 n = 1
                 while n < len(toks) and (self.SEL_TOKEN.match(toks[n][0]) or (w in ("review", "rated") and
@@ -17633,6 +17728,11 @@ class LibraryMixin(object):
         if not n:
             return "", text.strip()
         return text[toks[0][1]:toks[n - 1][2]], text[toks[n - 1][2]:].strip()
+
+    def _is_code(self, word):
+        """A01, A01-A03 or A01,A04 (but a file or folder that really has this name wins while the code is not in use)."""
+        return bool(self.ALBUM_CODE.match(word)) and (
+            re.match(r"a\d+", word, re.I).group(0).upper() in (self._lib_codes or {}) or not os.path.exists(lp(self._abs_path(word))))
 
     @staticmethod
     def _lib_walk(folder, exts, deep=True):
@@ -17681,6 +17781,10 @@ class LibraryMixin(object):
         low = s.lower()
         if low in ("", "here", "."):
             files, where = self._lib_walk(self.cur.path(), exts), self.cur.path()
+        elif all(self._is_code(t) for t in low.split()):
+            files, where = self._album_code_files(low), s.upper()
+            if files is None:
+                return None
         elif low.split()[0] == "album":
             num = low.split()[1:]
             if not num:
@@ -17774,6 +17878,10 @@ class LibraryMixin(object):
         try:
             if w in ("set", "edit"):
                 return self._tags_set(rest)
+            if w in ("find", "search"):
+                return self._tags_find(rest)
+            if w == "replace":
+                return self._tags_replace(rest)
             if w in ("number", "renumber"):
                 return self._tags_number(rest)
             if w == "from":
@@ -17843,12 +17951,13 @@ class LibraryMixin(object):
         else:
             print(T.hint('Next: tags set <#> title="..." year=1999 | cover <#> | cover set <#> <picture file>'))
 
-    def _tags_list(self, infos, sel):
+    def _tags_list(self, infos, sel, found=False):
         cap, n = self._cap(500), 0
         last = None
         films = [i for i in infos if os.path.splitext(i.path)[1].lower() in LIB_VIDEO_EXT]
         songs = len(infos) - len(films)
         groups = collections.Counter(self._tag_group(i) for i in infos)
+        codes = self._album_codes(infos)
         for k, i in enumerate(infos, 1):
             if k > cap:
                 break
@@ -17861,8 +17970,8 @@ class LibraryMixin(object):
                 if film:
                     print("%sFilms and episodes%s  %s" % (C["b"], C["x"], T.c("meta", g[0])))
                 else:
-                    print("%s%s%s%s  %s  %s" % (
-                        C["b"], "%s - %s" % (g[2] or f.get("artist") or "(no artist)", f.get("album") or "(no album)"),
+                    print("%s  %s%s%s%s  %s  %s" % (
+                        T.c("group", codes[self._album_key(i)]), C["b"], "%s - %s" % (g[2] or f.get("artist") or "(no artist)", f.get("album") or "(no album)"),
                         " (%s)" % f["year"][:4] if f.get("year") else "", C["x"],
                         T.c("count", "%d song%s" % (groups[g], "" if groups[g] == 1 else "s")), T.c("meta", g[0])))
             pic = T.c("ok", "%-10s" % ("%dx%d" % (i.pics[0]["w"], i.pics[0]["h"]) if i.pics[0]["w"] else "yes")) \
@@ -17904,8 +18013,17 @@ class LibraryMixin(object):
         if ro:
             print(T.c("meta", "  %d can only be shown, not changed (tags <#> says why)" % ro))
         self._lib_remember("tags %s" % (sel or self.cur.path()), [i.path for i in infos])
-        print(T.hint('Next: tags 3 (every tag) | tags set 1-12 album="..." year=2001 | tags set album 3 genre=Jazz |'
-                     ' cover 3 | shelve music D:\\Music' if mus else
+        if found:
+            print(T.hint('Change what was found:  tags set all genre=Jazz | tags set 1-3 year=1959 | tags replace artist'
+                         ' "old words" "new words" all | cover set all P03' if mus else
+                         'Change what was found:  tags set all genre=Drama | tags replace title "old words" "new words" all'))
+            if mus:
+                print(T.c("meta", "  all = the rows above.  A code such as %s = every song of that album, found or not."
+                          % codes[self._album_key(mus[0])]))
+            return
+        code = codes[self._album_key(mus[0])] if mus else ""
+        print(T.hint('Next: tags 3 (every tag) | tags set 1-12 album="..." | tags set %s year=2001 (the whole album) |'
+                     ' tags find <words> | cover %s | shelve music D:\\Music' % (code, code) if mus else
                      'Next: tags 3 (every tag) | tags from name | tags set 2 title="..." year=1999 | cover set 2'
                      ' poster.jpg | shelve movies D:\\Films'))
 
@@ -17917,27 +18035,36 @@ class LibraryMixin(object):
         return d, i.fields.get("album", "").lower(), i.fields.get("albumartist", "")
 
     @staticmethod
-    def _tag_pairs(text):
-        """'artist=Miles Davis album="Kind of Blue"' -> OrderedDict. Raises TagError."""
+    def _pair_split(text, extra=()):
+        """'words artist=Miles Davis album="Blue"' -> ('words', [(field, 'Miles Davis'), ...]). Raises TagError."""
         text = re.sub(r"\balbum\s+artist\s*=", "albumartist=", text, flags=re.I)
         hide = re.sub(r'"[^"]*"', lambda m: '"' + "x" * (len(m.group(0)) - 2) + '"', text)
         got = list(re.finditer(r"(?:^|(?<=\s))([A-Za-z][\w-]*)=", hide))
-        if not got or text[:got[0].start()].strip():
-            raise TagError('say what to set, e.g.  tags set 1-12 album="Kind of Blue" year=1959')
-        out = collections.OrderedDict()
+        out = []
         for m, nxt in zip(got, got[1:] + [None]):
             k = m.group(1).lower()
             k = LIB_ALIASES.get(k, k)
-            if k not in LIB_FIELDS:
-                raise TagError("%s is not a tag dsize knows; use %s" % (m.group(1), ", ".join(LIB_FIELDS)))
+            if k not in LIB_FIELDS and k not in extra:
+                raise TagError("%s is not a tag dsize knows; use %s" % (m.group(1), ", ".join(list(LIB_FIELDS) + list(extra))))
             v = text[m.end():nxt.start() if nxt else len(text)].strip()
             if len(v) >= 2 and v[0] == v[-1] == '"':
                 v = v[1:-1]
+            out.append((k, v))
+        return (text[:got[0].start()] if got else text).strip(), out
+
+    @classmethod
+    def _tag_pairs(cls, text):
+        """'artist=Miles Davis cover=P03' -> OrderedDict of checked values (cover as typed). Raises TagError."""
+        words, pairs = cls._pair_split(text, ("cover",))
+        if words or not pairs:
+            raise TagError('say what to set, e.g.  tags set 1-12 album="Kind of Blue" year=1959')
+        out = collections.OrderedDict()
+        for k, v in pairs:
             t = re.match(r"^(\d+)\s*/\s*(\d+)$", v) if k in ("track", "disc") else None
             if t:
                 out[k], out[k + "total"] = tag_value(k, t.group(1)), tag_value(k + "total", t.group(2))
             else:
-                out[k] = tag_value(k, v)
+                out[k] = v if k == "cover" else tag_value(k, v)
         return out
 
     def _tags_set(self, text):
@@ -17948,8 +18075,95 @@ class LibraryMixin(object):
             return
         changes = self._tag_pairs(rest)
         files = self._lib_files(sel, LIB_AUDIO_EXT | LIB_VIDEO_EXT, "tags set")
-        if files is not None:
-            self._tag_apply([(p, changes, None) for p in files])
+        if files is None:
+            return
+        cover = changes.pop("cover", None)             # 2.2.1: cover=P03, cover=M01, cover=auto, cover= (off)
+        if cover:
+            items, bad = self._cover_items(files, changes, cover)
+            return self._tag_apply(items, bad)
+        self._tag_apply([(p, changes, None if cover is None else False) for p in files])
+
+    # --- 2.2.1: search, then change what was found ---
+    @staticmethod
+    def _fold(text):
+        """Upper case, accents and punctuation differences don't matter when searching: Bjork finds Bj\u00f6rk."""
+        t = unicodedata.normalize("NFKD", text.replace("\u2019", "'"))
+        return "".join(ch for ch in t if not unicodedata.combining(ch)).casefold()
+
+    @classmethod
+    def _tag_match(cls, info, words, pairs):
+        f = info.fields
+        text = [cls._fold(v) for v in f.values()] + [cls._fold(os.path.basename(info.path))]
+        if not all(any(w in t for t in text) for w in words):
+            return False
+        for k, v in pairs:
+            have = f.get(k, "")
+            if k == "cover":
+                if bool(info.pics) != (v.lower() in ("yes", "on", "any")):
+                    return False
+            elif not v:                                 # genre= : the ones without
+                if have:
+                    return False
+            elif k == "year" or k in LIB_NUMBERS:
+                m = re.match(r"^(\d+)\s*-\s*(\d+)$", v)
+                n = re.match(r"\d+", have)
+                if not n or not (int(m.group(1)) <= int(n.group(0)) <= int(m.group(2)) if m else
+                                 v.isdigit() and int(n.group(0)) == int(v)):
+                    return False
+            elif cls._fold(v) not in cls._fold(have):
+                return False
+        return True
+
+    def _tags_find(self, text):
+        words, pairs = self._pair_split(text, ("cover",))
+        toks = [a or b for a, b in re.findall(r'"([^"]*)"|(\S+)', words)]
+        exts = LIB_AUDIO_EXT | LIB_VIDEO_EXT
+        toks = [self._fold(t) for t in toks if t.strip()]
+        if not toks and not pairs:
+            for line in ('tags find <words>                    in any tag or file name, from this folder down:  tags find miles blue',
+                         'tags find artist="miles" year=1959   only in that tag; all of them must fit',
+                         'tags find year=1990-1999 | tags find genre= (the ones without a genre) | tags find cover=no',
+                         'Then change the results together:  tags set all genre=Jazz'):
+                print(T.hint(line))
+            return
+        files = self._lib_files("here", exts, "tags find")
+        infos = self._lib_read(files, "searching tags") if files else None
+        if infos is None:
+            return
+        hits = [i for i in infos if self._tag_match(i, toks, pairs)]
+        if not hits:
+            print("Nothing fits  %s  among %d files in %s and below." % (text, len(infos), self.cur.path()))
+            return
+        print("%s%d of %d files fit  %s%s" % (C["b"], len(hits), len(infos), text, C["x"]))
+        self._tags_list(hits, "find %s" % text, found=True)
+
+    def _tags_replace(self, text):
+        m = re.match(r'^([A-Za-z-]+)\s+"([^"]+)"\s+(?:with\s+)?"([^"]*)"\s*(.*)$', text)
+        any_ = ("title", "artist", "albumartist", "album", "genre", "composer", "comment")
+        k = m.group(1).lower() if m else ""
+        k = LIB_ALIASES.get(k, k)
+        if not m or k not in any_ + ("any", "description", "show"):
+            print(T.hint('Use:  tags replace <artist|album|title|...|any> "old words" "new words" [#s|A01]'
+                         '   (without #s: the tags list on screen)'))
+            return
+        files = self._lib_default(m.group(4).strip(), LIB_AUDIO_EXT | LIB_VIDEO_EXT, "tags replace")
+        infos = self._lib_read(files) if files else None
+        if infos is None:
+            return
+        rx, items = re.compile(re.escape(m.group(2)), re.I), []
+        for i in infos:
+            c = {}
+            for f in any_ if k == "any" else (k,):
+                new = re.sub(r"\s+", " ", rx.sub(lambda _: m.group(3), i.fields.get(f, ""))).strip()
+                if rx.search(i.fields.get(f, "")):
+                    c[f] = new
+            if c:
+                items.append((i.path, c, None))
+        if not items:
+            print('"%s" is not in the %s of these %d files.' % (m.group(2), "tags" if k == "any" else LIB_FIELDS[k].lower(),
+                                                              len(infos)))
+            return
+        self._tag_apply(items)
 
     def _tags_number(self, text):
         sel, rest = self._lib_split(text)
@@ -17996,6 +18210,8 @@ class LibraryMixin(object):
         files = self._lib_default(sel, LIB_AUDIO_EXT | LIB_VIDEO_EXT, "tags from name")
         if files is None:
             return
+        print("Reading the file names and filling the tags from them. The files keep their names.%s" % (
+            "" if pat is not None else " Songs keep the tags they have; only empty ones are filled."))
         items, bad = [], []
         if pat is not None:
             rx, fields, ups = name_pattern(pat)
@@ -18438,8 +18654,18 @@ class LibraryMixin(object):
         if not words or w in ("help", "?"):
             return self._labs_help("cover")
         both = LIB_AUDIO_EXT | LIB_VIDEO_EXT
-        if w == "set":
-            return self._cover_set(rest)
+        try:
+            if w == "set":
+                return self._cover_set(rest)
+            if w in ("images", "image", "pictures", "scan", "find"):
+                return self._cover_images(rest)
+            if w in ("mem", "memory"):
+                return self._cover_mem(rest)
+            if re.match(r"^[pm]\d{1,4}$", w) and not rest:
+                return self._cover_view([(w.upper(),) + self._cover_source(w, view=True)])
+        except TagError as ex:
+            print("%s%s." % (str(ex)[:1].upper(), str(ex)[1:]))
+            return
         if w in ("remove", "delete", "off"):
             files = self._lib_files(rest, both, "cover remove") if rest else None
             if not rest:
@@ -18472,13 +18698,211 @@ class LibraryMixin(object):
                                  ", progressive JPEG" if x["prog"] else ""))
         if not cells:
             return
-        page = html_page("dsize cover", "Covers", _esc(os.path.dirname(files[0])), "<div class=\"covers\">%s</div>" % "".join(cells),
+        self._cover_page(cells, os.path.dirname(files[0]))
+
+    @staticmethod
+    def _cover_page(cells, sub, note=""):
+        page = html_page("dsize cover", "Covers", _esc(sub), "%s<div class=\"covers\">%s</div>" % (note, "".join(cells)),
                          extra_css=".covers{display:flex;flex-wrap:wrap;gap:18px}figure{margin:0;max-width:420px}"
                                    "figure img{max-width:100%;border:1px solid var(--line);border-radius:6px}"
                                    "figcaption{padding:6px 2px;word-break:break-word}")
         out = write_report(page, "dsize-cover-%s" % time.strftime("%Y%m%d-%H%M%S"))
         why = open_report(out)
         print("Cover page: %s%s" % (out, "" if not why else "  (%s)" % why))
+
+    # --- 2.2.1: any picture here and below, and the cover memory ---
+    def _cover_images(self, rest):
+        """cover images [folder]: every picture from this folder down gets a code P01, P02 ... and shows on a page."""
+        folder = self.cur.path() if rest.lower() in ("", "here", ".") else self._abs_path(rest)
+        if not os.path.isdir(lp(folder)):
+            print("%s is not a folder." % folder)
+            return
+        job = Job("looking for pictures").start()
+        found = []
+        try:
+            for p in self._lib_walk(folder, WEB_IMAGE_EXT - {".ico"}):
+                job.set(len(found), os.path.basename(p))
+                try:
+                    with open(lp(p), "rb") as f:
+                        d = picture_info(f.read(1 << 20))     # enough to get past camera data in front of the size
+                    d["bytes"] = os.path.getsize(lp(p))
+                except OSError:
+                    continue
+                found.append((p, d))
+        except KeyboardInterrupt:
+            print("(stopped - showing what was found)")
+        finally:
+            job.close()
+        if not found:
+            print("No pictures (JPEG, PNG, WebP, GIF, BMP, AVIF) in %s and below." % folder)
+            return
+        self._lib_pics = [p for p, _ in found]
+        print("%s%d picture%s in %s and below%s" % (C["b"], len(found), "" if len(found) == 1 else "s", folder, C["x"]))
+        cells, cap, last = [], self._cap(200), None
+        for n, (p, d) in enumerate(found, 1):
+            code = "P%02d" % n
+            usable = d["mime"] in ("image/jpeg", "image/png") and d["w"]
+            words = cover_words(d) if d["mime"] else hs(d["bytes"])
+            why = "" if usable else "can't be a cover: save it as JPEG first (Paint can)"
+            if n <= cap:
+                sub = os.path.dirname(p)
+                if sub != last:
+                    last = sub
+                    print("  %s" % T.c("meta", sub))
+                print("  %s  %-28s %s%s" % (T.c("group", code), words, os.path.basename(p), T.c("warn", "  " + why) if why else ""))
+            if n <= 300:
+                cells.append('<figure><img loading="lazy" alt="%s" src="%s"><figcaption><b>%s</b> %s<br><span class="meta">%s%s'
+                             '</span></figcaption></figure>' % (
+                                 _esc("%s: %s" % (code, os.path.basename(p))), _esc(pathlib.Path(p).as_uri()), code,
+                                 _esc(os.path.relpath(p, folder)), _esc(words), _esc("; " + why if why else "")))
+        if len(found) > cap:
+            print(T.c("meta", "  ... and %d more; their codes work too" % (len(found) - cap)))
+        self._cover_page(cells, folder, "<p>In dsize, use the code of a picture:  cover set A01 P01</p>")
+        code = next(iter(self._lib_codes)) if self._lib_codes else "A01"
+        print(T.hint("Next: cover set %s P01 (picture P01 on album %s; tags lists the albums) | cover P01 (view it) |"
+                     " cover mem add P01 \"comment\"" % (code, code)))
+        print(T.c("meta", "  The numbered list you had before still works: cover set 1-3 P01."))
+
+    def _cover_source(self, word, view=False):
+        """'P03', 'M01' or a picture file -> (mime, bytes, words, where it is from). Raises TagError."""
+        w = word.strip().strip('"')
+        m = re.match(r"^([pm])(\d{1,4})$", w, re.I)
+        if m and m.group(1).lower() == "p":
+            n = int(m.group(2))
+            if not 1 <= n <= len(self._lib_pics):
+                raise TagError("there is no picture P%02d - cover images  lists the pictures here and below" % n)
+            w = self._lib_pics[n - 1]
+            if view:                                # to look at, any picture will do
+                try:
+                    with open(lp(w), "rb") as f:
+                        data = f.read(64 << 20)
+                except OSError as ex:
+                    raise TagError("can't read %s: %s" % (w, ex.strerror or ex))
+                d = _pic(3, data)
+                return d["mime"] or "image/avif", data, cover_words(d), w
+        elif m:
+            it = next((x for x in cover_mem_load()["items"] if x["id"] == "M%02d" % int(m.group(2))), None)
+            if it is None:
+                raise TagError("there is no cover %s in memory - cover mem  lists them" % w.upper())
+            return self._cover_load(os.path.join(cover_mem_dir(), it["file"])) + (
+                "%s%s" % (it["id"], " (%s)" % it["note"] if it.get("note") else ""),)
+        else:
+            w = self._abs_path(w)
+        return self._cover_load(w) + (w,)
+
+    def _cover_items(self, files, changes, word):
+        """(items, bad) for _tag_apply: this picture (or auto: the one next to each file) plus other tag changes."""
+        items, bad, cache = [], [], {}
+        for p in files:
+            src = self._cover_beside(p) if word.lower() == "auto" else word
+            if src is None:
+                bad.append((p, "no cover.jpg, folder.jpg or poster next to it (cover images  finds others)"))
+                continue
+            if src not in cache:
+                cache[src] = self._cover_source('"%s"' % src)
+            items.append((p, changes, cache[src][:3]))
+        for mime, data, words, where in cache.values():
+            print("  %s  %s" % (where, words))
+            for w in self._cover_worries([_pic(3, data)]):
+                print("  %s %s" % (T.mark("warn"), w))
+        return items, bad
+
+    def _cover_view(self, covers):
+        """covers: [(code, mime, data, words, where)] on a page."""
+        cells = []
+        for code, mime, data, words, where in covers:
+            print("  %s  %s  %s" % (T.c("group", code), words, where))
+            cells.append('<figure><img alt="%s" src="data:%s;base64,%s"><figcaption><b>%s</b> %s<br><span class="meta">%s</span>'
+                         '</figcaption></figure>' % (_esc("%s: %s" % (code, where)), mime, base64.b64encode(data).decode(),
+                                                     code, _esc(where), _esc(words)))
+        self._cover_page(cells, "")
+
+    def _cover_mem(self, rest):
+        """cover mem [words] | add <P01|A01|#|file> [comment] | note M01 <comment> | show [M01] | remove M01"""
+        store = cover_mem_load()
+        toks = re.findall(r'"[^"]*"|\S+', rest)
+        w = toks[0].lower() if toks else ""
+        tail = rest.split(None, 1)[1].strip() if len(toks) > 1 else ""
+        if w in ("add", "keep", "save"):
+            m = re.match(r'^("[^"]+"|\S+)\s*(.*)$', tail)
+            if not m:
+                print(T.hint('Use:  cover mem add <P01|A01|3|"picture file"> "comment"'))
+                return
+            auto = ""
+            what, note = m.group(1), re.sub(r"\s+", " ", m.group(2).strip().strip('"'))[:200]
+            if self._is_code(what) or what.isdigit():                       # the cover inside that album or file
+                files = self._lib_files(what, LIB_AUDIO_EXT | LIB_VIDEO_EXT, "cover mem add")
+                if files is None:
+                    return
+                info = next((i for i in (tag_info(p, keep=True) for p in files) if i.pics), None)
+                if info is None:
+                    print("There is no cover in %s." % what.upper())
+                    return
+                x = info.pics[0]
+                if x["mime"] not in ("image/jpeg", "image/png"):
+                    raise TagError("that cover is not a JPEG or PNG picture")
+                mime, data, words = x["mime"], x["data"], cover_words(x)
+                auto = " - ".join(v for v in (info.fields.get("albumartist") or info.fields.get("artist"),
+                                                      info.fields.get("album") or info.fields.get("title")) if v)[:200]
+            else:
+                mime, data, words, _ = self._cover_source(what)
+            sha = hashlib.sha1(data).hexdigest()
+            old = next((x for x in store["items"] if x["sha"] == sha), None)
+            if old:
+                old["note"] = note or old["note"] or auto
+                cover_mem_save(store)
+                print("%s is this picture already.%s" % (old["id"], "  Comment: %s" % old["note"] if old["note"] else ""))
+                return
+            note = note or auto
+            it = {"id": "M%02d" % store["next"], "sha": sha, "note": note, "words": words, "added": time.strftime("%Y-%m-%d"),
+                  "file": sha + (".png" if mime == "image/png" else ".jpg")}
+            with open(os.path.join(cover_mem_dir(), it["file"]), "wb") as f:
+                f.write(data)
+            store["next"] += 1
+            store["items"].append(it)
+            cover_mem_save(store)
+            print("%s %s  %s%s" % (T.mark("done"), T.c("group", it["id"]), words, "  " + note if note else ""))
+            print(T.hint("Use it any time:  cover set A01 %s | tags set A01 year=1959 cover=%s | cover mem note %s <comment>" % (
+                (it["id"],) * 3)))
+            return
+        if w in ("note", "comment", "remove", "delete", "forget"):
+            m = re.match(r"^(m\d{1,4})\s*(.*)$", tail, re.I)
+            it = next((x for x in store["items"] if m and x["id"] == "M%02d" % int(m.group(1)[1:])), None)
+            if it is None:
+                print(T.hint("Say which one:  cover mem %s M01   (cover mem  lists them)" % w))
+                return
+            if w in ("note", "comment"):
+                it["note"] = re.sub(r"\s+", " ", m.group(2).strip().strip('"'))[:200]
+                cover_mem_save(store)
+                print("%s %s  %s" % (T.mark("done"), it["id"], it["note"] or "(no comment)"))
+                return
+            if input("Forget %s%s? Covers already in files stay. [y/N] " % (
+                    it["id"], " (%s)" % it["note"] if it["note"] else "")).strip().lower() not in ("y", "yes"):
+                print("Nothing was changed.")
+                return
+            store["items"].remove(it)
+            cover_mem_save(store)
+            try:
+                os.remove(os.path.join(cover_mem_dir(), it["file"]))
+            except OSError:
+                pass
+            print("%s %s forgotten." % (T.mark("done"), it["id"]))
+            return
+        show = w in ("show", "view")
+        want = self._fold(tail if show else "" if w == "list" else rest)
+        items = [x for x in store["items"] if all(k in self._fold("%s %s" % (x["id"], x["note"])) for k in want.split())]
+        if not items:
+            print("No cover in memory fits  %s." % want if store["items"] else "No covers in memory yet.")
+            print(T.hint('Keep one:  cover mem add P01 "comment" (from cover images) | cover mem add A01 (the cover of an album)'))
+            return
+        if show:
+            return self._cover_view([(x["id"],) + self._cover_source(x["id"]) for x in items[:60]])
+        print("%s%d cover%s in memory%s" % (C["b"], len(items), "" if len(items) == 1 else "s", C["x"]))
+        for x in items:
+            print("  %s  %-28s %s  %s" % (T.c("group", x["id"]), x["words"], T.c("date", x["added"]), x["note"] or
+                                          T.c("meta", "(no comment)")))
+        print(T.hint("Next: cover set A01 %s | cover mem show (see them) | cover mem note %s <comment> | cover mem remove %s" % (
+            (items[0]["id"],) * 3)))
 
     @staticmethod
     def _cover_load(p):
@@ -18520,30 +18944,13 @@ class LibraryMixin(object):
     def _cover_set(self, text):
         sel, rest = self._lib_split(text)
         if not sel or not rest:
-            print(T.hint("Use:  cover set <#s|album 3|here> <picture file>   or   cover set <...> auto  (the cover.jpg or"
-                         " folder.jpg next to the songs)"))
+            print(T.hint("Use:  cover set <A01|#s|here> <picture>   picture = a file | P03 (from cover images) | M01 (from cover"
+                         " mem) | auto (the cover.jpg or folder.jpg next to the songs)"))
             return
         files = self._lib_files(sel, LIB_AUDIO_EXT | LIB_VIDEO_EXT, "cover set")
         if files is None:
             return
-        items, bad, cache = [], [], {}
-        try:
-            for p in files:
-                src = self._cover_beside(p) if rest.lower() == "auto" else self._abs_path(rest)
-                if src is None:
-                    bad.append((p, "no cover.jpg, folder.jpg or poster next to it"))
-                    continue
-                if src not in cache:
-                    cache[src] = self._cover_load(src)
-                items.append((p, {}, cache[src]))
-        except TagError as ex:
-            text = str(ex)
-            print("%s%s." % (text[:1].upper(), text[1:]))
-            return
-        for src, (mime, data, words) in cache.items():
-            print("  %s  %s" % (src, words))
-            for w in self._cover_worries([_pic(3, data)]):
-                print("  %s %s" % (T.mark("warn"), w))
+        items, bad = self._cover_items(files, {}, rest.strip('"'))
         self._tag_apply(items, bad)
 
     @staticmethod
@@ -18566,8 +18973,9 @@ class LibraryMixin(object):
         if infos is None:
             return
         groups = collections.OrderedDict()
+        codes = self._album_codes(infos)               # 2.2.1: the same codes as in  tags
         for i in infos:
-            k = i.path if film else (album_home(i.path)[0], i.fields.get("album", "").lower())
+            k = i.path if film else self._album_key(i)
             groups.setdefault(k, []).append(i)
         rows, members, lines = [], [], []
         for k, g in groups.items():
@@ -18586,8 +18994,8 @@ class LibraryMixin(object):
             f = g[0].fields
             folder = g[0].path if film else album_home(g[0].path)[0]
             if any(not i.why for i in none) and self._cover_beside(g[0].path):
-                say.append("a picture is next to it: cover set %s %d auto" % ("" if film else "album", len(rows) + 1))
-            lines.append((f.get("title" if film else "album") or "(no %s)" % ("title" if film else "album"),
+                say.append("a picture is next to it: cover set %s auto" % (len(rows) + 1 if film else codes[k]))
+            lines.append(("" if film else codes[k], f.get("title" if film else "album") or "(no %s)" % ("title" if film else "album"),
                           "" if film else _most([i.fields.get("albumartist") or i.fields.get("artist") for i in g]), say, folder))
             size = sum(i.size for i in g)
             rows.append(("file" if film else "folder", size, hist_mtime(folder), folder))
@@ -18598,8 +19006,8 @@ class LibraryMixin(object):
                 T.mark("done"), len(groups), what, "" if len(groups) == 1 else "s"))
             return
         print("%s%d of %d %ss need a look%s" % (C["b"], len(rows), len(groups), what, C["x"]))
-        for n, (name, artist, say, folder) in enumerate(lines[:self._cap(200)], 1):
-            print("%s  %s%s  %s" % (self._rn(n, folder, 4), artist + " - " if artist else "", name, T.c("meta", folder)))
+        for n, (code, name, artist, say, folder) in enumerate(lines[:self._cap(200)], 1):
+            print("%s  %s%s%s  %s" % (self._rn(n, folder, 4), T.c("group", code) + "  " if code else "", artist + " - " if artist else "", name, T.c("meta", folder)))
             for s in say:
                 print("         %s" % T.c("warn", s.replace("  ", " ")))
         if len(lines) > 200:
@@ -18608,7 +19016,8 @@ class LibraryMixin(object):
         self.remember(desc, rows)
         self._lib_groups = (desc, members)
         print(T.hint("Next: cover set 2 poster.jpg | cover set 2 auto | cover 2" if film else
-                     "Next: cover set album 2 auto | cover set album 2 D:\\Downloads\\front.jpg | cover album 2 | show 2"))
+                     "Next: cover images (every picture here and below) | cover set %s P01 | cover set %s auto | cover %s"
+                     % ((lines[0][0],) * 3)))
 
     def _cover_save(self, text):
         m = re.search(r'\s+as\s+("[^"]+"|\S+)\s*$', text, re.I)
@@ -18900,7 +19309,7 @@ class LibraryMixin(object):
             print(T.c("meta", "%d already in the right place." % inplace))
         dup = [v for v in taken.values() if len(v) > 1]
         if dup:
-            notes.append("%s%d files would get the same name as another; they arrive as 'name (2)' (an identical one is left"
+            notes.append("%sSame new name more than once (%d): the later ones arrive as 'name (2)' (an identical one is left"
                          " where it is).%s" % (C["y"], sum(len(v) - 1 for v in dup), C["x"]))
         total = sum(x[1] for x in plan)
         need = sum(x[1] for x in plan if copy or not same_volume(x[3], dest))
@@ -19002,14 +19411,22 @@ class LibraryMixin(object):
 TAGS_HELP = r"""tags [here|#s|album 3|mem|path] [music|films]
                  Library (Labs, experimental): the tags inside your music and films, numbered, album by album: track, title,
                  artist, cover size, format, and what is missing. tags 3 shows every tag of one file.
+                 Each album has a code, A01, A02 ... that means all its songs in every tags, cover and shelve command:
+                 tags set A01 year=1959 | cover A02 | shelve music A01-A03 to D:\Music. It stays the same until dsize closes.
+tags find <words>                look for words in all tags and file names, from this folder down
+tags find artist="miles" year=1959 | year=1990-1999 | genre= (without a genre) | cover=no      in those tags only
+                 The results are a numbered list, so change them together:  tags set all genre=Jazz
+tags replace <artist|album|title|genre|any> "old words" "new words" [#s|A01]     inside the tags of the list on screen
 tags set <#s|album 3|here> title="..." artist="..." albumartist= album= track=3/12 disc=1/2 year= genre= composer=
                  comment= description= show= season= episode=
                  change one file or many at once (a whole album: tags set album 3 year=1999). An empty value (comment=)
-                 takes the tag off. album = the album of this folder, album 3 = the album item 3 belongs to
+                 takes the tag off. album 3 = the album item 3 belongs to. cover=P03, cover=M01 or cover=auto sets the
+                 cover in the same go
 tags number <#s|album 3> [from 5] [total]      track 1, 2, 3 in list order, starting again in each folder
 tags from name "%n - %t" [#s]    fill tags from the file names; with folders too: "%A/%b (%y)/%n %t"
-tags from name [#s]              no pattern: songs get only their empty tags filled; films get title and year, or show,
-                 season and episode (Show.S01E02, 1x02), as their names say
+                 "02 - Blue.mp3" with "%n - %t" gives track 2, title Blue. The files keep their names.
+tags from name [#s]              the same without a pattern: dsize works it out. Heat.1995.1080p.mkv gives title Heat, year
+                 1995; Lost.S01E02.mkv gives show Lost, season 1, episode 2; songs get only their empty tags filled
 tags from cue <album.cue> [#s]   titles, artists and numbers from a cue sheet (one file per track)
 tags rename "%n %t" [#s] [dry]   rename the files from their tags (typed RENAME n, like rename)
                  fields: %n track  %d disc  %t title  %a artist  %A album artist  %b album  %y year  %g genre
@@ -19017,20 +19434,35 @@ tags rename "%n %t" [#s] [dry]   rename the files from their tags (typed RENAME 
 tags save [#s|here] [file.csv]   the tags as a table for Excel | tags load <file.csv> [#s]   read it back: rows are
                  matched by file name, empty cells change nothing, a - takes a tag off. Paste in what you looked up
                  yourself: dsize never goes online.
-   writes        MP3, FLAC, M4A/MP4/MOV, Ogg Vorbis, Opus; MKV with the free MKVToolNix (apps). Shown only: WAV, AIFF,
+   writes        MP3, FLAC, M4A/MP4/MOV, Ogg Vorbis, Opus; MKV with the free MKVToolNix (help mkv). Shown only: WAV, AIFF,
                  APE, WavPack, WMA, AVI, WebM.
    safety        you always see old and new values and type TAG n. A checked new copy replaces the file only when its
                  sound and picture are byte for byte the same (MKV: changed in place by MKVToolNix, read again after).
                  undo puts back the exact old file (MKV: the old tags and cover)."""
 
-COVER_HELP = r"""cover <#s|album 3>                 Library (Labs, experimental): show the covers inside the files on a page, with their size
+COVER_HELP = r"""cover <#s|A01>                     Library (Labs, experimental): show the covers inside the files on a page, with their size
 cover set <#s|album 3|here> <picture.jpg>    put a JPEG or PNG you downloaded on one song, an album or a film (poster)
+cover images [folder]                        every picture in this folder and below, whatever its name, on a page. Each has
+                 a code:  cover set A01 P03  puts picture P03 on album A01. cover P03 shows one
+cover mem add <P03|A01|#|file> "comment"     keep a cover in memory with a comment, also after dsize closes
+cover mem [words] | cover mem show           list them (or those whose comment fits) | see them.  cover set A01 M02 uses one,
+                 also on another day. cover mem note M02 "new comment" | cover mem remove M02
 cover set <#s|album 3|here> auto             use the cover.jpg / folder.jpg (films: name-poster.jpg, poster.jpg) next to it
 cover save <#s|album 3> [as cover.jpg]       write the cover as folder.jpg next to the songs (never overwrites)
 cover remove <#s|album 3>                    take the front cover off
 cover check [here|#s|path] [films]           albums with no cover, mixed covers, or covers portable players often can't
-                 show (over 1500 pixels or 1 MB, progressive JPEG). Then:  cover set album 2 auto
+                 show (over 1500 pixels or 1 MB, progressive JPEG). Then:  cover set A02 auto
                  Changes ask for TAG n and undo puts the old cover back. (help tags)"""
+
+MKV_HELP = r"""MKV: what it is and when you need MKVToolNix
+  What it is     .mkv is a kind of film file, like .mp4. Many films, episodes and disc copies are MKV. Songs are MP3,
+                 FLAC and so on, so for music you need nothing extra.
+  Without it     dsize lists MKV files and shows their tags and poster, renames them, sorts them with shelve movies, and
+                 plays them. None of that needs MKVToolNix.
+  You need it    only to change the tags or poster inside an MKV file: tags set, tags from name, cover set.
+  Worth it?      Only if your player shows the title or poster from inside the file. Media programs such as Plex, Kodi and
+                 Jellyfin go mainly by file and folder names, so shelve movies is enough for them.
+  How            apps get mkvtoolnix   (or: psterm run winget install MoritzBunkus.MKVToolNix), then apps test mkvtoolnix"""
 
 SHELVE_HELP = r"""shelve music [#s|mem|here|<folder> to] <folder> [by album|artist|albumartist|year] [names] [copy]
                  Library (Labs, experimental): sort music into folders by its tags. Default source: this folder and below.
@@ -19662,6 +20094,30 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
             print("  %-14s %s" % (k, v))
         print(T.hint("  wt test  checks this PC's own Windows Terminal the same way"))
 
+    def do_psterm(self, arg):
+        """psterm                  open a PowerShell window in the folder you are in (dsize stays open)
+psterm run <command>    the same, and run that command there: psterm run winget install MoritzBunkus.MKVToolNix
+                 The window stays open, so you can read the result. dsize runs exactly what you typed and nothing else.
+                 If dsize runs as Administrator, so does the new window."""
+        words = arg.strip().split(None, 1)
+        w = words[0].lower() if words else ""
+        command = words[1].strip() if len(words) > 1 else ""
+        if words and (w != "run" or not command):
+            print(T.hint("Use:  psterm   (a PowerShell window here)   or   psterm run <command>   e.g. psterm run winget list"))
+            return
+        if not IS_WIN:
+            print("psterm opens PowerShell windows, so it works only on Windows.")
+            return
+        if re.search(r"\b(winget|choco|scoop)(\.exe)?\s+(install|upgrade)\b", command, re.I):
+            print(T.c("warn", "  ! " + THIRD_PARTY_NOTE))
+        why = open_psterm(self.cur.path(), command)
+        if why:
+            print("%s Could not open PowerShell: %s" % (T.mark("error"), why))
+            return
+        print("%s PowerShell opened in a new window%s.%s" % (
+            T.mark("done"), " and runs:  %s" % command if command else " in %s" % self.cur.path(),
+            T.c("warn", "  It runs as Administrator, like dsize.") if is_elevated() else ""))
+
     def do_wt(self, arg):
         """wt [on|off|test|now]   the PC's own Windows Terminal for double-click starts (dsize.cmd, dsize-admin.cmd):
                  on = there instead of dsize's own window, off = the classic console window. Remembered.
@@ -19940,7 +20396,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
                     "sort", "lookup", "whouses", "whouse", "whousing", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
                     "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames", "import",
                     "relock", "props", "unzip", "zip", "apps", "zebra", "sift", "labs", "tags", "tag", "cover", "covers",
-                    "shelve")
+                    "shelve", "psterm")
 
     MORE_STEP = 20
 
@@ -29146,6 +29602,7 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         print("          terminal [own|pc|classic|look <name>|size <n>|now|test|reset] (dsize's own window: colours, text size)")
         print("          wt [on|off|test|now] (the PC's own Windows Terminal instead) | admin (reopen as Administrator)")
         print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
+        print("          psterm (a PowerShell window here) | psterm run <command>, e.g. psterm run winget list")
         print("          version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
         if any(labs_on(f) for f in LABS_FEATURES):     # shown only after the user switched a Labs feature on
@@ -29164,8 +29621,12 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
             builtins.print(T.c("meta", "-- Labs: Library --"))
             print("%sLibrary %s  tags [here|#s|album 3] | tags set <#s|album 3> title= artist= album= year= ... | tags number"
                   " <#s> | tags from name [\"%%n - %%t\"]" % (C["b"], C["x"]))
+            print("          tags find <words> | tags find artist= year= ... (then: tags set all ...) | tags replace <tag> \"old\""
+                  " \"new\"   -   A01 = a whole album")
             print("          tags from cue <file> | tags rename \"%n %t\" | tags save [file.csv] | tags load <file.csv>")
-            print("          cover <#s> | cover set <#s|album 3> <picture|auto> | cover save <#> | cover remove <#> | cover check")
+            print("          cover <#s> | cover set <A01|#s> <file|P03|M01|auto> | cover save <#> | cover remove <#> | cover check")
+            print("          cover images [folder] (P01 ...: any picture here and below) | cover mem [add <P01|A01> \"comment\"]"
+                  " (M01 ...: kept covers)")
             print("          shelve music <folder> [by album|artist|albumartist|year] | shelve movies <folder>"
                   " [by title|year|genre]   (help library, or help lib)")
         print("Other names: big = offenders | colors = colours | ren, renames = rename | whouse, whousing = whouses"
@@ -29199,8 +29660,8 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         if labs_on("darkroom"):            # each feature that is on: its own line under Labs
             print("%s  Darkroom%s  sift (rate photos, videos, music with one key) | sift trueflac | help sift" % (b, x))
         if labs_on("library"):
-            print("%s  Library %s  tags (inside music and films) | tags set <#s> album=... | cover check |"
-                  " shelve music <folder> | help lib" % (b, x))
+            print("%s  Library %s  tags (inside music and films) | tags find <words> | tags set A01 year=... | cover images |"
+                  " shelve | help lib" % (b, x))
         print("Numbers: 3 | 1-5 | 1,4,7 | all.   Nothing is deleted or moved until you see the list and type the phrase.")
         print("More: help adv  (every command: lock, seal, hunt, review, rename rules ...) | help <command>  (e.g.  help dupes)")
 
