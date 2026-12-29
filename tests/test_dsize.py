@@ -6419,6 +6419,72 @@ class TestLabsDarkroom(Base):
         self.assertIn("3 of 3 done", out)
         self.assertIn("No Darkroom rejects", self.run_cmd(b, "sift rejects"))
 
+    # --- 2.2.1: RAW and JPEG rated separately ---
+    def test_raw_apart_rates_and_sorts_each_file(self):
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift xmp on")
+        out = self.run_cmd(b, "sift raw apart")
+        self.assertIn("rated separately", out)
+        out = self.run_cmd(b, "sift photos")
+        self.assertIn("1 RAW+JPEG pair rated separately", out)
+        s = b.sift
+        names = [os.path.basename(it["show"]) for it in s.items]
+        self.assertEqual(sorted(names), ["IMG_1.JPG", "IMG_1.NEF", "IMG_2.jpg", "IMG_3.CR3"])
+        j, n = names.index("IMG_1.JPG"), names.index("IMG_1.NEF")
+        self.assertEqual(n, j + 1)                                       # side by side, JPEG first
+        st = s.state()["items"]
+        self.assertEqual([x["name"] for x in st if x["raw"]], [x for x in names if not x.lower().endswith(".jpg")])
+        self.assertIn('id="rawb"', dsize.SIFT_PAGE)
+        s.rate(j, "D")
+        s.rate(n, "5")
+        rv = dsize.review_store()
+        self.assertEqual((rv.rating(s.items[j]["show"]), rv.rating(s.items[n]["show"])), ("D", "5"))
+        with open(os.path.join(self.pics, "IMG_1.xmp"), encoding="utf-8") as f:
+            self.assertIn('xmp:Rating="5"', f.read())                    # the RAW's own sidecar
+        with open(os.path.join(self.pics, "IMG_1.JPG.xmp"), encoding="utf-8") as f:
+            self.assertIn('xmp:Rating="-1"', f.read())
+        s.go(n)
+        self.assertIn("now: [RAW] IMG_1.NEF", dsize._ANSI_RE.sub("", self.run_cmd(b, "sift status")))
+        self.run_cmd(b, "sift rejects")                                  # the RAW and its sidecar are no rejects
+        self.assertEqual(sorted(os.path.basename(r[3]) for r in b.last_rows[1]), ["IMG_1.JPG", "IMG_1.JPG.xmp"])
+        best = os.path.join(self.tmp, "best")
+        self.run_cmd(b, "sift split %s" % best, "MOVE 2", "MOVE 2")
+        self.assertEqual(sorted(os.listdir(best)), ["IMG_1.NEF", "IMG_1.xmp"])
+        self.assertFalse(os.path.exists(os.path.join(self.pics, "IMG_1.JPG")))
+
+    def test_raw_switch_in_an_open_session(self):
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift photos")
+        s = b.sift
+        pair = next(i for i, it in enumerate(s.items) if it["pair"])
+        self.assertFalse(any(x["raw"] for x in s.state()["items"]))      # together: nothing is marked
+        s.go(pair)
+        s.rate(pair, "3")
+        out = self.run_cmd(b, "sift raw apart")
+        self.assertIn("The open session follows", out)
+        self.assertEqual(len(s.items), 4)
+        self.assertEqual(os.path.basename(s.items[s.pos]["show"]), "IMG_1.JPG")
+        ans = self._post(s.url, "rate", {"i": pair + 1, "r": "1", "g": 0})      # a page with the old numbers
+        self.assertTrue(ans["stale"])
+        raw = os.path.join(self.pics, "IMG_1.NEF")
+        self.assertEqual(dsize.review_store().rating(raw), "3")
+        self._post(s.url, "rate", {"i": pair + 1, "r": "1", "g": s.gen})
+        self.assertEqual(dsize.review_store().rating(raw), "1")
+        out = self.run_cmd(b, "sift raw together")
+        self.assertIn("two different ratings stay", out)                 # joining would lose one
+        self.assertEqual(len(s.items), 4)
+        s.undo()
+        s.undo()                                                         # both files as before the first rating
+        self.assertIsNone(dsize.review_store().rating(raw))
+        self.run_cmd(b, "sift stop")
+        self.run_cmd(b, "sift resume")
+        self.assertEqual(len(b.sift.items), 3)
+        self.run_cmd(b, "sift stop")
+        self.run_cmd(b, "sift raw")                                      # as before: only the RAW files
+        self.assertEqual({it["kind"] for it in b.sift.items}, {"raw"})
+
     def test_split_needs_confirmation(self):
         b = self.on()
         self.run_cmd(b, "cd pics")
@@ -7167,3 +7233,110 @@ class PstermTest(Base):
                              stdin=subprocess.DEVNULL, timeout=120)
         self.assertEqual(got.stdout.decode().split("\n")[0].strip(), "a b")
         self.assertIn(b"c  d", got.stdout)
+
+
+class AssistantTest(Base):
+    """2.2.1: help asst on - a second window with the help of the command in use."""
+
+    def tearDown(self):
+        for p in __import__("glob").glob(dsize.asst_file("*", "*")):
+            os.remove(p)
+        Base.tearDown(self)
+
+    def test_topic_follows_the_command(self):
+        b = self.browser()
+        t = b._asst_topic
+        self.assertEqual(t("dupes keep new")[0], "dupes keep")
+        self.assertIn("dupes", t("dupes")[1])
+        for line in ("3", "..", "cd x", "C:\\Users" if dsize.IS_WIN else "/tmp"):
+            self.assertEqual(t(line)[0], "cd", line)
+        self.assertEqual(t("help move")[0], "move")
+        self.assertEqual(t("help asst on")[0], "ready")
+        for line in ("", "nonsense", "sift", "tags find x"):              # unknown or switched off: leave the view alone
+            self.assertIsNone(t(line), line)
+        dsize.labs_set("library", True)
+        dsize.labs_set("darkroom", True)
+        title, text = t("tags find miles")
+        self.assertEqual(title, "tags find")
+        self.assertIn("tags find", text)
+        self.assertNotIn("tags number", text)
+        self.assertEqual(t("sift raw apart")[0], "sift raw")
+        self.assertIn("yellow badge", t("sift raw apart")[1])
+        self.assertGreater(len(t("tags")[1]), len(text))
+
+    def test_on_off_and_follow(self):
+        b = self.browser()
+        self.assertIn("It is off", self.run_cmd(b, "help asst"))
+        opened = []
+        with mock.patch.object(dsize, "IS_WIN", False):
+            self.assertIn("Windows only", self.run_cmd(b, "help asst on"))
+
+        def fake(ident):
+            opened.append(ident)
+        with mock.patch.object(dsize, "open_asst", fake), mock.patch.object(dsize, "asst_tidy", lambda: None), \
+                mock.patch.object(dsize, "_proc_exe", lambda p: ("", 1, False)):
+            real = dsize.IS_WIN
+            dsize.IS_WIN = True
+            try:
+                with mock.patch.object(dsize, "asst_alive", lambda i: bool(opened)):
+                    self.assertIn("window is open", self.run_cmd(b, "help asst on"))
+                    self.assertIn("open already", self.run_cmd(b, "help asst on"))
+            finally:
+                dsize.IS_WIN = real
+        self.assertEqual(len(opened), 1)
+        path = dsize.asst_file(opened[0])
+        b.precmd("top 5")
+        self.assertEqual(dsize.asst_read(path)["title"], "top")
+        b.precmd("nonsense")
+        self.assertEqual(dsize.asst_read(path)["title"], "top")
+        with mock.patch.object(dsize, "asst_alive", lambda i: True):
+            self.assertIn("is closed", self.run_cmd(b, "help asst off"))
+        self.assertFalse(os.path.exists(path))
+        b.precmd("ls")                                                     # off: nothing is written any more
+        self.assertFalse(os.path.exists(path))
+
+    def test_wraps_for_a_narrow_window(self):
+        text = "one [a|b]        first words that go on for quite a while\n                 second line\ntwo   other"
+        self.assertEqual(dsize.asst_lines(text, 200), text.splitlines())
+        out = dsize.asst_lines(text, 40)
+        self.assertTrue(all(len(x) < 40 for x in out))
+        self.assertIn("    second line", out)
+
+    def _viewer(self, ident):
+        import subprocess
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        return subprocess.Popen([sys.executable, os.path.abspath(dsize.__file__), "--asst", ident, "--no-wt"],
+                                stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, env=env)
+
+    def _wait(self, what, seconds=20):
+        end = time.time() + seconds
+        while time.time() < end and not what():
+            time.sleep(0.05)
+        self.assertTrue(what())
+
+    def test_viewer_shows_and_ends_with_the_main_window(self):
+        ident = "0123456789abcdef"
+        self.assertTrue(dsize.asst_write(ident, "first", "help one"))
+        p = self._viewer(ident)
+        try:
+            self._wait(lambda: dsize.asst_alive(ident))
+            time.sleep(1)
+            dsize.asst_write(ident, "second", "help two")
+            time.sleep(1.5)
+            dsize.asst_forget(ident)
+            out = p.communicate(timeout=20)[0].decode("utf-8")
+        finally:
+            p.kill()
+        self.assertEqual(out.count("help one"), 1)                         # drawn once per command
+        self.assertEqual(out.count("help two"), 1)
+        self.assertEqual(p.returncode, 0)
+        self.assertFalse(dsize.asst_alive(ident))
+
+    @unittest.skipUnless(dsize.IS_WIN, "Windows only")
+    def test_a_real_window_opens_and_closes(self):
+        ident = "fedcba9876543210"
+        self.assertTrue(dsize.asst_write(ident, "first", "help one"))
+        self.assertIsNone(dsize.open_asst(ident))
+        self._wait(lambda: dsize.asst_alive(ident), 40)
+        dsize.asst_forget(ident)
+        self._wait(lambda: not dsize.asst_alive(ident))

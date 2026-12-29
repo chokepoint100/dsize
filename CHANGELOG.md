@@ -14,14 +14,18 @@ The Windows test of 2.2 passed, apart from one step whose instructions weren't c
 - **`cover images`** finds every picture in the folder and below, whatever its name, shows them on a page and gives each a code: `cover set A01 P03`.
 - **`cover mem`** keeps covers with a comment, also after dsize closes: `cover mem add P03 "comment"`, then `cover set A01 M01` or `tags set A01 year=1959 cover=M01`. dsize keeps its own copy in its data folder.
 - **`psterm`** opens a PowerShell window in the current folder, and `psterm run <command>` runs a command in it, for example `psterm run winget install MoritzBunkus.MKVToolNix`. dsize runs only what was typed, and repeats the note about other people's downloads before an install. This is a normal command, not a Labs one.
+- **`help asst on`** opens the assistant: a second, small window that shows only the help of the command in use in the main window, down to the part that fits (`tags find` shows the entry about `tags find`). It changes when another command is entered. It only shows help and can't control dsize. `help asst off` closes it, and so does quitting dsize. This is a normal feature, not a Labs one. Windows only.
+- **`sift raw apart`** (Darkroom) rates a RAW file and its JPEG separately: two items, the JPEG first, then the RAW. RAW files are then marked: a yellow RAW badge and frame on the page (a screen reader hears "RAW file"), `[RAW]` in mpv and at the dsize prompt. `sift split` sorts each file by its own rating. `sift raw together`, the default, makes them one item again; pairs with two different ratings stay two items, so no rating is lost. It also works while a session is open.
 - **`help mkv`** explains what MKV files are and when MKVToolNix is worth installing.
 
 ### Changed
 - `tags from name` says what it does before the preview, and its help has examples.
 - `cover mem` now means the cover memory. The covers of the files in the mem basket: `cover show mem`.
 
+- `.xmp` sidecars when RAW and JPEG are rated separately: `IMG_1.xmp` belongs to the RAW file, and the JPEG gets `IMG_1.JPG.xmp`. `sift rejects` and `sift split` leave the RAW's sidecar with the RAW.
+
 ### Tested
-- 6 new tests (465 in all). Windows retest: windows-retest-2.2.1.md.
+- 13 new tests (472 in all). GitHub's Windows machine also opens the real assistant window, checks that it follows two commands, and that it closes with dsize. Windows retest: windows-retest-2.2.1.md.
 
 ## [2.2] - 2026-12-27
 

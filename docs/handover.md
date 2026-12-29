@@ -11,6 +11,9 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 - Pictures: `_cover_source(word)` resolves P03 (`_lib_pics`), M01 (`cover_mem_load`, covers\covers.json in the data folder) or a file; `_cover_items` serves both `cover set` and `tags set ... cover=`.
 - `do_psterm` / `open_psterm` / `psterm_args`: Windows PowerShell by full path, `-NoExit -Command` with exactly what was typed.
 
+- RAW apart: setting `sift_raw`; `sift_items(files, apart)` builds the items (`twin` marks both halves), `SiftSession.regroup()` switches a live or saved session, `gen` goes up when item numbers change and the page sends it back, so an old page can't rate the wrong file. Sidecars: `xmp_for`, `xmp_is_raws`.
+- Assistant: `precmd` -> `_asst_follow` -> `_asst_topic(line)` (title, text) -> `asst_write` to `asst-<id>.json` in the data folder; `dsize.py --asst <id>` runs `asst_view`, which only reads that file and ends when it is gone or the main process has ended. `open_asst` uses dsize's own terminal when the main window does, else a new console.
+
 ## New in 2.2 (Labs: Library)
 - Opt-in Labs feature `library` (docs/labs.md). `LABS_COMMANDS` maps each Labs command to its feature; `LAB_APPS[..]["labs"]` does the same for helper apps.
 - Tag engine before `class Browser` (starts at the `LIB_FIELDS` comment): `tag_info(path)` -> `TagInfo` (fields, pics, `why` = can't be written); `tag_write(path, changes, pic)` builds the new file as parts (`("l", bytes)` new, `("c", off, len)` copied), writes a temporary copy, reads it back, compares the sound, `_swap_in` (ReplaceFileW). Undo data in `tag-undo` in the data folder (at most `TAG_UNDO_MAX` bytes, oldest go first); `tag_undo_run` rebuilds the old file and checks its SHA-256. MKV: `mkv_*` through mkvpropedit.

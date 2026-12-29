@@ -1,7 +1,7 @@
 # Opens the built portable dsize the way a double-click does and checks the real window (used by the GitHub tests).
 #   powershell -File tools\smoke_window.ps1 -App <unzipped dsize folder> -Shots <folder for screenshots>
 # Checks: dsize's own window opens, has the right title, its text is readable for screen readers (UI Automation),
-# 'terminal look' changes it live, quit closes it, and a broken bundled terminal falls back.
+# 'terminal look' changes it live, the assistant window follows, quit closes both, and a broken bundled terminal falls back.
 param([Parameter(Mandatory)][string]$App, [string]$Shots = "shots")
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
@@ -17,11 +17,11 @@ foreach ($n in "Photos", "Videos", "Music", "Documents", "Old backups") {
 }
 $uia = [Windows.Automation.AutomationElement]
 $scope = [Windows.Automation.TreeScope]
-function Find-Window {
+function Find-Window([string]$title = "") {
     $c = New-Object Windows.Automation.PropertyCondition($uia::ClassNameProperty, "CASCADIA_HOSTING_WINDOW_CLASS")
     foreach ($w in $uia::RootElement.FindAll($scope::Children, $c)) {
         $p = Get-Process -Id $w.Current.ProcessId
-        if ($p.Path -like "$App\terminal\*") { return $w }
+        if ($p.Path -like "$App\terminal\*" -and ($w.Current.Name -match "assistant") -eq ($title -eq "assistant")) { return $w }
     }
 }
 function Wait-For([string]$what, [scriptblock]$test, [int]$seconds = 40) {
@@ -38,13 +38,13 @@ function Wait-For([string]$what, [scriptblock]$test, [int]$seconds = 40) {
     Write-Host "text: $(Window-Text)"
     throw "FAILED: $what"
 }
-function Find-Text {
-    $w = Find-Window; if (-not $w) { return }
+function Find-Text([string]$title = "") {
+    $w = Find-Window $title; if (-not $w) { return }
     $c = New-Object Windows.Automation.PropertyCondition($uia::ClassNameProperty, "TermControl")
     $w.FindFirst($scope::Descendants, $c)
 }
-function Window-Text {
-    $t = Find-Text; if (-not $t) { return "" }
+function Window-Text([string]$title = "") {
+    $t = Find-Text $title; if (-not $t) { return "" }
     $t.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern).DocumentRange.GetText(-1)
 }
 function Shot([string]$name) {
@@ -79,7 +79,29 @@ foreach ($look in "ink", "plum", "contrast", "deepsea") { Type-Line "terminal lo
 $set = Get-Content "$App\terminal\settings\settings.json" -Raw | ConvertFrom-Json
 if ($set.theme -ne "DSIZE Deep Sea") { throw "FAILED: theme is $($set.theme)" }
 Write-Host "OK   terminal look is saved"
+
+# the assistant: a second window with the help of the command in use, never more than one, closes with dsize
+Type-Line "help asst on"
+$a = Wait-For "the assistant window opens" { Find-Window "assistant" }
+Wait-For "dsize says so" { (Window-Text) -match "The assistant window is open" } | Out-Null
+$r = $a.Current.BoundingRectangle
+if ($r.Left -lt -10 -or $r.Top -lt -10 -or $r.Right -gt $area.Right + 10 -or $r.Bottom -gt $area.Bottom + 10) { throw "FAILED: assistant $r is partly off the screen $area" }
+Write-Host "OK   the assistant fits the screen: $r in $area"
+$back = $false
+try { $back = (Find-Text).Current.HasKeyboardFocus } catch {}
+Write-Host "INFO typing goes on in the main window: $back"
+Type-Line "top 5"
+Wait-For "it shows the help of top" { (Window-Text "assistant") -match "dsize assistant\s+top" } | Out-Null
+Type-Line "dupes"
+Wait-For "it follows to dupes" { (Window-Text "assistant") -match "dsize assistant\s+dupes" } | Out-Null
+Shot "assistant"
+Type-Line "help asst off"
+Wait-For "help asst off closes it" { -not (Find-Window "assistant") } | Out-Null
+Type-Line "help asst on"
+Wait-For "it opens again" { Find-Window "assistant" } | Out-Null
+Start-Sleep 2
 Type-Line "quit"; Type-Line "y"
+Wait-For "the assistant closes with dsize" { -not (Find-Window "assistant") } | Out-Null
 Wait-For "quit closes the window" { -not (Find-Window) } | Out-Null
 
 # a bundled terminal that can't start: dsize must open anyway, in the PC's terminal or the console

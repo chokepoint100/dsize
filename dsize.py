@@ -1731,7 +1731,7 @@ def data_dir():
 
 SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
                  "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu", "welcomed",
-                 "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys", "zebra",
+                 "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys", "sift_raw", "zebra",
                  "terminal", "terminal_look", "terminal_size", "terminal_fail", "terminal_glyphs")
 # 2.1: Labs (opt-in) and Darkroom; 2.1.3: dsize's own window; the rest is chosen with the command of that name
 
@@ -2845,6 +2845,221 @@ def open_psterm(folder, command=""):
     except (OSError, ValueError) as ex:
         return getattr(ex, "strerror", None) or str(ex)
     return None
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 2.2.1: the assistant (help asst on): a second, small window that shows the help of the command used in the main one.
+# The main window writes the text to asst-<id>.json in the data folder at each command; the assistant only reads that
+# file. Nothing typed there reaches the main window. It closes when the file goes away or the main dsize has ended.
+
+ASST_POLL = 0.3                          # seconds between looks at the file
+ASST_COLS, ASST_ROWS = 84, 34
+
+
+def asst_file(ident, kind="json"):
+    return os.path.join(data_dir(), "asst-%s.%s" % (ident, kind))
+
+
+def asst_write(ident, title, text):
+    """Main window -> file. The assistant may be reading it right now (Windows refuses the replace): try again."""
+    p = asst_file(ident)
+    me = os.getpid()
+    data = {"pid": me, "start": _proc_exe(me)[1], "title": title, "text": text}
+    try:
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except OSError:
+        return False
+    for _ in range(20):
+        try:
+            os.replace(p + ".tmp", p)
+            return True
+        except OSError:
+            time.sleep(0.01)
+    return False
+
+
+def asst_read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def asst_alive(ident):
+    """Is that assistant window still open? (it leaves its process number in asst-<id>.open)"""
+    d = asst_read(asst_file(ident, "open"))
+    return bool(d and isinstance(d.get("pid"), int) and proc_alive(d["pid"], d.get("start")))
+
+
+def asst_forget(ident):
+    """Close that assistant: without its file it ends by itself."""
+    for p in (asst_file(ident), asst_file(ident) + ".tmp"):
+        for _ in range(20):
+            try:
+                os.remove(p)
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                time.sleep(0.01)
+
+
+def asst_tidy():
+    """Files left by a dsize that was killed."""
+    for p in glob.glob(asst_file("*", "json")) + glob.glob(asst_file("*", "open")):
+        d = asst_read(p)
+        if not d or not isinstance(d.get("pid"), int) or not proc_alive(d["pid"], d.get("start")):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def open_asst(ident):
+    """Open the assistant window. Returns None or a reason. In dsize's own window it is a second one of those, at the
+    right edge of the screen; else a normal console window (Windows decides which terminal draws it)."""
+    import subprocess
+    inner = [sys.executable] + (["-I"] if sys.flags.isolated else []) + [os.path.abspath(__file__), "--asst", ident,
+                                                                        "--no-wt"] + (["--plain"] if T.plain else [])
+    env = dict((k, v) for k, v in os.environ.items() if not k.upper().startswith(("DSIZE_C", "WT_")))
+    exe = term_exe() if OWN_TERM["on"] else None
+    if exe:
+        size = term_size()
+        cols, rows = own_cells(size)
+        cols, rows = min(cols, ASST_COLS), min(rows, ASST_ROWS)
+        at = []
+        try:
+            import ctypes
+            area = (ctypes.c_long * 4)()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, area, 0):         # SPI_GETWORKAREA
+                at = ["--pos", "%d,%d" % (max(area[0], area[2] - int(cols * 9.4 * size / 12.0) - 40), area[1] + 20)]
+        except Exception:
+            pass
+        line = subprocess.list2cmdline([exe, "-w", "new", "--size", "%d,%d" % (cols, rows)] + at +
+                                       ["new-tab", "-p", TERM_PROFILE, "--title", "DSIZE assistant"]) + " " + \
+            subprocess.list2cmdline(inner + ["--own-term", "asst"]).replace(";", "\\;")
+        try:
+            subprocess.Popen(line, env=env, close_fds=True)
+            return None
+        except OSError:
+            pass                                    # then the normal console window
+    try:
+        subprocess.Popen(inner, env=env, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10), close_fds=True)
+    except (OSError, ValueError) as ex:
+        return getattr(ex, "strerror", None) or str(ex)
+    return None
+
+
+def asst_lines(text, width):
+    """The help text for a narrow window: lines as they are when they all fit, else wrapped with a small indent."""
+    import textwrap
+    lines = text.splitlines()
+    if all(len(x) < width for x in lines):
+        return lines
+    joined = []                                     # a sentence that ran over two long lines is one again
+    for x in lines:
+        pad = len(x) - len(x.lstrip())
+        if joined and x.strip() and pad >= 8 and full >= 90 and "  " not in x.strip() and (
+                pad == was or was == 0 and "  " in joined[-1].strip()):
+            joined[-1] += " " + x.strip()
+        else:
+            joined.append(x)
+        full, was = len(x), pad
+    out = []
+    for x in joined:
+        body = x.strip()
+        if not body:
+            out.append("")
+            continue
+        pre = "    " if len(x) - len(x.lstrip()) >= 8 else ""
+        if not pre and out and out[-1]:
+            out.append("")                          # a new command: a blank line before it
+        out += textwrap.wrap(body, max(20, width - 1), initial_indent=pre, subsequent_indent="    ",
+                             break_long_words=False, break_on_hyphens=False) or [""]
+    return out
+
+
+def asst_key():
+    """A key pressed in the assistant window (only moves its own text): up, down, pgup, pgdn, home, end, close."""
+    if not IS_WIN or not T.tty:
+        return None
+    try:
+        import msvcrt
+        if not msvcrt.kbhit():
+            return None
+        c = msvcrt.getwch()
+        if c in ("\x00", "\xe0"):
+            return {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn", "G": "home", "O": "end"}.get(msvcrt.getwch())
+        return {" ": "pgdn", "\x1b": "close", "q": "close", "Q": "close"}.get(c)
+    except (ImportError, OSError):
+        return None
+
+
+def asst_view(ident):
+    """The assistant window itself: draws only when the command in the main window changed (a screen reader then
+    reads the new help once), or when you scroll or resize it."""
+    if not re.match(r"^[0-9a-f]{16}$", ident or ""):
+        return
+    path, mine = asst_file(ident), asst_file(ident, "open")
+    if not os.path.exists(path):
+        return
+    try:
+        with open(mine, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "start": _proc_exe(os.getpid())[1]}, f)
+    except OSError:
+        pass
+    shown, cur, top, checked = None, None, 0, time.monotonic()
+    try:
+        while True:
+            if not os.path.exists(path):
+                break
+            new = asst_read(path) or cur
+            if new is None:
+                time.sleep(ASST_POLL)
+                continue
+            if cur is None or (new.get("title"), new.get("text")) != (cur.get("title"), cur.get("text")):
+                top = 0
+            cur = new
+            if time.monotonic() - checked > 2:                # the main window was closed with its X, or crashed
+                checked = time.monotonic()
+                if not proc_alive(cur.get("pid") or 0, cur.get("start")):
+                    asst_forget(ident)
+                    break
+            cols, rows = shutil.get_terminal_size((ASST_COLS, ASST_ROWS))
+            lines = asst_lines(cur.get("text") or "", cols)
+            room = max(3, rows - 4)
+            last = max(0, len(lines) - room)
+            key = asst_key()
+            if key == "close":
+                break
+            top += {"up": -1, "down": 1, "pgup": 1 - room, "pgdn": room - 1, "home": -last, "end": last}.get(key, 0)
+            top = max(0, min(last, top))
+            want = (cur.get("title"), cur.get("text"), cols, rows, top)
+            if want != shown:
+                shown = want
+                if T.vt:
+                    sys.stdout.write("\033[2J\033[3J\033[H")
+                elif T.tty and IS_WIN:
+                    os.system("cls")
+                print("%s  %s" % (T.c("brand.3", "dsize assistant"), T.c("eyes", cur.get("title") or "")))
+                print()
+                part = lines[top:top + room] if T.tty else lines
+                for x in part:
+                    print(T.hint(x))
+                if T.tty and last:
+                    sys.stdout.write(T.c("meta", "lines %d-%d of %d   (PgUp / PgDn)" % (top + 1, top + len(part), len(lines))))
+                sys.stdout.flush()
+            time.sleep(0.05 if key else ASST_POLL)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            os.remove(mine)
+        except OSError:
+            pass
 
 
 def launch(p):
@@ -13264,10 +13479,10 @@ def xmp_path(p):
     return os.path.splitext(p)[0] + ".xmp"
 
 
-def xmp_write(p, r):
+def xmp_write(p, r, sc=None):
     """Write/update <name>.xmp next to the photo with xmp:Rating (and xmp:Label Keep for *K).
     -> (sidecar path, None) or (None, why). Existing sidecars are changed as little as possible."""
-    sc = xmp_path(p)
+    sc = sc or xmp_path(p)
     val = xmp_rating_value(r)
     label = "Keep" if r == "K" else None
     if os.path.exists(sc):
@@ -14027,6 +14242,44 @@ def sift_group(files, pairs=True):
     return items
 
 
+def sift_apart():
+    """2.2.1: True when a RAW file and its JPEG are rated separately (sift raw apart)."""
+    return load_settings().get("sift_raw") == "apart"
+
+
+def sift_items(files, apart):
+    """sift_group, or with apart a RAW file and its JPEG as two items, one after the other (JPEG first). Together
+    also leaves a pair apart when its files have different ratings: joining it would lose one of the two."""
+    size = {p: (sz, mt) for p, sz, mt in files}
+    store, items = review_store(), []
+    for it in sift_group(files):
+        if not it["pair"] or not (apart or len({store.rating(p) for p in it["paths"]}) > 1):
+            items.append(it)
+            continue
+        for p in sorted(it["paths"], key=lambda p: sift_kind(p) == "raw"):
+            items.append({"paths": [p], "show": p, "kind": sift_kind(p), "pair": False, "twin": True,
+                          "size": size[p][0], "mtime": size[p][1]})
+    return items
+
+
+def xmp_for(it, p):
+    """The sidecar for file p of a session item. <name>.xmp belongs to the RAW file; a JPEG that is rated apart
+    from its RAW gets <name>.JPG.xmp (the darktable / digiKam way), so the two never share one."""
+    return p + ".xmp" if it.get("twin") and sift_kind(p) != "raw" else xmp_path(p)
+
+
+def xmp_is_raws(p):
+    """True when <name>.xmp next to photo p belongs to a RAW file of the same name, not to p."""
+    if sift_kind(p) == "raw" or not os.path.exists(lp(xmp_path(p))):
+        return False
+    stem = os.path.splitext(os.path.basename(p))[0].lower()
+    try:
+        return any(os.path.splitext(n)[0].lower() == stem and sift_kind(n) == "raw"
+                   for n in os.listdir(lp(os.path.dirname(p) or ".")))
+    except OSError:
+        return False
+
+
 class SiftSession(object):
     """One Darkroom run over a list of items. Ratings go to the review store (review.gz) - files are never
     touched while rating (except the optional .xmp sidecar, off by default)."""
@@ -14036,6 +14289,8 @@ class SiftSession(object):
         self.pos = 0
         self.undo_stack = []
         self.version = 1
+        self.apart = sift_apart()                      # 2.2.1: RAW and JPEG rated separately
+        self.gen = 0                                   # goes up when the item numbers change
         st = load_settings()
         self.auto = st.get("sift_auto", True) is not False
         self.xmp = bool(st.get("sift_xmp"))
@@ -14052,7 +14307,8 @@ class SiftSession(object):
         return {"desc": self.desc, "engine": self.engine, "pos": self.pos, "created": int(time.time()),
                 "xmp_count": getattr(self, "xmp_count", 0), "xmp_last": getattr(self, "xmp_last", ""),
                 "items": [{"paths": it["paths"], "show": it["show"], "kind": it["kind"], "pair": it["pair"],
-                           "size": it["size"], "mtime": it["mtime"]} for it in self.items]}
+                           "twin": bool(it.get("twin")), "size": it["size"], "mtime": it["mtime"]}
+                          for it in self.items]}
 
     def save(self, force=True):
         if not force and time.time() - self.saved_at < 2:
@@ -14111,6 +14367,41 @@ class SiftSession(object):
     def bump(self):
         self.version += 1
 
+    def regroup(self):
+        """2.2.1: follow the 'sift raw' setting: pairs become two items, or one again. Keeps the place, the
+        order and undo. -> True when the items changed."""
+        with _SIFT_LOCK:
+            self.apart = sift_apart()
+            files = []
+            for it in self.items:
+                for p in it["paths"]:
+                    try:
+                        st = os.stat(lp(p))
+                        files.append((p, st.st_size, st.st_mtime))
+                    except OSError:
+                        files.append((p, 0, it["mtime"]))
+            new = sift_items(files, self.apart)
+            if [it["paths"] for it in new] == [it["paths"] for it in self.items]:
+                return False
+            where = {p: i for i, it in enumerate(new) for p in it["paths"]}
+            if self.items:
+                self.pos = where.get(self.items[min(self.pos, len(self.items) - 1)]["show"], 0)
+            self.undo_stack = [(where.get(olds[0][0], 0), olds) for _, olds in self.undo_stack]
+            self.items = new
+            self.previews.clear()
+            self.gen += 1
+            self.bump()
+            return True
+
+    def is_raw(self, i):
+        """Marked RAW on screen: while RAW and JPEG are rated separately, so it is plain which one this is."""
+        it = self.items[i]
+        return it["kind"] == "raw" and bool(self.apart or it.get("twin"))
+
+    def label(self, i):
+        """File name for the dsize prompt, with [RAW] in front when it is marked."""
+        return (T.c("code", "[RAW]") + " " if self.is_raw(i) else "") + os.path.basename(self.items[i]["show"])
+
     # --- actions (from the page, from mpv keys, or from the dsize prompt) ---
     def rate(self, i, r):
         """r: 0-5 | K | D | '-' (take off). Returns the rating now, or raises OSError."""
@@ -14137,10 +14428,10 @@ class SiftSession(object):
             if self.xmp and it["kind"] in ("image", "raw"):
                 seen = set()
                 for p in it["paths"]:
-                    sc = xmp_path(p)
+                    sc = xmp_for(it, p)
                     if sc not in seen:
                         seen.add(sc)
-                        sc2, why = xmp_write(p, r)
+                        sc2, why = xmp_write(p, r, sc)
                         if why:
                             self.notes.append(why)
                         else:
@@ -14214,10 +14505,11 @@ class SiftSession(object):
         for i, it in enumerate(self.items):
             p = it["show"]
             out.append({"i": i, "name": os.path.basename(p), "r": s.rating(p), "kind": it["kind"],
+                        "raw": self.is_raw(i), "twin": bool(it.get("twin")),
                         "view": self.view(i), "pair": [os.path.splitext(x)[1][1:].upper() for x in it["paths"]]
                         if it["pair"] else None, "size": hs(it["size"]), "date": fd(it["mtime"], ""),
                         "folder": os.path.dirname(p)})
-        return {"v": self.version, "pos": self.pos, "auto": self.auto, "items": out, "desc": self.desc,
+        return {"v": self.version, "g": self.gen, "pos": self.pos, "auto": self.auto, "items": out, "desc": self.desc,
                 "mpv": bool(app_ready("mpv")), "dsize": VERSION, "keys": load_settings().get("sift_keys") is not False}
 
     def close(self):
@@ -14258,10 +14550,12 @@ button.keep{border-color:#2f7a4a}button.rej{border-color:#8b2f2f}
 #help{position:fixed;inset:60px 18% auto 18%;background:#161b22;border:1px solid #30363d;border-radius:10px;
 padding:18px 26px;z-index:3}#help td{padding:3px 12px}kbd{background:#30363d;border-radius:4px;
 padding:1px 6px;font:13px Consolas,monospace;color:#e5e7eb}.pair{color:#fcd34d;margin-left:8px}
+#rawb{background:#fcd34d;color:#111;font-weight:800;font-size:1.15em;letter-spacing:.08em;border-radius:5px;padding:2px 12px}
+body.raw #stage::after{content:"";position:absolute;inset:0;border:5px solid #fcd34d;pointer-events:none}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 #curtain{position:fixed;inset:0;background:rgba(5,6,8,.96);z-index:9;display:flex;align-items:center;justify-content:center}
 </style></head><body>
-<div id="top"><span id="name">dsize Darkroom</span><span id="info"></span><span id="count"></span></div>
+<div id="top"><span id="rawb" hidden>RAW</span><span id="name">dsize Darkroom</span><span id="info"></span><span id="count"></span></div>
 <main id="stage"></main>
 <div id="bar" role="toolbar" aria-label="Darkroom rating buttons">
 <span id="rate"></span>
@@ -14315,24 +14609,25 @@ document.querySelector('[data-a=keys]').setAttribute("aria-pressed",S.keys?"true
 document.querySelector('[data-a=keys]').textContent="Keyboard keys: "+(S.keys?"on":"off");
 document.querySelector('[data-a=mpv]').hidden=!S.mpv;fit()}
 function show(pre){const st=$("stage");st.innerHTML="";zoom=false;if(!S.items.length){st.innerHTML='<div class="card">Nothing to show.</div>';return}
-const it=S.items[S.pos];$("name").textContent=it.name;$("info").innerHTML=esc(it.date+"  \u00b7  "+it.size)+
-(it.pair?'<span class="pair">'+esc(it.pair.join(" + "))+"</span>":"");
-if(it.view==="img"){const im=new Image();im.alt=it.name;im.src=B+"f/"+it.i;im.onerror=()=>{st.innerHTML=
+const it=S.items[S.pos];$("name").textContent=it.name;$("rawb").hidden=!it.raw;
+document.body.classList.toggle("raw",!!it.raw);$("info").innerHTML=esc(it.date+"  \u00b7  "+it.size)+
+(it.pair?'<span class="pair">'+esc(it.pair.join(" + "))+"</span>":it.twin?'<span class="pair">'+(it.raw?"its JPEG":"its RAW")+" is rated separately</span>":"");
+if(it.view==="img"){const im=new Image();im.alt=it.name;im.src=B+"f/"+it.i+"?g="+S.g;im.onerror=()=>{st.innerHTML=
 '<div class="card"><div class="big">'+esc(it.name)+'</div><p>No preview dsize can show for this file.</p></div>'};
 im.addEventListener("mousemove",e=>{if(zoom){const r=im.getBoundingClientRect();im.style.objectPosition=
 ((e.clientX-r.left)/r.width*100)+"% "+((e.clientY-r.top)/r.height*100)+"%"}});st.append(im)}
-else if(it.view==="video"){const v=document.createElement("video");v.controls=true;v.autoplay=true;v.src=B+"f/"+it.i;st.append(v)}
+else if(it.view==="video"){const v=document.createElement("video");v.controls=true;v.autoplay=true;v.src=B+"f/"+it.i+"?g="+S.g;st.append(v)}
 else if(it.view==="audio"){const c=document.createElement("div");c.className="card";c.innerHTML='<div class="big">'+
 esc(it.name)+'</div><div>'+esc(it.folder)+'</div>';const a=document.createElement("audio");a.controls=true;a.autoplay=true;
-a.src=B+"f/"+it.i;c.append(a);st.append(c)}
+a.src=B+"f/"+it.i+"?g="+S.g;c.append(a);st.append(c)}
 else{st.innerHTML='<div class="card"><div class="big">'+esc(it.name)+'</div><p>Your browser can\'t show or play this file.'+
 (S.mpv?' Use <b>Open in mpv</b>, then rate it here.':' Pair the free mpv player in dsize (sift apps) to open it.')+'</p></div>'}
-bar();speak((pre?pre+". ":"")+it.name+", "+(S.pos+1)+" of "+S.items.length+", "+rtext(it.r)+(it.pair?", "+it.pair.join(" and "):""));
-for(let k=1;k<=3;k++){const n=S.items[S.pos+k];if(n&&n.view==="img"){const p=new Image();p.src=B+"f/"+n.i}}
-clearTimeout(posTimer);posTimer=setTimeout(()=>api("pos",{i:S.pos}),300)}
+bar();speak((pre?pre+". ":"")+(it.raw?"RAW file. ":"")+it.name+", "+(S.pos+1)+" of "+S.items.length+", "+rtext(it.r)+(it.pair?", "+it.pair.join(" and "):""));
+for(let k=1;k<=3;k++){const n=S.items[S.pos+k];if(n&&n.view==="img"){const p=new Image();p.src=B+"f/"+n.i+"?g="+S.g}}
+clearTimeout(posTimer);posTimer=setTimeout(()=>S&&api("pos",{i:S.pos,g:S.g}),300)}
 function go(i,pre){if(!S||i<0||i>=S.items.length||i===S.pos){if(S&&i>=S.items.length)speak("That was the last item.");return}S.pos=i;show(pre)}
-async function rate(r){if(busy||!S)return;busy=true;try{const it=S.items[S.pos];const x=await api("rate",{i:it.i,r:r});
-if(x.error){say(x.error);speak(x.error);return}it.r=x.r;S.v=x.v;const t=(r==="-"?"rating taken off":rtext(x.r)+" saved")+
+async function rate(r){if(busy||!S)return;busy=true;try{const it=S.items[S.pos];const x=await api("rate",{i:it.i,r:r,g:S.g});
+if(x.stale)await load();if(x.error){say(x.error);speak(x.error);return}it.r=x.r;S.v=x.v;const t=(r==="-"?"rating taken off":rtext(x.r)+" saved")+
 (x.xmp?", sidecar "+x.xmp:"");say(t);
 if(S.auto&&r!=="-"&&S.pos<S.items.length-1)go(S.pos+1,t);else{bar();speak(t)}}finally{busy=false}}
 function seek(d){const m=document.querySelector("#stage video,#stage audio");if(m){m.currentTime=Math.max(0,m.currentTime+d);say((d>0?"+":"")+d+" s")}}
@@ -14343,7 +14638,7 @@ else if(a==="undo"){const x=await api("undo");if(x.i!=null){await load();go(x.i)
 else if(a==="zoom"){const im=document.querySelector("#stage img");if(im){zoom=!zoom;im.classList.toggle("zoom",zoom);
 document.querySelector('[data-a=zoom]').setAttribute("aria-pressed",zoom?"true":"false")}}
 else if(a==="play"){const m=document.querySelector("#stage video,#stage audio");if(m){m.paused?m.play():m.pause()}}
-else if(a==="mpv"){const x=await api("mpv",{i:S.items[S.pos].i});say(x.msg||"");speak(x.msg||"")}
+else if(a==="mpv"){const x=await api("mpv",{i:S.items[S.pos].i,g:S.g});say(x.msg||"");speak(x.msg||"")}
 else if(a==="auto"){const x=await api("auto",{on:!S.auto});S.auto=x.auto;bar();speak("Auto-advance "+(S.auto?"on":"off"))}
 else if(a==="keys"){const x=await api("keys",{on:!S.keys});S.keys=x.keys;bar();speak("Keyboard keys "+(S.keys?"on":"off"))}
 else if(a==="help"){const h=$("help");h.hidden=!h.hidden;document.querySelector('#bar [data-a=help]').setAttribute("aria-expanded",h.hidden?"false":"true");
@@ -14367,7 +14662,7 @@ c.innerHTML='<div class="card" role="alert">'+html+'<p>This page has stopped. Yo
 document.body.append(c)}
 setInterval(async()=>{if(!S)return;try{const p=await (await fetch(B+"ping")).json();fails=0;
 if(p.closed){curtain("Darkroom was closed in dsize (sift stop).");return}
-if(p.v!==S.v){const keep=S.pos;const n=await (await fetch(B+"state")).json();const moved=n.pos!==keep&&p.from==="dsize";S=n;
+if(p.v!==S.v){const keep=S.pos;const n=await (await fetch(B+"state")).json();const moved=n.g!==S.g||n.pos!==keep&&p.from==="dsize";S=n;
 if(!moved)S.pos=keep;show()}}catch(e){if(++fails>=2)curtain("Darkroom was closed in dsize (sift stop, or dsize ended).")}},1500);
 window.addEventListener("resize",fit);load();
 </script></body></html>
@@ -14510,6 +14805,9 @@ def sift_server(session):
                 body = {}
             i = body.get("i")
             ok_i = isinstance(i, int) and 0 <= i < len(sess.items)
+            if isinstance(i, int) and body.get("g", sess.gen) != sess.gen:      # 2.2.1: the page still has the old item numbers
+                t = "The list just changed in dsize, nothing was saved. Look again, then rate."
+                return self._json({"error": t, "msg": t, "stale": True})
             if rest == "rate" and ok_i:
                 w = str(body.get("r")).lower()
                 r = SIFT_RATE_WORDS.get(w) or norm_rating(w)
@@ -14592,7 +14890,8 @@ def sift_mpv(session, exe):
     def tell(i):
         r = session.rating(i)
         it = session.items[i]
-        session.mpv.show("%s   %s   (%d/%d)%s" % ("*" + r if r else "not rated", os.path.basename(it["show"]), i + 1,
+        session.mpv.show("%s%s   %s   (%d/%d)%s" % ("[RAW]  " if session.is_raw(i) else "",
+                                                   "*" + r if r else "not rated", os.path.basename(it["show"]), i + 1,
                                                    len(session.items), "  " + "+".join(
                                                        os.path.splitext(x)[1][1:].upper() for x in it["paths"])
                                                    if it["pair"] else ""))
@@ -14719,6 +15018,8 @@ SIFT_KIND_WORDS = {"photos": {"image", "raw"}, "photo": {"image", "raw"}, "image
                    "videos": {"video"}, "video": {"video"}, "movies": {"video"}, "clips": {"video"},
                    "music": {"audio"}, "audio": {"audio"}, "songs": {"audio"}, "tracks": {"audio"},
                    "all": {"image", "raw", "video", "audio"}}
+SIFT_RAW_WORDS = {"apart": "apart", "separate": "apart", "separately": "apart", "independent": "apart",
+                  "together": "together", "pair": "together", "paired": "together"}
 SIFT_RATE_WORDS = {"x": "D", "reject": "D", "k": "K", "keep": "K", "-": "-", "clear": "-"}
 
 
@@ -14748,6 +15049,7 @@ class LabsMixin(object):
 
     def precmd(self, line):
         self._labs_busy = True
+        self._asst_follow(line)           # 2.2.1: the assistant window shows the help of this command
         return line
 
     def postcmd(self, stop, line):
@@ -14807,7 +15109,7 @@ class LabsMixin(object):
 
     def complete_sift(self, text, line, begidx, endidx):
         subs = ["apps", "status", "stop", "resume", "next", "prev", "rate", "undo", "split", "rejects", "trueflac",
-                "spectrum", "spec", "xmp", "auto", "keys", "photos", "videos", "audio", "all", "unrated", "here", "mem",
+                "spectrum", "spec", "xmp", "auto", "raw apart", "raw together", "keys", "photos", "videos", "audio", "all", "unrated", "here", "mem",
                 "in mpv", "in browser", "name", "new", "old"]
         return [s for s in subs if s.startswith(text)]
 
@@ -14963,6 +15265,8 @@ class LabsMixin(object):
             return self._sift_spectrum(rest)
         if w in ("xmp", "auto"):
             return self._sift_toggle(w, rest)
+        if w == "raw" and len(words) == 2 and low[1] in SIFT_RAW_WORDS:      # sift raw on its own: only RAW files
+            return self._sift_raw(SIFT_RAW_WORDS[low[1]])
         if w == "unrated" and not live:
             return self._sift_start(arg)                        # no session: open the unrated items here
         if w in ("next", "prev", "back", "unrated", "undo", "rate") or (live and len(words) == 1 and (
@@ -15074,7 +15378,7 @@ class LabsMixin(object):
                                                             "audio": "audio files"}[k] for k in kinds)), desc))
             print(T.hint("Try another folder (cd), or say what:  sift photos | sift videos | sift audio | sift D:\\Camera"))
             return
-        items = sift_group(files)
+        items = sift_items(files, sift_apart())
         if opt["unrated"]:
             s = review_store()
             items = [it for it in items if not s.rating(it["show"])]
@@ -15131,6 +15435,12 @@ class LabsMixin(object):
         print("%sDarkroom open in %s: %s (%s)%s, %s already rated." % (
             _face_pre(), where, what, s.desc,
             ", %d RAW+JPEG pair%s shown once" % (pairs, "" if pairs == 1 else "s") if pairs else "", "{:,}".format(rated)))
+        twins = sum(1 for it in s.items if it.get("twin") and it["kind"] == "raw")
+        if twins:
+            print("  %d RAW+JPEG pair%s rated separately%s: two items each, the RAW file marked %s." % (
+                twins, "" if twins == 1 else "s", "" if s.apart else " (their ratings differ)", T.c("code", "[RAW]")))
+        elif pairs:
+            print(T.hint("  To rate RAW files and their JPEGs separately:  sift raw apart"))
         if s.engine == "browser":
             print("  Page: %s   (only this PC can open it; it ends when you type  sift stop  or close dsize)" % s.url)
             need = sum(1 for i in range(len(s.items)) if s.view(i) == "mpv")
@@ -15158,6 +15468,8 @@ class LabsMixin(object):
             s = SiftSession.load()
             if s is not None and not quiet:
                 print(T.hint("  (no Darkroom session for %s - this is the last one, for %s)" % (self.cur.path(), s.desc)))
+        if s is not None:
+            s.regroup()                                # sift raw apart|together may have changed since
         return s
 
     def _sift_resume(self):
@@ -15214,6 +15526,10 @@ class LabsMixin(object):
                 print("  %s  %-26s %s" % (T.c("rating", "*" + r), RATING_SAY.get(r, ""), T.count(c[r])))
         print("  %s  %-26s %s" % ("  ", "not rated", T.count(c.get("-", 0))))
         st = load_settings()
+        if live:
+            print("  now: %s" % s.label(s.pos))
+        print(T.c("meta", "  RAW and JPEG of one photo: rated %s" % (
+            "separately (sift raw together)" if s.apart else "together (sift raw apart)")))
         print(T.c("meta", "  auto-advance %s | .xmp sidecars %s%s" % (
             "on" if st.get("sift_auto", True) is not False else "off", "on" if st.get("sift_xmp") else "off",
             " (%d written this session, last %s)" % (s.xmp_count, s.xmp_last) if getattr(s, "xmp_count", 0) else "")))
@@ -15241,7 +15557,7 @@ class LabsMixin(object):
             if i is None:
                 print("Nothing to undo.")
                 return
-            print("Undone: item %d (%s)." % (i + 1, os.path.basename(s.items[i]["show"])))
+            print("Undone: item %d (%s)." % (i + 1, s.label(i)))
         elif r:
             try:
                 s.rate(s.pos, r)
@@ -15249,7 +15565,7 @@ class LabsMixin(object):
                 print("That file is not there any more.")
                 return
             print("%s %s  %s%s" % (T.c("rating", "*" + r if r != "-" else "(off)"), s.pos + 1,
-                                   os.path.basename(s.items[s.pos]["show"]),
+                                   s.label(s.pos),
                                    "   (sidecar %s)" % s.xmp_last if s.xmp and s.items[s.pos]["kind"] in ("image", "raw")
                                    and getattr(s, "xmp_last", "") else ""))
             i = s.pos + 1 if s.auto and r != "-" else s.pos
@@ -15264,7 +15580,39 @@ class LabsMixin(object):
             s.mpv.command("playlist-play-index", i)
         s.go(i)
         s.bump()
-        print("  now %d of %d: %s" % (i + 1, len(s.items), os.path.basename(s.items[i]["show"])))
+        print("  now %d of %d: %s" % (i + 1, len(s.items), s.label(i)))
+
+    def _sift_raw(self, mode):
+        """2.2.1: sift raw apart | together - are a RAW file and its JPEG rated separately or as one item?"""
+        apart = mode == "apart"
+        save_setting("sift_raw", "apart" if apart else None)
+        if apart:
+            print("RAW and JPEG files are now rated separately: a photo that has both is two items, the JPEG first,"
+                  " then the RAW.")
+            print("  RAW files are marked %s here and in mpv, and with a yellow RAW badge and frame on the page."
+                  % T.c("code", "[RAW]"))
+            print(T.hint("  sift split  then sorts each file by its own rating. Back to one item:  sift raw together"))
+        else:
+            print("A RAW file and its JPEG are one item again: shown once, rated and moved together.")
+        s = self.sift
+        if s is None or s.closed:
+            return
+        changed = s.regroup()
+        s.moved_by = "dsize"
+        s.bump()
+        s.save()
+        left = sum(1 for it in s.items if it.get("twin") and it["kind"] == "raw")
+        if not apart and left:
+            print("  %d pair%s with two different ratings stay%s two items, so no rating is lost." % (
+                left, "" if left == 1 else "s", "s" if left == 1 else ""))
+        if not changed:
+            return
+        if s.engine == "mpv":                           # its playlist is fixed: open it again at the same place
+            s.close()
+            self.sift = SiftSession(s.items, s.desc, s.engine)
+            self.sift.pos, self.sift.undo_stack = s.pos, s.undo_stack
+            return self._sift_open(self.sift)
+        print("  The open session follows: now %d of %d: %s" % (s.pos + 1, len(s.items), s.label(s.pos)))
 
     def _sift_toggle(self, what, rest):
         key = "sift_xmp" if what == "xmp" else "sift_auto"
@@ -15316,11 +15664,11 @@ class LabsMixin(object):
             if not r:
                 continue
             for p in it["paths"]:
-                sc = xmp_path(p)
+                sc = xmp_for(it, p)
                 if sc in seen:
                     continue
                 seen.add(sc)
-                _, why = xmp_write(p, r)
+                _, why = xmp_write(p, r, sc)
                 if why:
                     bad.append(why)
                 else:
@@ -15363,7 +15711,8 @@ class LabsMixin(object):
                 continue
             extra = []
             for p in it["paths"]:                 # .xmp sidecars (Lightroom name.xmp, darktable name.ext.xmp) go along
-                extra += [x for x in (xmp_path(p), p + ".xmp") if x not in extra and x not in it["paths"]]
+                own = [p + ".xmp"] if it.get("twin") and xmp_is_raws(p) else [xmp_path(p), p + ".xmp"]
+                extra += [x for x in own if x not in extra and x not in it["paths"]]
             for p in it["paths"] + extra:
                 try:
                     stt = os.lstat(lp(p))
@@ -15442,7 +15791,8 @@ class LabsMixin(object):
         for e in list(st.items.values()):
             if e.get("type") == "folder" or e.get("r") not in ("D", "0") or not under(e["path"]):
                 continue
-            for q in [e["path"], xmp_path(e["path"]), e["path"] + ".xmp"]:
+            own = [] if xmp_is_raws(e["path"]) else [xmp_path(e["path"])]       # the RAW file's sidecar stays with it
+            for q in [e["path"]] + own + [e["path"] + ".xmp"]:
                 k = os.path.normcase(q)
                 if k in seen:
                     continue
@@ -15766,7 +16116,7 @@ SIFT_HELP = r"""sift [here|#s|mem|path] [photos|videos|audio|all] [unrated] [old
                  Darkroom (Labs, experimental): step through the media there and rate each with one key.
                  Photos (JPEG, PNG, WebP ... and RAW: CR2 CR3 NEF ARW DNG RAF RW2 ORF PEF ...) show in a private page
                  in your browser (only this PC can open it). RAW files show the full-size JPEG the camera stored in them.
-                 RAW + JPEG with the same name are one item: rated and moved together.
+                 RAW + JPEG with the same name are one item: rated and moved together (or see sift raw apart).
                  Video, audio and HEIC go to mpv when it is paired (you rate inside its window); MP4/MP3/FLAC also
                  play in the page. Default: everything in this folder and below, oldest first.
    page          buttons for everything (Prev, Next, 1-5, 0, Keep, Reject, Clear, Undo, Zoom, Pause) and the
@@ -15799,6 +16149,10 @@ sift apps        (also: apps) helper apps: mpv (video, audio, HEIC), ExifTool (m
                  page and the WinGet line. dsize never downloads anything; check the source yourself.
 sift xmp on|off  also write each new rating to <photo name>.xmp next to the photo (IMG_0001.CR3 -> IMG_0001.xmp)
                  for Lightroom, darktable, digiKam (off by default) | sift xmp write  for photos rated before
+sift raw apart   rate a RAW file and its JPEG separately: two items, the JPEG first, then the RAW, which is marked
+                 RAW on the page (yellow badge and frame, also read out), in mpv and here. sift split sorts each by
+                 its own rating | sift raw together   one item again (the default). Remembered.
+                 (sift raw on its own opens only the RAW files)
 sift auto on|off show the next item after each rating (on by default)
 labs off darkroom   switch Darkroom off again (ratings, the saved session and your verdicts stay for later)"""
 
@@ -29468,9 +29822,143 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         """welcome      the short welcome shown the first time dsize runs: what it does and what to try first"""
         welcome_text()
 
+    # --- 2.2.1: the assistant window ---
+    asst = None                       # its id while it is on
+
+    ASST_INTRO = """This window follows the main dsize window: type a command there, and its help shows here.
+It only shows help. Nothing you type here reaches dsize.
+PgUp and PgDn move through a long text; Esc closes this window.
+In the main window:
+help asst off    closes the assistant (it also closes when you quit dsize)"""
+
+    def _asst(self, words):
+        on = self.asst is not None and asst_alive(self.asst)
+        if words[:1] in (["off"], ["close"], ["stop"]):
+            if self.asst is not None:
+                asst_forget(self.asst)
+            self.asst = None
+            print("The assistant window is closed." if on else "The assistant window is not open.")
+            return
+        if words[:1] not in (["on"], ["open"], ["start"]):
+            print("The assistant is a second, small window that shows the help of the command you are using here. It is %s."
+                  % ("open" if on else "off"))
+            print(T.hint("Use:  help asst on   |   help asst off"))
+            return
+        if on:
+            print("The assistant window is open already.  (Alt+Tab goes to it; help asst off closes it)")
+            return
+        if not IS_WIN:
+            print("The assistant window works on Windows only.  help <command>  shows the same text here.")
+            return
+        if self.asst is not None:
+            asst_forget(self.asst)
+        asst_tidy()
+        ident = os.urandom(8).hex()
+        if not asst_write(ident, "ready", self.ASST_INTRO):
+            print("%s Could not write in %s, so the assistant can't follow this window." % (T.mark("error"), data_dir()))
+            return
+        back = None
+        try:
+            import ctypes
+            ctypes.windll.user32.GetForegroundWindow.restype = ctypes.c_void_p
+            back = ctypes.windll.user32.GetForegroundWindow()
+        except Exception:
+            pass
+        why = open_asst(ident)
+        if why:
+            asst_forget(ident)
+            print("%s The assistant window did not open: %s" % (T.mark("error"), why))
+            return
+        if self.asst is None:
+            import atexit
+            atexit.register(lambda: self.asst and asst_forget(self.asst))
+        self.asst = ident
+        end = time.monotonic() + 10
+        while time.monotonic() < end and not asst_alive(ident):
+            time.sleep(0.1)
+        if not asst_alive(ident):
+            print("%s The assistant window has not reported back yet. If none appears:  help asst off , then  help asst"
+                  " on  again." % T.mark("warn"))
+            return
+        if back:                                        # typing goes on here; Windows may refuse, then Alt+Tab
+            try:
+                import ctypes
+                ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(back))
+            except Exception:
+                pass
+        print("%s The assistant window is open. It shows the help of each command you use here. (help asst off closes it)"
+              % T.mark("ok"))
+        print(T.hint("  If your typing goes to the other window, Alt+Tab brings you back here."))
+
+    def _asst_follow(self, line):
+        if self.asst is None:
+            return
+        try:
+            got = self._asst_topic(line)
+            if got:
+                asst_write(self.asst, *got)
+        except Exception:                               # help on the side must never disturb the command itself
+            pass
+
+    def _asst_topic(self, line):
+        """(title, help text) for the line typed in the main window, or None: leave what is there."""
+        words = line.strip().lower().split()
+        if not words:
+            return None
+        first = words[0]
+        if line.strip().lower() in VERSION_WORDS:
+            words = ["version"]
+        elif first == "settings" and words[1:2] == ["labs"]:
+            words = words[1:]
+        elif first.startswith("?") or first == "help":
+            words = ([first[1:]] if first[1:] and first != "help" else []) + words[1:]
+            if not words or words[0] in self.HELP_ADV:
+                words = ["help"]
+            elif words[0] in ("asst", "assistant"):
+                return "ready", self.ASST_INTRO
+        elif first.isdigit() or first.startswith(".."):
+            words = ["cd"]
+        elif re.match(r'^"?([a-z]:([\\/]|"?$)|\\\\)', first) or (not IS_WIN and first.startswith("/")):
+            words = ["cd"]
+        name = words[0]
+        labs = {"tag": "tags", "covers": "cover", "darkroom": "sift"}.get(name, LABS_ALIASES.get(name, name))
+        feature = LABS_COMMANDS.get(labs, labs)
+        if name != "labs" and feature in LABS_FEATURES:
+            if not labs_on(feature):
+                return None
+            name = labs
+        elif name != "labs" and not hasattr(self, "do_" + name) and not hasattr(self, "help_" + name):
+            return None
+        text = self._help_capture(self.do_help, name)
+        if not text:
+            return None
+        sub = words[1] if len(words) > 1 and re.match(r"^[a-z]{2,}$", words[1]) else ""
+        part = self._asst_part(text, name, sub) if sub else None
+        if part:
+            return "%s %s" % (name, sub), part + "\n\nEverything about %s:  help %s" % (name, name)
+        return name, text
+
+    @staticmethod
+    def _asst_part(text, name, sub):
+        """Only the entries about 'name sub' from a long help text, or None when it has none of its own."""
+        blocks = []
+        for x in text.splitlines():
+            if blocks and (not x.strip() or len(x) - len(x.lstrip()) >= 8):
+                blocks[-1].append(x)
+            else:
+                blocks.append([x])
+        if len(blocks) < 4:                             # short help: all of it
+            return None
+        own = [b for b in blocks if re.search(r"\b%s %s\b" % (re.escape(name), re.escape(sub)), b[0].lower())]
+        own = own or [b for b in blocks if re.search(r"\b%s\b" % re.escape(sub), b[0].lower())][:1]
+        return "\n".join("\n".join(b) for b in own).rstrip() or None
+
     def do_help(self, arg):
-        """help | help adv | help <command>   the common commands | every command in detail | one command"""
+        """help | help adv | help <command>   the common commands | every command in detail | one command
+                 help asst on|off   a second window that shows the help of the command you are using"""
         adv = arg.strip().lower() in self.HELP_ADV
+        if arg.lower().split()[:1] in (["asst"], ["assistant"]):
+            return self._asst(arg.lower().split()[1:])
         if arg and not adv:
             # 1.13.1: help <command> follows the same colour rule as every hint (T.hint)
             name = arg.strip().split()[0].lower()
@@ -29603,6 +30091,7 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         print("          wt [on|off|test|now] (the PC's own Windows Terminal instead) | admin (reopen as Administrator)")
         print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
         print("          psterm (a PowerShell window here) | psterm run <command>, e.g. psterm run winget list")
+        print("          help asst on|off (a second window that shows the help of the command you are using)")
         print("          version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
         if any(labs_on(f) for f in LABS_FEATURES):     # shown only after the user switched a Labs feature on
@@ -29614,7 +30103,7 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
             print("%sDarkroom%s  sift [here|#s|mem|path] [photos|videos|audio] [unrated] [in mpv] (rate with one key) |"
                   " sift status | sift stop | sift resume" % (C["b"], C["x"]))
             print("          sift split <keepers folder> [rejects <folder>] [min 3] | sift rejects [bin|perma]"
-                  " | sift xmp on|off | sift auto on|off")
+                  " | sift xmp on|off | sift auto on|off | sift raw apart|together")
             print("          sift trueflac [here|#s] [suspect] (really lossless?) | sift spec <#> | sift apps"
                   " (mpv, ExifTool, FFmpeg)   (help sift)")
         if labs_on("library"):             # 2.2: only after the user switched it on
@@ -29664,6 +30153,7 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
                   " shelve | help lib" % (b, x))
         print("Numbers: 3 | 1-5 | 1,4,7 | all.   Nothing is deleted or moved until you see the list and type the phrase.")
         print("More: help adv  (every command: lock, seal, hunt, review, rename rules ...) | help <command>  (e.g.  help dupes)")
+        print("Help beside your work: help asst on  (a second window that follows along with help for each command you use)")
 
 
 def welcome_text(first=False):
@@ -30479,6 +30969,7 @@ def main():
     look.add_argument("--no-tab", dest="tab", action="store_false", help="turn Tab completion off")
     look.add_argument("--no-wt", action="store_true",
                       help="double-click starts stay in this window instead of dsize's own (inside: terminal classic)")
+    ap.add_argument("--asst", metavar="ID", help=argparse.SUPPRESS)          # 2.2.1: this is the assistant window
     ap.add_argument("--own-term", metavar="ID", help=argparse.SUPPRESS)      # 2.1.3: set by dsize's own window
     look.add_argument("--console", choices=tuple(CONSOLE_PRESETS) + ("off",),
                       help="classic cmd window only: font/colour preset while dsize runs (inside: console)")
@@ -30520,6 +31011,9 @@ def main():
         SCAN_THREADS = int(th)
     elif not th and isinstance(saved.get("threads"), int) and 1 <= saved["threads"] <= 64:
         SCAN_THREADS = saved["threads"]
+    if a.asst is not None:                         # 2.2.1: only shows help, scans nothing
+        asst_view(a.asst)
+        return
     if a.theme_test:
         T.test_screen()
         return

@@ -88,6 +88,7 @@ LOOK AND FEEL
     zebra on | light | off     faint shading on every other row of a list
     terminal look <name>       own window: deepsea, ink, plum or contrast
     terminal size <8-36>       own window: text size (or bigger / smaller)
+    help asst on | off         a second window with help for the command in use
     apps                       optional helper apps (7-Zip for .7z / .rar)
     theme                      what this window supports
   Options after dsize, or kept for double-clicks with

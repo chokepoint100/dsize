@@ -30,6 +30,9 @@ Start in a folder: `sift` (or `sift photos`, `sift videos`, `sift audio`, `sift 
   screen reader the name and rating after each step. **Keyboard keys: on/off** turns the single-key shortcuts off
   when they clash with the browser, an extension or a screen reader.
 - RAW files show the full-size JPEG preview the camera stored in them (read by dsize; ExifTool covers more).
+- A RAW file and a JPEG with the same name are one item, rated and moved together. `sift raw apart` rates them
+  separately: the JPEG first, then the RAW, which is marked with a yellow RAW badge and frame on the page and with
+  `[RAW]` in mpv and at the prompt. `sift raw together` goes back. dsize remembers the choice.
 - Video, music and HEIC play in mpv once it is paired; you rate inside its window with the same keys.
 
 **Keys:** Right/Left move, 1-5 rate, 0 worst, K keep, X or Del reject, `-` take off, U undo,
@@ -39,6 +42,7 @@ A auto-advance, ? all keys, Esc pauses (on the page) or closes the window (in mp
 **Safety**
 - Rating never changes a file. Ratings go into dsize's review ratings.
 - `sift xmp on` (off by default) also writes a sidecar for each new rating: `IMG_0001.CR3` gets `IMG_0001.xmp`.
+  When RAW and JPEG are rated separately, that file belongs to the RAW and the JPEG gets `IMG_0001.JPG.xmp`.
   It keeps anything else already in the file. `sift xmp write` adds sidecars for photos rated before.
 - `sift split <folder>` moves keepers there and rejects to a holding folder
   (`<drive>\_dsize_moved\darkroom-rejects-<time>`), each with the usual typed `MOVE n` phrase, verified copy and
