@@ -6449,8 +6449,10 @@ class TestLabsDarkroom(Base):
         self.run_cmd(b, "sift rejects")                                  # the RAW and its sidecar are no rejects
         self.assertEqual(sorted(os.path.basename(r[3]) for r in b.last_rows[1]), ["IMG_1.JPG", "IMG_1.JPG.xmp"])
         best = os.path.join(self.tmp, "best")
-        self.run_cmd(b, "sift split %s" % best, "MOVE 2", "MOVE 2")
+        out = os.path.join(self.tmp, "out")
+        self.run_cmd(b, "sift split %s rejects %s" % (best, out), "MOVE 2", "MOVE 2")
         self.assertEqual(sorted(os.listdir(best)), ["IMG_1.NEF", "IMG_1.xmp"])
+        self.assertEqual(sorted(os.listdir(out)), ["IMG_1.JPG", "IMG_1.JPG.xmp"])
         self.assertFalse(os.path.exists(os.path.join(self.pics, "IMG_1.JPG")))
 
     def test_raw_switch_in_an_open_session(self):
