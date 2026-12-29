@@ -2935,7 +2935,7 @@ def open_asst(ident):
             import ctypes
             area = (ctypes.c_long * 4)()
             if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, area, 0):         # SPI_GETWORKAREA
-                at = ["--pos", "%d,%d" % (max(area[0], area[2] - int(cols * 9.4 * size / 12.0) - 40), area[1] + 20)]
+                at = ["--pos", "%d,%d" % (max(area[0], area[2] - int(cols * 9.4 * size / 12.0) - 40), area[1])]
         except Exception:
             pass
         line = subprocess.list2cmdline([exe, "-w", "new", "--size", "%d,%d" % (cols, rows)] + at +
