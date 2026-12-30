@@ -28226,9 +28226,10 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         print("%s %d of %d restored." % (T.mark("done" if done == len(plan) else "warn"), done, len(plan)))
         self._bin_changed()
 
-    def _bin_remove(self, items):
+    def _bin_remove(self, items, label="deleting for good", quiet=False):
+        """quiet (bin flush): failures are left to the caller, and the flush is one entry in the log and history."""
         done, failed = 0, []
-        with Job("deleting for good", len(items)) as job:
+        with Job(label, len(items)) as job:
             for at in range(0, len(items), self.FAST_BATCH):
                 logs, recs = [], []
                 try:
@@ -28247,35 +28248,19 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                             self._bin_forget(it)
                         job.set(done + len(failed))
                 finally:                               # Ctrl+C: what went is still written down
-                    log_actions(logs)
-                    if recs:
-                        hist_write(recs)
-        for it, err in failed:
+                    if not quiet:
+                        log_actions(logs)
+                        if recs:
+                            hist_write(recs)
+        for it, err in () if quiet else failed:
             print("  %sFAILED%s %s - %s" % (C["r"], C["x"], it.orig, err))
         return done
 
-    def _bin_empty_drive(self, d, items):
-        """Windows' own call for one drive, with a count of what is gone while it runs (it can take minutes)."""
-        job = Job("emptying the Recycle Bin on %s" % d, len(items))
-        folders = [f for root, f in self._bin_folders() if os.path.normcase(root) == os.path.normcase(d)]
-        stop = threading.Event()
-
-        def count():
-            while not stop.wait(0.5):
-                try:
-                    left = sum(1 for f in folders for e in os.scandir(lp(f)) if e.name[:2].upper() == "$R")
-                except OSError:
-                    continue
-                job.set(max(0, min(len(items) - left, len(items))))
-        th = threading.Thread(target=count, name="dsize-bin")
-        th.daemon = True
-        with job:
-            th.start()
-            try:
-                return empty_bin_drive(d)
-            finally:
-                stop.set()
-                th.join(2.0)
+    @staticmethod
+    def _bin_empty_drive(d):
+        """Windows' own call for one drive, after dsize deleted the items."""
+        with Busy("Windows is finishing the Recycle Bin on %s" % d):
+            return empty_bin_drive(d)
 
     def _bin_delete(self, text):
         items = self._bin_pick(text, "delete")
@@ -28322,15 +28307,17 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         t0, still = time.time(), []
         for d in per:
             mine = [it for it in items if it.drive == d]
-            err = self._bin_empty_drive(d, mine) if IS_WIN else "not Windows"
+            # 2.2.4: dsize deletes the items itself, about ten times as fast as Windows' own call; that call then
+            # takes what is left over (records without a file) and corrects the Recycle Bin icon
+            self._bin_remove(mine, "emptying the Recycle Bin on %s" % d, quiet=True)
             left = [it for it in mine if os.path.lexists(lp(it.data))]
-            here = set(id(it) for it in left)
-            for it in mine:
-                if id(it) not in here:
+            err = self._bin_empty_drive(d) if IS_WIN else None
+            for it in left:
+                if os.path.lexists(lp(it.data)):
+                    still.append(it)
+                    print("  %sFAILED%s %s - could not be removed" % (C["r"], C["x"], it.orig))
+                else:
                     self._bin_forget(it)
-            if left:                           # Windows' own call failed or left items: remove them one by one
-                self._bin_remove(left)
-                still += [it for it in left if os.path.lexists(lp(it.data))]
             log_action("bin-flush", sum(it.size for it in items if it.drive == d), d, err or "ok")
             hist_add("binperma", d, "", "", sum(it.size for it in items if it.drive == d), what="Recycle Bin emptied")
         print("%s Recycle Bin emptied: %s items, %s freed in %.1f s.%s" % (
