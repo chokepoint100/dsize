@@ -7376,3 +7376,268 @@ class AssistantTest(Base):
         self._wait(lambda: dsize.asst_alive(ident), 40)
         dsize.asst_forget(ident)
         self._wait(lambda: not dsize.asst_alive(ident))
+
+
+# ---------- 2.2.2: a delete, lock, move or zip never takes more than it dealt with ----------
+class OnlyWhatWasDealtWithTest(Base):
+    NO_BIN = True
+    PW = "correct horse battery"
+
+    def run_live(self, b, line, *answers):
+        """run_cmd, but an answer can be a function: it runs while the question waits and returns the answer."""
+        it = iter(answers)
+        out = io.StringIO()
+
+        def answer(prompt=""):
+            out.write(prompt)
+            a = next(it, "")
+            return a() if callable(a) else a
+        with mock.patch("builtins.input", answer), contextlib.redirect_stdout(out):
+            b.onecmd(line)
+        return out.getvalue()
+
+    def unreadable(self, folder):
+        real, bad = os.scandir, os.path.normcase(folder)
+
+        def scandir(p="."):
+            if os.path.normcase(dsize.disp(os.fspath(p))) == bad:
+                raise OSError(5, "Input/output error", p)
+            return real(p)
+        return mock.patch.object(os, "scandir", scandir)
+
+    def other_drive(self):
+        """The folder 'other' counts as a different drive."""
+        self.other = os.path.join(self.tmp, "other")
+        os.makedirs(self.other)
+        return mock.patch.object(dsize, "same_volume",
+                                 lambda a, c: dsize.inside(a, self.other) == dsize.inside(c, self.other))
+
+    def lock(self, b, during_passphrase=None, after_seal=None):
+        asked = []
+
+        def secret(prompt=""):
+            asked.append(1)
+            if len(asked) == 1 and during_passphrase:
+                during_passphrase()
+            return self.PW
+        real = dsize.seal_check
+
+        def check(*a, **k):
+            got = real(*a, **k)
+            if after_seal:
+                after_seal()
+            return got
+        with mock.patch.object(dsize, "ask_secret", secret), mock.patch.object(dsize, "seal_check", check), \
+                mock.patch.object(dsize, "find_users", lambda *a, **k: []):
+            return self.run_live(b, "lock %s" % self.priv, "LOCK 2 FILES", "")
+
+    def private(self):
+        self.priv = os.path.join(self.root, "priv")
+        write(os.path.join(self.priv, "top.txt"), text="top")
+        write(os.path.join(self.priv, "sub", "a.txt"), text="sealed text")
+
+    # C1
+    def test_lock_keeps_a_file_saved_while_the_passphrase_is_asked(self):
+        self.private()
+        late = os.path.join(self.priv, "sub", "late.txt")
+        out = self.lock(self.browser(), during_passphrase=lambda: write(late, text="never sealed"))
+        self.assertEqual(slurp(late), "never sealed")
+        self.assertIn("late.txt", out)
+        self.assertIn("NOT locked", out)
+        self.assertFalse(os.path.exists(os.path.join(self.priv, "sub", "a.txt")))      # sealed, so gone
+        with mock.patch.object(dsize, "ask_secret", lambda p="": self.PW):
+            self.run_live(self.browser(), "unlock %s" % self.priv)
+        self.assertEqual(slurp(os.path.join(self.priv, "sub", "a.txt")), "sealed text")
+        self.assertEqual(slurp(late), "never sealed")
+        self.assertEqual(sorted(os.listdir(self.priv)), ["sub", "top.txt"])
+
+    def test_lock_keeps_an_edit_made_after_sealing(self):
+        self.private()
+        a = os.path.join(self.priv, "sub", "a.txt")
+        out = self.lock(self.browser(), after_seal=lambda: write(a, text="edited text"))      # the same size
+        self.assertEqual(slurp(a), "edited text")
+        self.assertIn("NOT locked", out)
+
+    def test_lock_without_changes_leaves_only_its_own_files(self):
+        self.private()
+        out = self.lock(self.browser())
+        self.assertEqual(sorted(os.listdir(self.priv)), sorted([dsize.LOCK_NAME, dsize.LOCK_TXT]))
+        self.assertNotIn("NOT locked", out)
+
+    # H1
+    def move_folder(self, during=None):
+        src = os.path.join(self.root, "proj")
+        write(os.path.join(src, "a.txt"), text="a")
+        write(os.path.join(src, "deep", "b.txt"), text="b")
+        real, seen = dsize.copy_verified, []
+
+        def copy(s, *a, **k):
+            got = real(s, *a, **k)
+            if not seen and during:
+                during(src)
+            seen.append(s)
+            return got
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        with mock.patch.object(dsize, "copy_verified", copy):
+            out = self.run_cmd(b, "move %d %s" % (self.ls_index(b, "proj"), self.other), "MOVE 1")
+        return b, src, out
+
+    def test_move_to_another_drive_keeps_a_file_saved_meanwhile(self):
+        with self.other_drive():
+            late = os.path.join(self.root, "proj", "deep", "late.txt")
+            b, src, out = self.move_folder(lambda s: write(late, text="late"))
+            # the copy may have been in time to take it along; either way it is still somewhere
+            places = [late, os.path.join(self.other, "proj", "deep", "late.txt")]
+            self.assertTrue(any(os.path.exists(p) for p in places), out)
+
+    def test_move_to_another_drive_reports_partly_moved_and_undoes(self):
+        with self.other_drive():
+            late = os.path.join(self.root, "proj", "late.txt")          # its folder was already listed
+            b, src, out = self.move_folder(lambda s: write(late, text="late"))
+            self.assertEqual(slurp(late), "late")
+            self.assertIn("partly moved", out)
+            self.assertIn("late.txt", out)
+            self.assertFalse(os.path.exists(os.path.join(src, "a.txt")))
+            self.assertEqual(slurp(os.path.join(self.other, "proj", "deep", "b.txt")), "b")
+            out = self.run_cmd(b, "restore last", "RESTORE 2")
+            self.assertEqual(slurp(os.path.join(src, "a.txt")), "a", out)
+            self.assertEqual(slurp(os.path.join(src, "deep", "b.txt")), "b")
+            self.assertEqual(slurp(late), "late")
+
+    @unittest.skipIf(dsize.IS_WIN, "symbolic links need extra rights on Windows")
+    def test_move_to_another_drive_keeps_links(self):
+        with self.other_drive():
+            lnk = os.path.join(self.root, "proj", "lnk")
+            os.makedirs(os.path.dirname(lnk))
+            os.symlink(self.folder_b, lnk)
+            b, src, out = self.move_folder()
+            self.assertTrue(os.path.islink(lnk))
+            self.assertIn("partly moved", out)
+
+    def test_move_to_another_drive_stops_at_an_unreadable_folder(self):
+        with self.other_drive():
+            src = os.path.join(self.root, "proj")
+            write(os.path.join(src, "a.txt"), text="a")
+            hidden = write(os.path.join(src, "sub", "precious.txt"), text="p")
+            with self.unreadable(os.path.dirname(hidden)):
+                b = self.browser()
+                self.run_cmd(b, "ls")
+                out = self.run_cmd(b, "move %d %s" % (self.ls_index(b, "proj"), self.other), "MOVE 1")
+            self.assertIn("FAILED", out)
+            self.assertTrue(os.path.exists(hidden))
+            self.assertTrue(os.path.exists(os.path.join(src, "a.txt")))
+
+    def test_whole_move_to_another_drive_leaves_nothing_behind(self):
+        with self.other_drive():
+            b, src, out = self.move_folder()
+            self.assertFalse(os.path.exists(src))
+            self.assertIn("1 of 1 moved", out)
+            self.assertNotIn("partly", out)
+
+    # H2
+    def test_lock_seal_and_zip_stop_at_an_unreadable_folder(self):
+        self.private()
+        hidden = os.path.join(self.priv, "sub", "a.txt")
+        with self.unreadable(os.path.dirname(hidden)):
+            b = self.browser()
+            out = self.lock(b)
+            self.assertIn("can't be read", out)
+            with mock.patch.object(dsize, "ask_secret", lambda p="": self.PW):
+                for line in ("seal %d", "zip %d"):
+                    self.run_cmd(b, "ls")
+                    out = self.run_cmd(b, line % self.ls_index(b, "priv"), "y", "", "PERMANENTLY DELETE 1")
+                    self.assertIn("can't be read", out)
+                    self.assertIn("Nothing was", out)
+        self.assertEqual(slurp(hidden), "sealed text")
+        self.assertEqual(sorted(os.listdir(self.priv)), ["sub", "top.txt"])
+        self.assertEqual([n for n in os.listdir(self.root) if n.endswith((".zip", ".dee"))], [])
+
+    def test_zip_does_not_offer_a_folder_with_a_file_saved_meanwhile(self):
+        self.private()
+        late = os.path.join(self.priv, "sub", "late.txt")
+        real = dsize.Browser._zip_make
+
+        def make(b, *a):
+            got = real(b, *a)
+            write(late, text="late")
+            return got
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        with mock.patch.object(dsize.Browser, "_zip_make", make):
+            out = self.run_cmd(b, "zip %d" % self.ls_index(b, "priv"), "y", "PERMANENTLY DELETE 1")
+        self.assertIn("late.txt", out)
+        self.assertNotIn("Type  ", out)
+        self.assertEqual(slurp(late), "late")
+
+    # H3
+    def test_windows_programs_are_started_by_full_path(self):
+        with mock.patch.dict(os.environ, {"SystemRoot": os.path.join(self.tmp, "Windows")}):
+            for name in ("explorer.exe", "powershell.exe", "sc.exe", "notepad.exe"):
+                p = dsize.win_exe(name)
+                self.assertTrue(os.path.isabs(p))
+                self.assertTrue(p.startswith(os.path.join(self.tmp, "Windows")))
+                self.assertEqual(os.path.basename(p), name)
+        src = slurp(dsize.__file__.replace(".pyc", ".py"))
+        self.assertEqual(re.findall(r"(?:Popen|run|check_output|call)\(\[?\s*['\"]"
+                                    r"(?:explorer|powershell|sc|notepad|cmd|reg|net|taskkill)\b", src), [])
+
+    @unittest.skipUnless(dsize.IS_WIN, "Windows only")
+    def test_windows_programs_are_there(self):
+        for name in ("explorer.exe", "powershell.exe", "sc.exe", "notepad.exe"):
+            self.assertTrue(os.path.isfile(dsize.win_exe(name)), dsize.win_exe(name))
+
+    @unittest.skipUnless(dsize.IS_WIN, "Windows only")
+    def test_a_program_in_the_current_folder_is_not_picked(self):
+        write(os.path.join(self.tmp, "wt.exe"), text="fake")
+        old = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            p = dsize.which_safe("wt.exe")
+        finally:
+            os.chdir(old)
+        self.assertNotEqual(os.path.dirname(os.path.abspath(p or "x:\\none\\wt.exe")), os.path.abspath(self.tmp))
+
+    # M1
+    def test_delete_leaves_a_file_edited_while_the_phrase_is_asked(self):
+        f = os.path.join(self.root, "a", "small.txt")
+        b = self.browser()
+        self.run_cmd(b, "ls files a")
+        self.run_cmd(b, "cd a")
+        self.run_cmd(b, "ls files")
+
+        def edit():
+            write(f, text="HELLO")                          # the same size
+            return "PERMANENTLY DELETE 1"
+        out = self.run_live(b, "perma %d" % self.top_index(b, f), edit)
+        self.assertEqual(slurp(f), "HELLO")
+        self.assertIn("LEFT ALONE", out)
+        self.assertIn("0 of 1 done", out)
+
+    def test_delete_leaves_a_folder_that_got_a_file_meanwhile(self):
+        late = os.path.join(self.folder_b, "deep", "late.txt")
+        b = self.browser()
+        self.run_cmd(b, "ls")
+
+        def save():
+            write(late, text="late")
+            return "PERMANENTLY DELETE 1"
+        out = self.run_live(b, "perma %d" % self.ls_index(b, "b"), save)
+        self.assertIn("LEFT ALONE", out)
+        self.assertEqual(slurp(late), "late")
+        self.assertTrue(os.path.exists(os.path.join(self.folder_b, "x.bin")))
+
+    def test_dupes_clean_keeps_the_last_good_copy(self):
+        one = write(os.path.join(self.root, "d", "one (1).bin"), 2 * MB)
+        two = write(os.path.join(self.root, "d", "one.bin"), 2 * MB)
+        age(one, 7200)
+        age(two, 3600)
+        b = self.browser(os.path.join(self.root, "d"))
+        self.run_cmd(b, "dupes")
+
+        def spoil():
+            write(two, text="overwritten")
+            return "PERMANENTLY DELETE 1"
+        out = self.run_live(b, "dupes clean perma", spoil)
+        self.assertTrue(os.path.exists(one), out)
+        self.assertIn("LEFT ALONE", out)
