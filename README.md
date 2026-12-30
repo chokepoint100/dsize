@@ -62,14 +62,14 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 | Go back | `prev` / `next` (like a browser), `goto <code>` (every list has a short code on its title line) |
 | Sort and filter | `sort <size\|date\|name\|ext\|type\|rating> [asc\|desc]`, `lookup <words>`, `limit [t\|b] [s\|a\|d\|n\|f] [n]` on any list, `more [n]` / `all` for the rest of a long list |
 | Open | `open <#\|path>` (default app, or Explorer for a folder), `show <#\|path>` (Explorer with the item selected) |
-| Analyse | `top [n]`, `old [6m\|2y]`, `find <pattern> [exc <folders>]`, `ext`, `age`, `hogs`, `offenders`, `info`, `diff` |
+| Analyse | `top [n]`, `old [6m\|2y]`, `find <pattern> [exc <folders>]`, `ext`, `age`, `hogs`, `hogs xmp [clear]`, `offenders`, `info`, `diff` |
 
 **Find clutter**
 
 | Area | Commands |
 |---|---|
 | Find | `scour <words>` (folders by name), `inactive <12m\|2y>` (folders nothing changed in) |
-| Clean | `empty`, `dupes [all] [min 1MB] [names\|one]`, `dupes keep <#\|old\|new\|in <folder>\|one\|names\|all>`, `dupes star <#s>` / `dupes unstar <#s>` (keep more than one copy), `dupes clean`, `dupes move`, `similar` |
+| Clean | `empty`, `sidecars` (`.xmp` files whose photo is gone), `dupes [all] [min 1MB] [names\|one]`, `dupes keep <#\|old\|new\|in <folder>\|one\|names\|all>`, `dupes star <#s>` / `dupes unstar <#s>` (keep more than one copy), `dupes clean`, `dupes move`, `similar` |
 | Compare | `match <#\|file>` (exact copies by SHA-256) |
 | Documents | `docs [pdf\|word\|excel\|ppt\|text] ... [contains <words>]` (searches inside documents too) |
 | Media | `media [video\|audio\|image] ...`, `play <#s>`, `meta <#s>`, filters like `artist=x camera=y year>=2019 duration>10m` |
