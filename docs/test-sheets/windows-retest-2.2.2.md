@@ -1,6 +1,6 @@
 # dsize 2.2.2 Windows retest (your assistant notes and the safety fixes)
 
-Unzip `dsize-portable-2.2.2.zip` into a NEW folder. About 20 minutes. This zip replaces the earlier 2.2.2 zip. Mark OK or X, and for X note what you saw.
+Unzip `dsize-portable-2.2.2.zip` into a NEW folder. About 25 minutes. This zip replaces every earlier 2.2.2 zip. Mark OK or X, and for X note what you saw.
 
 ## 1. The window
 - [ ] `version` says dsize 2.2.2. `help asst on`: the assistant opens with a dark green page. The main window looks as before.
@@ -56,6 +56,12 @@ Use a USB stick or a second drive. Replace `E:` with its letter.
 - [ ] In PowerShell type `copy C:\Windows\System32\calc.exe C:\dsize-test\explorer.exe` (a harmless stand-in: the calculator, called explorer.exe).
 - [ ] Still in PowerShell, in `C:\dsize-test`, start dsize by its full path, for example `& "C:\Tools\dsize-2.2.2\dsize.cmd" C:\dsize-test`
 - [ ] `ls files`, then `show 1`: Explorer opens with the file selected. The calculator must NOT open.
+
+## 10. Undo keeps what you added
+- [ ] In dsize: `cd C:\dsize-test`, `rescan`, `ls`. Find the number of `zipme` and type `copy <number> C:\dsize-test\copies`, then `y`.
+- [ ] In PowerShell type `"mine" > C:\dsize-test\copies\zipme\mine.txt`
+- [ ] In dsize type `undo`. It names `mine.txt`, says "left alone" and deletes nothing.
+- [ ] In PowerShell type `del C:\dsize-test\copies\zipme\mine.txt`. Now `undo` asks for its phrase, and the copy goes.
 
 When you are done, close dsize and type `cd C:\; Remove-Item C:\dsize-test -Recurse -Force` in PowerShell, and delete `E:\dsize-move`.
 

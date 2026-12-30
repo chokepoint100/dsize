@@ -8,6 +8,8 @@ Scanning is read-only; `delete` / `move` change files only after a typed confirm
 ## New in 2.2.2 (2.2.1 retest, QC fixes)
 - Never delete a whole folder that was copied or sealed: record `file_mark(path)` (size, exact date) before each file is read, then `remove_known(marks, folders)`, then `what_differs(...)` names what stayed. Used by `lock_flow`, `_collect_one`, `move_checked` (undo, restore, holding move) and Hunter. `seal_write` and `copy_folder_verified` fill `marks`.
 - `do_delete`: `_check(items, marks)` takes a `disk_mark` of each item, compared again right before its delete; `_dupes_keepers` does the same for the copies that stay.
+- `HoldCtrlC`: from the first original removed until the history and the restore batch are written, Ctrl+C only sets `.hit`. `remove_known(..., hold)` then stops before the next file. A partly done move is recorded file by file (`one_moved`, `CopyFailed.moved`).
+- `hist_add` saves a list for each folder it records as copy / make / binrestore (`history-lists` in the data folder, 100 MB at most); `made_changed(op)` decides whether undo may delete it.
 - Every `os.walk` whose result leads to a delete needs `onerror`. Windows programs: `win_exe(name)`; PATH searches: `which_safe(name)`.
 - Assistant window: `asst_rows(text, names)` splits help text into forms ("cmd"), explanations ("text"), options ("sub") and titles ("head"); it relies on the 2+ spaces between a form and its explanation, so keep that in help texts. `asst_lines` wraps, `asst_paint` colours (`ASST_INK`), `asst_page` sets the page colour. `_asst_topic` returns (title, text, rest, names).
 - `term_settings()` has the extra colour scheme `ASST_SCHEME`, used through `--colorScheme`.

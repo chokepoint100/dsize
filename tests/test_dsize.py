@@ -17,6 +17,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import stat
 import sys
 import tempfile
@@ -7641,3 +7642,129 @@ class OnlyWhatWasDealtWithTest(Base):
         out = self.run_live(b, "dupes clean perma", spoil)
         self.assertTrue(os.path.exists(one), out)
         self.assertIn("LEFT ALONE", out)
+
+    # N1: undo of a copy
+    def copied(self, name="b"):
+        dest = os.path.join(self.root, "copies")
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        self.run_cmd(b, "copy %d %s" % (self.ls_index(b, name), dest), "y")
+        return b, os.path.join(dest, name)
+
+    def test_undo_of_a_copied_folder_keeps_new_and_changed_files(self):
+        for change in ("new.txt", "x.bin"):
+            b, copy = self.copied()
+            mine = write(os.path.join(copy, change), text="my work")
+            out = self.run_cmd(b, "undo", "UNDO 1 PERMANENTLY", "UNDO 2 PERMANENTLY")
+            self.assertEqual(slurp(mine), "my work", out)
+            self.assertIn(change, out)
+            self.assertIn("left alone", out)
+            shutil.rmtree(os.path.dirname(copy))
+
+    def test_undo_of_an_untouched_copied_folder_still_works(self):
+        b, copy = self.copied()
+        out = self.run_cmd(b, "undo", "UNDO 1 PERMANENTLY", "UNDO 2 PERMANENTLY")
+        self.assertFalse(os.path.exists(copy), out)
+        self.assertTrue(os.path.exists(os.path.join(self.folder_b, "x.bin")))
+
+    def test_undo_looks_again_after_the_phrase(self):
+        b, copy = self.copied()
+        mine = os.path.join(copy, "deep", "late.txt")
+
+        def save():
+            write(mine, text="late")
+            return "UNDO 1 PERMANENTLY"
+        out = self.run_live(b, "undo", save)
+        self.assertEqual(slurp(mine), "late", out)
+
+    def test_undo_leaves_a_folder_alone_when_there_is_no_list(self):
+        b, copy = self.copied()
+        shutil.rmtree(dsize.hist_lists_dir())
+        out = self.run_cmd(b, "undo", "UNDO 1 PERMANENTLY")
+        self.assertTrue(os.path.exists(os.path.join(copy, "x.bin")))
+        self.assertIn("no list", out)
+
+    def test_undo_of_unseal_and_unzip_keeps_new_files(self):
+        for line, end in (("seal %d", "unseal %s"), ("zip %d", "unzip")):
+            here = os.path.join(self.root, line[:3])
+            write(os.path.join(here, "pack", "p.txt"), text="p")
+            b = self.browser(here)
+            self.run_cmd(b, "ls")
+            with mock.patch.object(dsize, "ask_secret", lambda p="": self.PW):
+                self.run_cmd(b, line % 1, "y")
+                pack = [n for n in os.listdir(here) if n != "pack"][0]
+                shutil.rmtree(os.path.join(here, "pack"))
+                self.run_cmd(b, end % os.path.join(here, pack) if "%s" in end else end, "y")
+            made = [n for n in os.listdir(here) if os.path.isdir(os.path.join(here, n))]
+            self.assertEqual(len(made), 1, line)
+            mine = write(os.path.join(here, made[0], "mine.txt"), text="mine")
+            out = self.run_cmd(b, "undo", "UNDO 1 PERMANENTLY")
+            self.assertEqual(slurp(mine), "mine", out)
+            self.assertIn("mine.txt", out)
+
+    # N2: Ctrl+C while originals are being removed
+    def ctrl_c_at(self, n, real_signal=False):
+        """The n-th delete is interrupted: before it (as an exception), or by a real Ctrl+C signal during it."""
+        real, seen = dsize.remove_path, []
+
+        def remove(p):
+            seen.append(p)
+            if len(seen) == n:
+                if not real_signal:
+                    raise KeyboardInterrupt
+                signal.raise_signal(signal.SIGINT)
+            return real(p)
+        return mock.patch.object(dsize, "remove_path", remove)
+
+    def test_ctrl_c_during_a_move_is_recorded_and_undone(self):
+        for real_signal in (False, True):
+            with self.other_drive():
+                src = os.path.join(self.root, "cc")
+                for i in range(4):
+                    write(os.path.join(src, "f%d.txt" % i), text=str(i))
+                b = self.browser()
+                self.run_cmd(b, "ls")
+                with self.ctrl_c_at(2, real_signal):
+                    out = self.run_cmd(b, "move %d %s" % (self.ls_index(b, "cc"), self.other), "MOVE 1")
+                left = len(os.listdir(src))
+                self.assertEqual(left, 2 if real_signal else 3, out)
+                self.assertIn("partly moved", out)
+                self.assertIn("Ctrl+C", out)
+                self.assertNotIn("nothing done", out)
+                self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+                out = self.run_cmd(b, "undo", "UNDO %d" % (4 - left))
+                self.assertEqual([slurp(os.path.join(src, "f%d.txt" % i)) for i in range(4)], list("0123"), out)
+                shutil.rmtree(src)
+                shutil.rmtree(self.other)
+
+    def test_ctrl_c_while_lock_removes_the_originals(self):
+        self.private()
+        with self.ctrl_c_at(2):
+            out = self.lock(self.browser())
+        self.assertIn("the folder is locked, but 1 of 2 originals is still here", out)
+        self.assertTrue(os.path.isfile(os.path.join(self.priv, dsize.LOCK_NAME)))
+        self.assertTrue(os.path.isfile(os.path.join(self.priv, dsize.LOCK_TXT)))
+        with mock.patch.object(dsize, "ask_secret", lambda p="": self.PW):
+            self.run_live(self.browser(), "unlock %s" % self.priv)
+        self.assertEqual(sorted(os.listdir(self.priv)), ["sub", "top.txt"])      # and no second copies
+        self.assertEqual(os.listdir(os.path.join(self.priv, "sub")), ["a.txt"])
+
+    def test_ctrl_c_while_the_locked_file_is_checked_leaves_nothing(self):
+        self.private()
+
+        def stop():
+            raise KeyboardInterrupt
+        out = self.lock(self.browser(), after_seal=stop)
+        self.assertIn("nothing else changed", out)
+        self.assertEqual(sorted(os.listdir(self.priv)), ["sub", "top.txt"])
+
+    def test_ctrl_c_while_keep_deletes_originals_for_good(self):
+        dest = os.path.join(self.tmp, "kept")
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        with mock.patch.object(dsize, "no_recycle_bin", lambda p: "test drive"), self.ctrl_c_at(2):
+            out = self.run_cmd(b, "keep %d to %s" % (self.ls_index(b, "b"), dest), "KEEP 1 PERMANENTLY")
+        self.assertIn("partly moved", out)
+        out = self.run_cmd(b, "undo", "UNDO 1")
+        self.assertTrue(os.path.exists(os.path.join(self.folder_b, "x.bin")), out)
+        self.assertTrue(os.path.exists(os.path.join(self.folder_b, "deep", "y.bin")), out)
