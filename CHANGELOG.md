@@ -19,7 +19,7 @@ Each entry lists what changed, why, and how it was tested.
 - Ctrl+C during a delete now says what was deleted, and the lists and ratings are updated for it.
 
 ### Tested
-- 26 new tests (532 in all). `tools/bench_delete.py` times the normal and the fast delete on its own test files. Windows retest: windows-retest-2.2.4.md.
+- 25 new tests (531 in all). `tools/bench_delete.py` times the normal and the fast delete on its own test files. Windows retest: windows-retest-2.2.4.md.
 
 ## [2.2.3] - 2026-12-30
 
