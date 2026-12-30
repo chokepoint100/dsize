@@ -36,12 +36,13 @@ import signal
 import stat
 import struct as _st
 import sys
+import textwrap
 import threading
 import time
 import unicodedata
 import zlib
 
-VERSION = "2.2.5"
+VERSION = "2.2.6"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -284,7 +285,7 @@ for _fam, _words in (
                    " unseal copy cut paste undo tweak lock unlock relock locks unzip zip"),
         ("tools", "match print ticked import export hash diskinfo bench threads whouses whouse whousing snap compare"
                   " rate review history safepoint"),
-        ("settings", "psterm colours colors anim glyphs zebra apps plain theme terminal wt admin console version quit exit q help layout welcome")):
+        ("settings", "psterm colours colors anim glyphs zebra tips apps plain theme terminal wt admin console version quit exit q help layout welcome")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
 HINT_ALIASES = ("same", "big", "more", "all")       # aliases that are everyday words: never coloured as commands in hints
@@ -1390,6 +1391,69 @@ def whois_dee():
     print("  " + T.c("meta", "- from the Chokepoint Labs archive"))
 
 
+class SlowTip(object):
+    """2.2.6 (Chokepoint Labs): when a job takes longer than AFTER seconds and dsize knows a faster way, Dee says so
+    once, in a speech bubble above the progress line: what to type, and what it costs.
+    A job calls SlowTip.arm() when its work (not its question) begins. Only ways that were measured to be faster get a
+    tip; `when` is a last check at the moment the tip is due. Live and Waiting ask take() while they draw.
+    Without faces or animation it is plain text, for screen readers. tips off: never."""
+    AFTER = 10.0
+    now = None                            # (due time, how, gain, caveat, when)
+    said = False                          # one tip per command
+
+    @classmethod
+    def arm(cls, how, gain, caveat, when=None):
+        if not cls.said and T.tty and load_settings().get("tips") != "off":
+            cls.now = (time.time() + cls.AFTER, how, gain, caveat, when)
+
+    @classmethod
+    def off(cls):
+        """The job is over (or a question comes)."""
+        cls.now = None
+
+    @classmethod
+    def reset(cls):
+        cls.now, cls.said = None, False
+
+    @classmethod
+    def take(cls):
+        """The tip's text when it is due now, else None. It is given out once."""
+        tip = cls.now
+        if tip is None or time.time() < tip[0]:
+            return None
+        cls.now = None
+        try:
+            if tip[4] is not None and not tip[4]():
+                return None
+            text = cls.text(*tip[1:4])
+        except Exception:                 # a tip never disturbs the job
+            return None
+        cls.said = True
+        return text
+
+    @staticmethod
+    def text(how, gain, caveat):
+        wide = max(24, min(term_cols() - 16, 70))
+        rows = [("", x) for x in textwrap.wrap("There is a faster way: " + gain, wide)]
+        rows += [("cmd", x) for x in textwrap.wrap(how, wide - 2, initial_indent="  ", subsequent_indent="  ",
+                                                   break_long_words=True)]
+        rows += [("warn", x) for x in textwrap.wrap("But: " + caveat, wide)]
+        paint = lambda k, x: C["b"] + x + C["x"] if k == "cmd" else T.c("warn", x) if k == "warn" else x
+        if not (T.animate and T.faces):
+            return "  Tip from Dee\n" + "".join("  %s\n" % paint(k, x) for k, x in rows)
+        uni = T.unicode
+        tl, tr, bl, br_, h, v, tail = "╭╮╰╯─│◁" if uni else "++++-|<"
+        w = max(len(x) for _, x in rows)
+        face, line = T.face("idle"), lambda x: T.c("dee", x)
+        gap = " " * (2 + vis_len(face) + 1)
+        out = [gap + " " + line(tl + h * (w + 2) + tr)]
+        for i, (k, x) in enumerate(rows):
+            left = "  %s %s" % (face, line(tail)) if i == 0 else gap + " "
+            out.append("%s%s %s %s" % (left, line(v), paint(k, x) + " " * (w - len(x)), line(v)))
+        out.append(gap + " " + line(bl + h * (w + 2) + br_))
+        return "\n".join(out) + "\n"
+
+
 class Waiting(object):
     """2.2.4: a command that prints nothing for a second gets a "working" line with the elapsed time, whatever the
     command is, so a slow disk never looks like a hang. It goes away with the next output. _Capture.write calls
@@ -1419,9 +1483,20 @@ class Waiting(object):
             with self.lock:
                 if self._stop.is_set() or self.hold or Waiting.lives or self.mid:
                     continue
+                tip = SlowTip.take()
+                if tip:
+                    self.clear()
+                    self._put(tip)
                 if self.shown and not T.animate or not self.shown and time.time() - self.last < self.DELAY:
                     continue
                 self._draw()
+
+    def _put(self, text):
+        try:
+            self.out.write(text)
+            self.out.flush()
+        except Exception:
+            pass
 
     def _draw(self):
         self.tick += 1
@@ -1515,7 +1590,16 @@ class Live(object):
         while not self._stop.wait(0.1):
             with self.lock:
                 if not self._stop.is_set():
+                    self._tip()
                     self._draw()
+
+    def _tip(self):
+        """2.2.6: Dee's speed tip, above the live area. The \\r keeps it out of what goto shows again."""
+        text = SlowTip.take()
+        if text:
+            self._clear()
+            sys.stdout.write("\r" + text)
+            sys.stdout.flush()
 
     def _lines(self):
         try:
@@ -1559,6 +1643,7 @@ class Live(object):
 
     def _poke_line(self, now):
         self.last = now
+        self._tip()
         lines = self._lines()
         if lines is None:
             return
@@ -1853,7 +1938,7 @@ def data_dir():
 
 SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
                  "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu", "welcomed",
-                 "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys", "sift_raw", "zebra",
+                 "tips", "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys", "sift_raw", "zebra",
                  "terminal", "terminal_look", "terminal_size", "terminal_fail", "terminal_glyphs")
 # 2.1: Labs (opt-in) and Darkroom; 2.1.3: dsize's own window; the rest is chosen with the command of that name
 
@@ -4631,6 +4716,27 @@ def is_under(np, roots):
             return False
         np = up
     return False
+
+
+def typed_with(word, verbs, generic, last=False):
+    """2.2.6: the line typed now with a word added (after the command, or at the end), when the command is one of verbs;
+    else the general form. So a tip shows exactly what to type."""
+    words = (HIST_STATE.get("cmd") or "").split(None, 1)
+    if len(words) < 2 or words[0].lower() not in verbs or "limit" in words[1].lower().split():
+        return generic
+    return "%s %s" % (" ".join(words), word) if last else "%s %s %s" % (words[0], word, words[1])
+
+
+def scan_tip(path, threads, usn=False):
+    """2.2.6: arm Dee's tip for a scan: the change journal when a scan of this drive is open (seconds instead of a full
+    scan), else more threads on an NVMe SSD, the only drive type where they were faster in the Windows tests."""
+    if usn:
+        SlowTip.arm("rescan changes", "read only the folders Windows says have changed. That usually takes seconds.",
+                    "it needs this drive's change journal. If Windows has already cleared it, dsize says so.")
+    elif IS_WIN and threads == 1 and SCAN_THREADS is None and disk_info(path).get("bus") == "NVMe":
+        SlowTip.arm("threads 4", "read 4 folders at once, from the next scan on. On an NVMe SSD that was about 1.4 times"
+                    " as fast.", "it stays on for every drive, and some (Storage Spaces) get slower. threads auto"
+                    " switches back.")
 
 
 def drop_gone(sc):
@@ -20706,7 +20812,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
                 self._show_here()
             return
         if a in ("all", "full", "root", "scan", "everything", "whole") or (not a and self.cur is self.top_node):
-            self._switch(*open_scan(self.sc.root, False, self.min_mb))
+            self._switch(*open_scan(self.sc.root, False, self.min_mb, bool(getattr(self.sc, "usn", None))))
             return self._show_new()
         if a in ("drive", "disk", "volume"):
             if IS_WIN:
@@ -20715,7 +20821,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
             else:
                 drive = "/"
             if not drive or os.path.normcase(norm_root(drive)) == os.path.normcase(self.sc.root):
-                self._switch(*open_scan(self.sc.root, False, self.min_mb))
+                self._switch(*open_scan(self.sc.root, False, self.min_mb, bool(getattr(self.sc, "usn", None))))
                 return self._show_new()
             return self.do_drive(drive + " --rescan")
         if a in ("here", "this", "."):
@@ -20741,6 +20847,7 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         sub.stop_msg = "refresh stopped - the old figures for %s are kept" % (node.name or here)
         old_size, old_files = node.size, node.files
         sub._render = self._refresh_render(sub, node.name or here, old_size)
+        scan_tip(here, threads, bool(getattr(sc, "usn", None)))
         new = sub.scan()                  # Ctrl+C: Scanner says so and the old subtree stays as it was
         # graft the fresh subtree into the tree
         old_dirs = self._count_dirs(node)
@@ -21024,6 +21131,16 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         if a != "off":
             for i in range(1, 5):
                 print("%s  example row %d" % (T.num(i, 4), i))
+
+    def do_tips(self, arg):
+        """tips [on|off]   Dee's speed tips: when something takes longer than 10 seconds and dsize knows a faster
+                 way, Dee says what to type and what it costs. Nothing changes by itself. Remembered."""
+        a = arg.strip().lower()
+        if a not in ("on", "off"):
+            print(T.hint("Now: %s.  Use:  tips on  |  tips off" % (load_settings().get("tips") or "on")))
+            return
+        save_setting("tips", None if a == "on" else "off")
+        print("Dee's speed tips are %s." % a)
 
     def do_glyphs(self, arg):
         """glyphs [unicode|ascii|auto]   Dee's look: round eyes (◕‿◕) or ASCII (o_o). Remembered for next time.
@@ -21511,6 +21628,7 @@ psterm run <command>    the same, and run that command there: psterm run winget 
             if cap.wait:
                 cap.wait.stop()
                 Waiting.now = None
+                SlowTip.reset()
             sys.stdout, builtins.input = real, real_input
             drop_gone(getattr(self, "sc", None))
             try:
@@ -21520,7 +21638,7 @@ psterm run <command>    the same, and run that command there: psterm run winget 
 
     # --- 1.12.5: limit for every list (Chokepoint Labs) ---
     LIMIT_REFUSE = ("delete", "perma", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
-                    "quit", "exit", "admin", "anim", "glyphs", "zebra", "apps", "plain", "wt", "terminal", "threads", "bench", "theme", "console",
+                    "quit", "exit", "admin", "anim", "glyphs", "zebra", "tips", "apps", "plain", "wt", "terminal", "threads", "bench", "theme", "console",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
                     "sort", "lookup", "whouses", "whouse", "whousing", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
                     "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames", "import",
@@ -24921,8 +25039,11 @@ delete fast <#s|all>   the quick way for long lists (also  perma fast <#s>  or  
             return
         items = self._dupes_guard(items)
         marks = {}
+        if not fast:
+            self._delete_tip(permanent)
         items, bad = self._check_fast(items) if fast else self._check(items, marks)
         keepers = {} if fast else self._dupes_keepers(items)
+        SlowTip.off()
         warnings = []
         no_bin = set()
         if not permanent:
@@ -24965,6 +25086,7 @@ delete fast <#s|all>   the quick way for long lists (also  perma fast <#s>  or  
             else:
                 self._delete_checked(items, permanent, no_bin, marks, keepers, gone)
         except KeyboardInterrupt:
+            SlowTip.off()
             print("\n  %s stopped - the rest was not deleted. A folder it was busy with may be partly gone: rescan"
                   " to see." % T.mark("warn"))
         rv = self._rv_drop(gone)
@@ -24977,6 +25099,14 @@ delete fast <#s|all>   the quick way for long lists (also  perma fast <#s>  or  
         self._sidecars_left(gone)
         print("%d of %d done. Log: %s" % (len(gone), len(items), os.path.join(data_dir(), "actions.log")))
         self._after()
+
+    def _delete_tip(self, permanent, when=None):
+        """2.2.6: Dee's tip for a slow delete: the same line with  fast ."""
+        verb = "perma" if permanent else "delete"
+        SlowTip.arm(typed_with("fast", ("delete", "perma"), "%s fast <#s>" % verb),
+                    "next time, skip the checks before and after.",
+                    "files that changed since the list was made, and read-only files, are deleted too, without a warning."
+                    + (" Nothing comes back from a permanent delete." if permanent else ""), when)
 
     FAST_HINT = 100        # from this many items on, delete mentions  delete fast
     FAST_SHOW = 20         # delete fast names this many in its confirmation
@@ -25046,6 +25176,9 @@ delete fast <#s|all>   the quick way for long lists (also  perma fast <#s>  or  
         2.2.4: files for the Recycle Bin go CHECK_BATCH at a time, because every Windows call costs about 15 ms;
         a batch is small, so only a moment passes between the look and the delete. Everything else goes one by one."""
         stayed, batch = 0, []
+        t0, looked = time.time(), [0.0]
+        # into the Recycle Bin, fast only helps when the looking takes a good part of the time (many folders)
+        self._delete_tip(permanent, None if permanent else lambda: looked[0] >= 0.3 * (time.time() - t0))
 
         def send():
             rows, batch[:] = list(batch), []
@@ -25063,7 +25196,9 @@ delete fast <#s|all>   the quick way for long lists (also  perma fast <#s>  or  
             perm = permanent or p in no_bin
             action = "delete-permanent" if perm else "recycle"
             # 2.2.2: the question may have waited a while - look again right before each delete
+            t1 = time.time()
             now = disk_mark(p)
+            looked[0] += time.time() - t1
             why = "it changed after the list was shown" if now is not None and now != marks.get(p) else None
             if why is None and p in keepers and not any(file_mark(k) == m for k, m in keepers[p]):
                 why = "the copy that stays changed or is gone (%s)" % keepers[p][0][0] if keepers[p] else \
@@ -27616,11 +27751,34 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         self._mem_follow(p, final)
         return "kept", ("original deleted" if perm else "original in the Recycle Bin") + ("; " + note if note else "")
 
+    def _carry_tip(self, plan, shas, dest, move, fast, stamp, total, keep=False):
+        """2.2.6: arm Dee's tip for a slow copy, move or keep. Measured: without reading every copy back, big files
+        copy about 3 times as fast, small ones hardly faster; on one drive a move is a rename."""
+        if not plan or (HIST_STATE.get("cmd") or "").split(None, 1)[:1] not in (
+                ["copy"], ["move"], ["collect"], ["keep"], ["paste"], ["mem"]):       # shelve: no fast way
+            return
+        if keep:
+            if all(same_volume(row[3], existing_parent(dest)) for row in plan[:3]):
+                SlowTip.arm("collect move <#s> to %s" % dest, "next time, move them. On the same drive nothing is copied,"
+                            " so it takes a moment.", "there is no second copy and nothing goes to the Recycle Bin."
+                            " restore and undo put the files back.")
+            return
+        if fast or total < len(plan) * (1 << 20):
+            return
+        verb = "move" if move else "copy"
+        how = typed_with("fast", ("copy", "move", "collect"), "%s <#s> to %s fast" % (verb, dest), last=True)
+        SlowTip.arm(how, "next time, don't read every copy back. With big files that is up to 3 times as fast.",
+                    "only the sizes are compared, so a copy damaged on the way is not noticed" +
+                    (", and the originals are removed after that." if move else "."),
+                    None if not move else lambda: not same_volume(plan[-1][3], existing_parent(dest)))
+
     def _collect_run(self, *args, **kw):
         self.one_hold = HoldCtrlC()              # 2.2.2: _collect_one turns it on when it starts to remove originals
+        self._carry_tip(*args, **kw)
         try:
             self._collect_items(*args, **kw)
         finally:
+            SlowTip.off()
             self.one_hold.stop()
 
     def _collect_items(self, plan, shas, dest, move, fast, stamp, total, keep=False):
@@ -30166,13 +30324,16 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
                     cands.extend(keep)
             kind = disk_info(scope.path()).get("kind", "unknown")
             workers = 4 if kind in ("ssd", "network") else 1
+            self._dupes_tip(cands, min_b, False)
             quick = self._hash_pool(cands, "sampling", workers, "quick") if cands else {}
             by_q = {}
             for f in cands:
                 if f[0] in quick:
                     by_q.setdefault((f[1], quick[f[0]]), []).append(f)
             second = [f for fs in by_q.values() if len(fs) > 1 for f in fs]
+            self._dupes_tip(second, min_b, True)
             full = self._hash_pool(second, "comparing", workers, "full") if second else {}
+            SlowTip.off()
         except KeyboardInterrupt:
             print("  %s dupes stopped - nothing was changed" % T.mark("warn"))
             return
@@ -30624,6 +30785,28 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
                 stem = rx.sub("", stem)
         stem = re.sub(r"[\s_.-]+", " ", stem).strip()
         return stem, ext
+
+    @staticmethod
+    def _dupes_tip(files, min_b, full):
+        """2.2.6: arm Dee's tip for a slow dupes: a higher minimum size, only when it saves at least half of the reading
+        (full: bytes; else the sample, the same for every file)."""
+        cost = lambda f: f[1] if full else 1
+        total = sum(cost(f) for f in files)
+        for mb in (10, 100):
+            left = [f for f in files if f[1] >= mb << 20]
+            if mb << 20 <= min_b or not left or sum(cost(f) for f in left) * 2 > total:
+                continue
+            words = (HIST_STATE.get("cmd") or "").split()
+            low = [w.lower() for w in words]
+            if low[:1] != ["dupes"]:
+                words = ["dupes"]
+            elif "min" in low:
+                del words[low.index("min"):low.index("min") + 2]
+            SlowTip.arm("%s min %dmb" % (" ".join(words), mb), "compare only files of %d MB or more: %s of %s files%s."
+                        % (mb, "{:,}".format(len(left)), "{:,}".format(len(files)),
+                           ", %s of %s" % (hs(sum(f[1] for f in left)), hs(total)) if full else ""),
+                        "copies of smaller files are not found.")
+            return
 
     def do_similar(self, arg):
         """similar [here|all|in <#|folder>] [min <size>] [n]   files that are probably the same thing under
@@ -31489,7 +31672,7 @@ help asst off   (in the main window) closes the assistant; it also closes when y
               % (C["b"], C["x"]))
         print("%sSettings%s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"
               % (C["b"], C["x"]))
-        print("          zebra [on|light|off] (faint shade behind every second row of a numbered list) | apps (helper apps)")
+        print("          zebra [on|light|off] (faint shade behind every second row of a numbered list) | tips [on|off] (Dee's speed tips) | apps (helper apps)")
         print("          terminal [own|pc|classic|look <name>|size <n>|now|test|reset] (dsize's own window: colours, text size)")
         print("          wt [on|off|test|now] (the PC's own Windows Terminal instead) | admin (reopen as Administrator)")
         print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
@@ -31776,9 +31959,9 @@ def pick_start(load=False):
     return [(p, load) for p in chosen]
 
 
-def open_scan(path, load, min_mb):
+def open_scan(path, load, min_mb, usn=False):
     """Load the saved scan (if asked and present) or scan now. Returns (root, sc, cache_file).
-    Ctrl+C during a scan raises KeyboardInterrupt."""
+    Ctrl+C during a scan raises KeyboardInterrupt. usn: this very scan is open and has a change journal position."""
     cp = cache_path(path)
     if load and os.path.exists(cp):
         with Busy("loading the saved scan"), open(cp, "rb") as f:
@@ -31799,7 +31982,11 @@ def open_scan(path, load, min_mb):
     sc = Scanner(path, 10 if min_mb is None else min_mb, threads=threads)
     sc.threads_how = how
     print(scan_header(sc))
-    root = sc.scan()
+    scan_tip(path, threads, usn)
+    try:
+        root = sc.scan()
+    finally:
+        SlowTip.off()
     print(sc.done_line())
     save_cache(cp, root, sc)
     return root, sc, cp

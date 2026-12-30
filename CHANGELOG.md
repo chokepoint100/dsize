@@ -4,6 +4,21 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.2.6] - 2026-12-30
+
+### Added
+- **Dee's speed tips.** When something takes longer than 10 seconds and dsize knows a faster way, Dee says so in a speech bubble above the progress line: what to type, and what it costs. Once per command, and nothing changes by itself. With `anim off` or in plain mode it is ordinary text. `tips off` stops them, and dsize remembers that.
+- Only ways that were measured to be faster get a tip:
+  - `delete` and `perma`: the same line with `fast`. For the Recycle Bin only when the checks take a good part of the time.
+  - `copy`, `collect` and moves to another drive, with files of 1 MB or more on average: `fast` at the end.
+  - `keep` on the same drive: `collect move`.
+  - `dupes`: a higher minimum size, when that saves at least half of the reading. The tip says how much.
+  - `rescan` and `rescan all`: `rescan changes`, when the drive's change journal can be used.
+  - A scan of an NVMe SSD: `threads 4`.
+
+### Tested
+- 11 new tests (548 in all). Windows retest: windows-retest-2.2.6.md.
+
 ## [2.2.5] - 2026-12-30
 
 ### Added
