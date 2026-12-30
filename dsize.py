@@ -26,6 +26,7 @@ import io
 import json
 import math
 import os
+import pathlib
 import pickle
 import platform
 import random
@@ -39,7 +40,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.1.4"
+VERSION = "2.2.1"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -282,7 +283,7 @@ for _fam, _words in (
                    " unseal copy cut paste undo tweak lock unlock relock locks unzip zip"),
         ("tools", "match print ticked import export hash diskinfo bench threads whouses whouse whousing snap compare"
                   " rate review history safepoint"),
-        ("settings", "colours colors anim glyphs zebra apps plain theme terminal wt admin console version quit exit q help layout welcome")):
+        ("settings", "psterm colours colors anim glyphs zebra apps plain theme terminal wt admin console version quit exit q help layout welcome")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
 HINT_ALIASES = ("same", "big", "more", "all")       # aliases that are everyday words: never coloured as commands in hints
@@ -1730,7 +1731,7 @@ def data_dir():
 
 SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
                  "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu", "welcomed",
-                 "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys", "zebra",
+                 "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys", "sift_raw", "zebra",
                  "terminal", "terminal_look", "terminal_size", "terminal_fail", "terminal_glyphs")
 # 2.1: Labs (opt-in) and Darkroom; 2.1.3: dsize's own window; the rest is chosen with the command of that name
 
@@ -2826,6 +2827,239 @@ def is_elevated():
             except Exception:
                 pass
     return _elevated
+
+
+def psterm_args(command=""):
+    """2.2.1: the PowerShell that comes with Windows, by its full path (never one lying in the folder you are in)."""
+    exe = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return [exe, "-NoLogo", "-NoExit"] + (["-Command", command] if command else [])
+
+
+def open_psterm(folder, command=""):
+    """A new PowerShell window in folder. Returns None or a reason."""
+    import subprocess
+    env = dict((k, v) for k, v in os.environ.items() if not k.upper().startswith("DSIZE_C"))   # launcher notes stay here
+    try:
+        subprocess.Popen(psterm_args(command), cwd=folder if os.path.isdir(folder) else None, env=env,
+                         creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10), close_fds=True)
+    except (OSError, ValueError) as ex:
+        return getattr(ex, "strerror", None) or str(ex)
+    return None
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 2.2.1: the assistant (help asst on): a second, small window that shows the help of the command used in the main one.
+# The main window writes the text to asst-<id>.json in the data folder at each command; the assistant only reads that
+# file. Nothing typed there reaches the main window. It closes when the file goes away or the main dsize has ended.
+
+ASST_POLL = 0.3                          # seconds between looks at the file
+ASST_COLS, ASST_ROWS = 84, 34
+
+
+def asst_file(ident, kind="json"):
+    return os.path.join(data_dir(), "asst-%s.%s" % (ident, kind))
+
+
+def asst_write(ident, title, text):
+    """Main window -> file. The assistant may be reading it right now (Windows refuses the replace): try again."""
+    p = asst_file(ident)
+    me = os.getpid()
+    data = {"pid": me, "start": _proc_exe(me)[1], "title": title, "text": text}
+    try:
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except OSError:
+        return False
+    for _ in range(20):
+        try:
+            os.replace(p + ".tmp", p)
+            return True
+        except OSError:
+            time.sleep(0.01)
+    return False
+
+
+def asst_read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def asst_alive(ident):
+    """Is that assistant window still open? (it leaves its process number in asst-<id>.open)"""
+    d = asst_read(asst_file(ident, "open"))
+    return bool(d and isinstance(d.get("pid"), int) and proc_alive(d["pid"], d.get("start")))
+
+
+def asst_forget(ident):
+    """Close that assistant: without its file it ends by itself."""
+    for p in (asst_file(ident), asst_file(ident) + ".tmp"):
+        for _ in range(20):
+            try:
+                os.remove(p)
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                time.sleep(0.01)
+
+
+def asst_tidy():
+    """Files left by a dsize that was killed."""
+    for p in glob.glob(asst_file("*", "json")) + glob.glob(asst_file("*", "open")):
+        d = asst_read(p)
+        if not d or not isinstance(d.get("pid"), int) or not proc_alive(d["pid"], d.get("start")):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def open_asst(ident):
+    """Open the assistant window. Returns None or a reason. In dsize's own window it is a second one of those, at the
+    right edge of the screen; else a normal console window (Windows decides which terminal draws it)."""
+    import subprocess
+    inner = [sys.executable] + (["-I"] if sys.flags.isolated else []) + [os.path.abspath(__file__), "--asst", ident,
+                                                                        "--no-wt"] + (["--plain"] if T.plain else [])
+    env = dict((k, v) for k, v in os.environ.items() if not k.upper().startswith(("DSIZE_C", "WT_")))
+    exe = term_exe() if OWN_TERM["on"] else None
+    if exe:
+        size = term_size()
+        cols, rows = own_cells(size)
+        cols, rows = min(cols, ASST_COLS), min(rows, ASST_ROWS)
+        at = []
+        try:
+            import ctypes
+            area = (ctypes.c_long * 4)()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, area, 0):         # SPI_GETWORKAREA
+                at = ["--pos", "%d,%d" % (max(area[0], area[2] - int(cols * 9.4 * size / 12.0) - 40), area[1])]
+        except Exception:
+            pass
+        line = subprocess.list2cmdline([exe, "-w", "new", "--size", "%d,%d" % (cols, rows)] + at +
+                                       ["new-tab", "-p", TERM_PROFILE, "--title", "DSIZE assistant"]) + " " + \
+            subprocess.list2cmdline(inner + ["--own-term", "asst"]).replace(";", "\\;")
+        try:
+            subprocess.Popen(line, env=env, close_fds=True)
+            return None
+        except OSError:
+            pass                                    # then the normal console window
+    try:
+        subprocess.Popen(inner, env=env, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10), close_fds=True)
+    except (OSError, ValueError) as ex:
+        return getattr(ex, "strerror", None) or str(ex)
+    return None
+
+
+def asst_lines(text, width):
+    """The help text for a narrow window: lines as they are when they all fit, else wrapped with a small indent."""
+    import textwrap
+    lines = text.splitlines()
+    if all(len(x) < width for x in lines):
+        return lines
+    joined = []                                     # a sentence that ran over two long lines is one again
+    for x in lines:
+        pad = len(x) - len(x.lstrip())
+        if joined and x.strip() and pad >= 8 and full >= 90 and "  " not in x.strip() and (
+                pad == was or was == 0 and "  " in joined[-1].strip()):
+            joined[-1] += " " + x.strip()
+        else:
+            joined.append(x)
+        full, was = len(x), pad
+    out = []
+    for x in joined:
+        body = x.strip()
+        if not body:
+            out.append("")
+            continue
+        pre = "    " if len(x) - len(x.lstrip()) >= 8 else ""
+        if not pre and out and out[-1]:
+            out.append("")                          # a new command: a blank line before it
+        out += textwrap.wrap(body, max(20, width - 1), initial_indent=pre, subsequent_indent="    ",
+                             break_long_words=False, break_on_hyphens=False) or [""]
+    return out
+
+
+def asst_key():
+    """A key pressed in the assistant window (only moves its own text): up, down, pgup, pgdn, home, end, close."""
+    if not IS_WIN or not T.tty:
+        return None
+    try:
+        import msvcrt
+        if not msvcrt.kbhit():
+            return None
+        c = msvcrt.getwch()
+        if c in ("\x00", "\xe0"):
+            return {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn", "G": "home", "O": "end"}.get(msvcrt.getwch())
+        return {" ": "pgdn", "\x1b": "close", "q": "close", "Q": "close"}.get(c)
+    except (ImportError, OSError):
+        return None
+
+
+def asst_view(ident):
+    """The assistant window itself: draws only when the command in the main window changed (a screen reader then
+    reads the new help once), or when you scroll or resize it."""
+    if not re.match(r"^[0-9a-f]{16}$", ident or ""):
+        return
+    path, mine = asst_file(ident), asst_file(ident, "open")
+    if not os.path.exists(path):
+        return
+    try:
+        with open(mine, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "start": _proc_exe(os.getpid())[1]}, f)
+    except OSError:
+        pass
+    shown, cur, top, checked = None, None, 0, time.monotonic()
+    try:
+        while True:
+            if not os.path.exists(path):
+                break
+            new = asst_read(path) or cur
+            if new is None:
+                time.sleep(ASST_POLL)
+                continue
+            if cur is None or (new.get("title"), new.get("text")) != (cur.get("title"), cur.get("text")):
+                top = 0
+            cur = new
+            if time.monotonic() - checked > 2:                # the main window was closed with its X, or crashed
+                checked = time.monotonic()
+                if not proc_alive(cur.get("pid") or 0, cur.get("start")):
+                    asst_forget(ident)
+                    break
+            cols, rows = shutil.get_terminal_size((ASST_COLS, ASST_ROWS))
+            lines = asst_lines(cur.get("text") or "", cols)
+            room = max(3, rows - 4)
+            last = max(0, len(lines) - room)
+            key = asst_key()
+            if key == "close":
+                break
+            top += {"up": -1, "down": 1, "pgup": 1 - room, "pgdn": room - 1, "home": -last, "end": last}.get(key, 0)
+            top = max(0, min(last, top))
+            want = (cur.get("title"), cur.get("text"), cols, rows, top)
+            if want != shown:
+                shown = want
+                if T.vt:
+                    sys.stdout.write("\033[2J\033[3J\033[H")
+                elif T.tty and IS_WIN:
+                    os.system("cls")
+                print("%s  %s" % (T.c("brand.3", "dsize assistant"), T.c("eyes", cur.get("title") or "")))
+                print()
+                part = lines[top:top + room] if T.tty else lines
+                for x in part:
+                    print(T.hint(x))
+                if T.tty and last:
+                    sys.stdout.write(T.c("meta", "lines %d-%d of %d   (PgUp / PgDn)" % (top + 1, top + len(part), len(lines))))
+                sys.stdout.flush()
+            time.sleep(0.05 if key else ASST_POLL)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            os.remove(mine)
+        except OSError:
+            pass
 
 
 def launch(p):
@@ -7315,11 +7549,11 @@ def cli_unseal(path):
 
 HIST_STATE = {"batch": None, "cmd": "", "undo_of": None}
 HIST_MAX = 4 << 20                      # history.jsonl is trimmed to its newer half past 4 MB
-UNDO_OPS = ("rename", "move", "copy", "make", "recycle", "mkdir", "rmdir", "link", "binrestore", "attr")
+UNDO_OPS = ("rename", "move", "copy", "make", "recycle", "mkdir", "rmdir", "link", "binrestore", "attr", "tags")
 HIST_WORDS = {"rename": "renamed", "move": "moved", "copy": "copied", "make": "made", "recycle": "to the Recycle Bin",
               "perma": "deleted permanently", "mkdir": "new folder", "rmdir": "empty folder removed",
               "link": "link made", "unlink": "link removed", "binrestore": "back from the Recycle Bin",
-              "binperma": "deleted from the Recycle Bin", "attr": "changed", "lock": "locked", "unlock": "unlocked"}
+              "binperma": "deleted from the Recycle Bin", "attr": "changed", "tags": "tags changed", "lock": "locked", "unlock": "unlocked"}
 NO_UNDO = {"perma": "deleted permanently", "binperma": "deleted from the Recycle Bin for good",
            "unlink": "bridge it again to make the link", "lock": "use  unlock  with the passphrase",
            "unlock": "use  lock  to lock it again"}
@@ -11152,6 +11386,12 @@ class TidyMixin(object):
                 label = "put back %s on %s" % (", ".join(sorted((o.get("old") or {}).keys())), src)
                 if not os.path.lexists(lp(src)):
                     why = "not there any more"
+            elif k == "tags":                      # 2.2 Library
+                label = "the old %s back in %s" % (", ".join(sorted((o.get("old") or {}).keys())) or "tags", src)
+                if not os.path.lexists(lp(src)):
+                    why = "not there any more"
+                elif not o.get("undo") or not os.path.isfile(os.path.join(tag_undo_dir(), o["undo"])):
+                    why = "the old tags are no longer kept"
             else:
                 why, label = "can't be undone", "%s %s" % (k, src or dst)
             steps.append((o, label, why))
@@ -11290,9 +11530,17 @@ class TidyMixin(object):
                 log_action("undo-tweak", 0, src, json.dumps(old))
                 hist_add("attr", src, "", t, 0, old=new, new=old)
                 self._mtime_follow(src)
+            elif k == "tags":                      # 2.2 Library: the exact old file, rebuilt and checked
+                old, new = o.get("old") or {}, o.get("new") or {}
+                before, keep = os.path.getsize(lp(src)), self._lib_before(src)
+                res = tag_undo_run(o.get("undo"), src)
+                log_action("undo-tags", before, src, "old tags back")
+                hist_add("tags", src, "", t, res["size"], old=new, new=old, undo=res["undo"])
+                self._lib_after(src, before, res, keep)
+                self._lib_flush()
             else:
                 return "can't be undone"
-        except (OSError, shutil.Error) as ex:
+        except (OSError, shutil.Error, TagError) as ex:
             return str(ex) + busy_note(ex, src or dst)
         return None
 
@@ -11436,7 +11684,7 @@ class TidyMixin(object):
         self._renamed_tree([(p, target)], {p: t}, quiet=False)
         print("%s renamed to %s" % (T.mark("done"), new) + T.c("meta", "   (undo puts the old name back)"))
 
-    def _rename_many(self, rows, rules, dry, system):
+    def _rename_many(self, rows, rules, dry, system, names=None):
         count = len(rows)
         plan, problems, same = [], 0, 0
         seen, srcs = {}, set(os.path.normcase(r[3].rstrip("\\/")) for r in rows)
@@ -11465,7 +11713,8 @@ class TidyMixin(object):
                     if "m" not in cache:
                         cache["m"] = self._meta_for(p)
                     return cache["m"].get(f)
-                new, notes, why = rename_apply(rules, t, name, i, count, look)
+                new, notes, why = names[os.path.normcase(p)] if names else \
+                    rename_apply(rules, t, name, i, count, look)     # names: 2.2 tags rename made them already
                 np = os.path.normcase(p)
                 if why:
                     pass
@@ -12253,9 +12502,13 @@ class TidyMixin(object):
 LABS_FEATURES = collections.OrderedDict([
     ("darkroom", "Darkroom: step through photos, videos and music, rate each one with one key, then sort keepers"
                  " from rejects (sift). Checks whether FLAC files are really lossless (sift trueflac)."),
+    ("library", "Library (2.2): see and change the tags and covers of music and films (tags, cover), and sort them into"
+                " folders by album, film or season (shelve)."),
 ])
-LABS_PHRASE = {"darkroom": "ENABLE DARKROOM"}
-LABS_COMMANDS = ("sift",)                      # commands that exist only while their Labs feature is on
+LABS_ALIASES = {"lib": "library"}               # short forms, understood wherever the feature's name is
+LABS_PHRASE = {"darkroom": "ENABLE DARKROOM", "library": "ENABLE LIBRARY"}
+LABS_COMMANDS = collections.OrderedDict([      # commands that exist only while their Labs feature is on
+    ("sift", "darkroom"), ("tags", "library"), ("cover", "library"), ("shelve", "library")])
 DARKROOM_DIR = "darkroom"                      # under data_dir(): session, previews cache, mpv files
 
 RAW_EXT = set(".cr2 .cr3 .crw .nef .nrw .arw .srf .sr2 .dng .raf .orf .rw2 .pef .srw .x3f .3fr .erf .kdc .mrw .iiq"
@@ -12330,6 +12583,10 @@ LAB_APPS = collections.OrderedDict([
                 "use": "faster sift trueflac, and MP3/M4A/ALAC/APE/WavPack checks (optional)",
                 "page": "https://ffmpeg.org/download.html", "winget": "Gyan.FFmpeg",
                 "folders": ("ffmpeg", "FFmpeg")}),
+    ("mkvtoolnix", {"exe": ("mkvpropedit.exe",) if IS_WIN else ("mkvpropedit",), "title": "MKVToolNix", "labs": "library",
+                    "use": "writes tags and covers in MKV films, in place, for tags / cover (optional)",
+                    "page": "https://mkvtoolnix.download/downloads.html", "winget": "MoritzBunkus.MKVToolNix",
+                    "folders": ("MKVToolNix", "mkvtoolnix")}),
     # 2.1.2: not a Labs app - zip / unzip use it (optional) for .7z and .rar; plain .zip never needs it
     ("7zip", {"exe": ("7z.exe",) if IS_WIN else ("7zz", "7z"), "title": "7-Zip", "general": True,
               "use": ".7z and .rar for zip / unzip (optional; plain .zip needs nothing)",
@@ -12411,6 +12668,14 @@ def app_advice(n, prof):
         out.append("Look for:  7z<version>-%s.exe   (the .exe installer, %s)." % (
             {"ARM64": "arm64", "x86": "x86"}.get(a, "x64"), {"ARM64": "ARM64", "x86": "32-bit"}.get(a, "64-bit x64")))
         out.append("Not the  7-Zip Extra  or  LZMA SDK  files (those are for programmers).")
+    elif n == "mkvtoolnix":
+        out.append("Look for:  mkvtoolnix-%s-<version>-setup.exe   (installer), or the .7z next to it (portable)." % (
+            "32-bit" if a == "x86" else "64-bit"))
+        if a == "ARM64":
+            out.append("There is no ARM64 build; Windows 11 on ARM runs the 64-bit one.")
+        elif a == "x86":
+            out.append("If only 64-bit files are listed, the newest version no longer supports this PC.")
+        out.append("Not the  source code  (.tar.xz).")
     elif n == "ffmpeg":
         if a == "ARM64":
             out.append("Look for:  a  winarm64  build (BtbN builds, linked from ffmpeg.org under Windows).")
@@ -12574,6 +12839,10 @@ def app_version(name, path):
     if name == "7zip":
         code, out = _run_out([path, "i"])
         m = re.search(r"7-Zip(?: \(\w\))?\s+(\d+\.\d+)", out or "")
+        return (m.group(1), None) if m else (None, (out or "no answer").strip()[:200] or "no answer")
+    if name == "mkvtoolnix":
+        code, out = _run_out([path, "--version"])
+        m = re.search(r"mkvpropedit v(\d[\d.]*)", out or "")
         return (m.group(1), None) if m else (None, (out or "no answer").strip()[:200] or "no answer")
     code, out = _run_out([path, "--version" if name == "mpv" else "-version"])
     first = (out or "").strip().splitlines()[:1]
@@ -13210,10 +13479,10 @@ def xmp_path(p):
     return os.path.splitext(p)[0] + ".xmp"
 
 
-def xmp_write(p, r):
+def xmp_write(p, r, sc=None):
     """Write/update <name>.xmp next to the photo with xmp:Rating (and xmp:Label Keep for *K).
     -> (sidecar path, None) or (None, why). Existing sidecars are changed as little as possible."""
-    sc = xmp_path(p)
+    sc = sc or xmp_path(p)
     val = xmp_rating_value(r)
     label = "Keep" if r == "K" else None
     if os.path.exists(sc):
@@ -13973,6 +14242,44 @@ def sift_group(files, pairs=True):
     return items
 
 
+def sift_apart():
+    """2.2.1: True when a RAW file and its JPEG are rated separately (sift raw apart)."""
+    return load_settings().get("sift_raw") == "apart"
+
+
+def sift_items(files, apart):
+    """sift_group, or with apart a RAW file and its JPEG as two items, one after the other (JPEG first). Together
+    also leaves a pair apart when its files have different ratings: joining it would lose one of the two."""
+    size = {p: (sz, mt) for p, sz, mt in files}
+    store, items = review_store(), []
+    for it in sift_group(files):
+        if not it["pair"] or not (apart or len({store.rating(p) for p in it["paths"]}) > 1):
+            items.append(it)
+            continue
+        for p in sorted(it["paths"], key=lambda p: sift_kind(p) == "raw"):
+            items.append({"paths": [p], "show": p, "kind": sift_kind(p), "pair": False, "twin": True,
+                          "size": size[p][0], "mtime": size[p][1]})
+    return items
+
+
+def xmp_for(it, p):
+    """The sidecar for file p of a session item. <name>.xmp belongs to the RAW file; a JPEG that is rated apart
+    from its RAW gets <name>.JPG.xmp (the darktable / digiKam way), so the two never share one."""
+    return p + ".xmp" if it.get("twin") and sift_kind(p) != "raw" else xmp_path(p)
+
+
+def xmp_is_raws(p):
+    """True when <name>.xmp next to photo p belongs to a RAW file of the same name, not to p."""
+    if sift_kind(p) == "raw" or not os.path.exists(lp(xmp_path(p))):
+        return False
+    stem = os.path.splitext(os.path.basename(p))[0].lower()
+    try:
+        return any(os.path.splitext(n)[0].lower() == stem and sift_kind(n) == "raw"
+                   for n in os.listdir(lp(os.path.dirname(p) or ".")))
+    except OSError:
+        return False
+
+
 class SiftSession(object):
     """One Darkroom run over a list of items. Ratings go to the review store (review.gz) - files are never
     touched while rating (except the optional .xmp sidecar, off by default)."""
@@ -13982,6 +14289,8 @@ class SiftSession(object):
         self.pos = 0
         self.undo_stack = []
         self.version = 1
+        self.apart = sift_apart()                      # 2.2.1: RAW and JPEG rated separately
+        self.gen = 0                                   # goes up when the item numbers change
         st = load_settings()
         self.auto = st.get("sift_auto", True) is not False
         self.xmp = bool(st.get("sift_xmp"))
@@ -13998,7 +14307,8 @@ class SiftSession(object):
         return {"desc": self.desc, "engine": self.engine, "pos": self.pos, "created": int(time.time()),
                 "xmp_count": getattr(self, "xmp_count", 0), "xmp_last": getattr(self, "xmp_last", ""),
                 "items": [{"paths": it["paths"], "show": it["show"], "kind": it["kind"], "pair": it["pair"],
-                           "size": it["size"], "mtime": it["mtime"]} for it in self.items]}
+                           "twin": bool(it.get("twin")), "size": it["size"], "mtime": it["mtime"]}
+                          for it in self.items]}
 
     def save(self, force=True):
         if not force and time.time() - self.saved_at < 2:
@@ -14057,6 +14367,41 @@ class SiftSession(object):
     def bump(self):
         self.version += 1
 
+    def regroup(self):
+        """2.2.1: follow the 'sift raw' setting: pairs become two items, or one again. Keeps the place, the
+        order and undo. -> True when the items changed."""
+        with _SIFT_LOCK:
+            self.apart = sift_apart()
+            files = []
+            for it in self.items:
+                for p in it["paths"]:
+                    try:
+                        st = os.stat(lp(p))
+                        files.append((p, st.st_size, st.st_mtime))
+                    except OSError:
+                        files.append((p, 0, it["mtime"]))
+            new = sift_items(files, self.apart)
+            if [it["paths"] for it in new] == [it["paths"] for it in self.items]:
+                return False
+            where = {p: i for i, it in enumerate(new) for p in it["paths"]}
+            if self.items:
+                self.pos = where.get(self.items[min(self.pos, len(self.items) - 1)]["show"], 0)
+            self.undo_stack = [(where.get(olds[0][0], 0), olds) for _, olds in self.undo_stack]
+            self.items = new
+            self.previews.clear()
+            self.gen += 1
+            self.bump()
+            return True
+
+    def is_raw(self, i):
+        """Marked RAW on screen: while RAW and JPEG are rated separately, so it is plain which one this is."""
+        it = self.items[i]
+        return it["kind"] == "raw" and bool(self.apart or it.get("twin"))
+
+    def label(self, i):
+        """File name for the dsize prompt, with [RAW] in front when it is marked."""
+        return (T.c("code", "[RAW]") + " " if self.is_raw(i) else "") + os.path.basename(self.items[i]["show"])
+
     # --- actions (from the page, from mpv keys, or from the dsize prompt) ---
     def rate(self, i, r):
         """r: 0-5 | K | D | '-' (take off). Returns the rating now, or raises OSError."""
@@ -14083,10 +14428,10 @@ class SiftSession(object):
             if self.xmp and it["kind"] in ("image", "raw"):
                 seen = set()
                 for p in it["paths"]:
-                    sc = xmp_path(p)
+                    sc = xmp_for(it, p)
                     if sc not in seen:
                         seen.add(sc)
-                        sc2, why = xmp_write(p, r)
+                        sc2, why = xmp_write(p, r, sc)
                         if why:
                             self.notes.append(why)
                         else:
@@ -14160,10 +14505,11 @@ class SiftSession(object):
         for i, it in enumerate(self.items):
             p = it["show"]
             out.append({"i": i, "name": os.path.basename(p), "r": s.rating(p), "kind": it["kind"],
+                        "raw": self.is_raw(i), "twin": bool(it.get("twin")),
                         "view": self.view(i), "pair": [os.path.splitext(x)[1][1:].upper() for x in it["paths"]]
                         if it["pair"] else None, "size": hs(it["size"]), "date": fd(it["mtime"], ""),
                         "folder": os.path.dirname(p)})
-        return {"v": self.version, "pos": self.pos, "auto": self.auto, "items": out, "desc": self.desc,
+        return {"v": self.version, "g": self.gen, "pos": self.pos, "auto": self.auto, "items": out, "desc": self.desc,
                 "mpv": bool(app_ready("mpv")), "dsize": VERSION, "keys": load_settings().get("sift_keys") is not False}
 
     def close(self):
@@ -14204,10 +14550,12 @@ button.keep{border-color:#2f7a4a}button.rej{border-color:#8b2f2f}
 #help{position:fixed;inset:60px 18% auto 18%;background:#161b22;border:1px solid #30363d;border-radius:10px;
 padding:18px 26px;z-index:3}#help td{padding:3px 12px}kbd{background:#30363d;border-radius:4px;
 padding:1px 6px;font:13px Consolas,monospace;color:#e5e7eb}.pair{color:#fcd34d;margin-left:8px}
+#rawb{background:#fcd34d;color:#111;font-weight:800;font-size:1.15em;letter-spacing:.08em;border-radius:5px;padding:2px 12px}
+body.raw #stage::after{content:"";position:absolute;inset:0;border:5px solid #fcd34d;pointer-events:none}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 #curtain{position:fixed;inset:0;background:rgba(5,6,8,.96);z-index:9;display:flex;align-items:center;justify-content:center}
 </style></head><body>
-<div id="top"><span id="name">dsize Darkroom</span><span id="info"></span><span id="count"></span></div>
+<div id="top"><span id="rawb" hidden>RAW</span><span id="name">dsize Darkroom</span><span id="info"></span><span id="count"></span></div>
 <main id="stage"></main>
 <div id="bar" role="toolbar" aria-label="Darkroom rating buttons">
 <span id="rate"></span>
@@ -14261,24 +14609,25 @@ document.querySelector('[data-a=keys]').setAttribute("aria-pressed",S.keys?"true
 document.querySelector('[data-a=keys]').textContent="Keyboard keys: "+(S.keys?"on":"off");
 document.querySelector('[data-a=mpv]').hidden=!S.mpv;fit()}
 function show(pre){const st=$("stage");st.innerHTML="";zoom=false;if(!S.items.length){st.innerHTML='<div class="card">Nothing to show.</div>';return}
-const it=S.items[S.pos];$("name").textContent=it.name;$("info").innerHTML=esc(it.date+"  \u00b7  "+it.size)+
-(it.pair?'<span class="pair">'+esc(it.pair.join(" + "))+"</span>":"");
-if(it.view==="img"){const im=new Image();im.alt=it.name;im.src=B+"f/"+it.i;im.onerror=()=>{st.innerHTML=
+const it=S.items[S.pos];$("name").textContent=it.name;$("rawb").hidden=!it.raw;
+document.body.classList.toggle("raw",!!it.raw);$("info").innerHTML=esc(it.date+"  \u00b7  "+it.size)+
+(it.pair?'<span class="pair">'+esc(it.pair.join(" + "))+"</span>":it.twin?'<span class="pair">'+(it.raw?"its JPEG":"its RAW")+" is rated separately</span>":"");
+if(it.view==="img"){const im=new Image();im.alt=it.name;im.src=B+"f/"+it.i+"?g="+S.g;im.onerror=()=>{st.innerHTML=
 '<div class="card"><div class="big">'+esc(it.name)+'</div><p>No preview dsize can show for this file.</p></div>'};
 im.addEventListener("mousemove",e=>{if(zoom){const r=im.getBoundingClientRect();im.style.objectPosition=
 ((e.clientX-r.left)/r.width*100)+"% "+((e.clientY-r.top)/r.height*100)+"%"}});st.append(im)}
-else if(it.view==="video"){const v=document.createElement("video");v.controls=true;v.autoplay=true;v.src=B+"f/"+it.i;st.append(v)}
+else if(it.view==="video"){const v=document.createElement("video");v.controls=true;v.autoplay=true;v.src=B+"f/"+it.i+"?g="+S.g;st.append(v)}
 else if(it.view==="audio"){const c=document.createElement("div");c.className="card";c.innerHTML='<div class="big">'+
 esc(it.name)+'</div><div>'+esc(it.folder)+'</div>';const a=document.createElement("audio");a.controls=true;a.autoplay=true;
-a.src=B+"f/"+it.i;c.append(a);st.append(c)}
+a.src=B+"f/"+it.i+"?g="+S.g;c.append(a);st.append(c)}
 else{st.innerHTML='<div class="card"><div class="big">'+esc(it.name)+'</div><p>Your browser can\'t show or play this file.'+
 (S.mpv?' Use <b>Open in mpv</b>, then rate it here.':' Pair the free mpv player in dsize (sift apps) to open it.')+'</p></div>'}
-bar();speak((pre?pre+". ":"")+it.name+", "+(S.pos+1)+" of "+S.items.length+", "+rtext(it.r)+(it.pair?", "+it.pair.join(" and "):""));
-for(let k=1;k<=3;k++){const n=S.items[S.pos+k];if(n&&n.view==="img"){const p=new Image();p.src=B+"f/"+n.i}}
-clearTimeout(posTimer);posTimer=setTimeout(()=>api("pos",{i:S.pos}),300)}
+bar();speak((pre?pre+". ":"")+(it.raw?"RAW file. ":"")+it.name+", "+(S.pos+1)+" of "+S.items.length+", "+rtext(it.r)+(it.pair?", "+it.pair.join(" and "):""));
+for(let k=1;k<=3;k++){const n=S.items[S.pos+k];if(n&&n.view==="img"){const p=new Image();p.src=B+"f/"+n.i+"?g="+S.g}}
+clearTimeout(posTimer);posTimer=setTimeout(()=>S&&api("pos",{i:S.pos,g:S.g}),300)}
 function go(i,pre){if(!S||i<0||i>=S.items.length||i===S.pos){if(S&&i>=S.items.length)speak("That was the last item.");return}S.pos=i;show(pre)}
-async function rate(r){if(busy||!S)return;busy=true;try{const it=S.items[S.pos];const x=await api("rate",{i:it.i,r:r});
-if(x.error){say(x.error);speak(x.error);return}it.r=x.r;S.v=x.v;const t=(r==="-"?"rating taken off":rtext(x.r)+" saved")+
+async function rate(r){if(busy||!S)return;busy=true;try{const it=S.items[S.pos];const x=await api("rate",{i:it.i,r:r,g:S.g});
+if(x.stale)await load();if(x.error){say(x.error);speak(x.error);return}it.r=x.r;S.v=x.v;const t=(r==="-"?"rating taken off":rtext(x.r)+" saved")+
 (x.xmp?", sidecar "+x.xmp:"");say(t);
 if(S.auto&&r!=="-"&&S.pos<S.items.length-1)go(S.pos+1,t);else{bar();speak(t)}}finally{busy=false}}
 function seek(d){const m=document.querySelector("#stage video,#stage audio");if(m){m.currentTime=Math.max(0,m.currentTime+d);say((d>0?"+":"")+d+" s")}}
@@ -14289,7 +14638,7 @@ else if(a==="undo"){const x=await api("undo");if(x.i!=null){await load();go(x.i)
 else if(a==="zoom"){const im=document.querySelector("#stage img");if(im){zoom=!zoom;im.classList.toggle("zoom",zoom);
 document.querySelector('[data-a=zoom]').setAttribute("aria-pressed",zoom?"true":"false")}}
 else if(a==="play"){const m=document.querySelector("#stage video,#stage audio");if(m){m.paused?m.play():m.pause()}}
-else if(a==="mpv"){const x=await api("mpv",{i:S.items[S.pos].i});say(x.msg||"");speak(x.msg||"")}
+else if(a==="mpv"){const x=await api("mpv",{i:S.items[S.pos].i,g:S.g});say(x.msg||"");speak(x.msg||"")}
 else if(a==="auto"){const x=await api("auto",{on:!S.auto});S.auto=x.auto;bar();speak("Auto-advance "+(S.auto?"on":"off"))}
 else if(a==="keys"){const x=await api("keys",{on:!S.keys});S.keys=x.keys;bar();speak("Keyboard keys "+(S.keys?"on":"off"))}
 else if(a==="help"){const h=$("help");h.hidden=!h.hidden;document.querySelector('#bar [data-a=help]').setAttribute("aria-expanded",h.hidden?"false":"true");
@@ -14313,7 +14662,7 @@ c.innerHTML='<div class="card" role="alert">'+html+'<p>This page has stopped. Yo
 document.body.append(c)}
 setInterval(async()=>{if(!S)return;try{const p=await (await fetch(B+"ping")).json();fails=0;
 if(p.closed){curtain("Darkroom was closed in dsize (sift stop).");return}
-if(p.v!==S.v){const keep=S.pos;const n=await (await fetch(B+"state")).json();const moved=n.pos!==keep&&p.from==="dsize";S=n;
+if(p.v!==S.v){const keep=S.pos;const n=await (await fetch(B+"state")).json();const moved=n.g!==S.g||n.pos!==keep&&p.from==="dsize";S=n;
 if(!moved)S.pos=keep;show()}}catch(e){if(++fails>=2)curtain("Darkroom was closed in dsize (sift stop, or dsize ended).")}},1500);
 window.addEventListener("resize",fit);load();
 </script></body></html>
@@ -14456,6 +14805,9 @@ def sift_server(session):
                 body = {}
             i = body.get("i")
             ok_i = isinstance(i, int) and 0 <= i < len(sess.items)
+            if isinstance(i, int) and body.get("g", sess.gen) != sess.gen:      # 2.2.1: the page still has the old item numbers
+                t = "The list just changed in dsize, nothing was saved. Look again, then rate."
+                return self._json({"error": t, "msg": t, "stale": True})
             if rest == "rate" and ok_i:
                 w = str(body.get("r")).lower()
                 r = SIFT_RATE_WORDS.get(w) or norm_rating(w)
@@ -14538,7 +14890,8 @@ def sift_mpv(session, exe):
     def tell(i):
         r = session.rating(i)
         it = session.items[i]
-        session.mpv.show("%s   %s   (%d/%d)%s" % ("*" + r if r else "not rated", os.path.basename(it["show"]), i + 1,
+        session.mpv.show("%s%s   %s   (%d/%d)%s" % ("[RAW]  " if session.is_raw(i) else "",
+                                                   "*" + r if r else "not rated", os.path.basename(it["show"]), i + 1,
                                                    len(session.items), "  " + "+".join(
                                                        os.path.splitext(x)[1][1:].upper() for x in it["paths"])
                                                    if it["pair"] else ""))
@@ -14665,6 +15018,8 @@ SIFT_KIND_WORDS = {"photos": {"image", "raw"}, "photo": {"image", "raw"}, "image
                    "videos": {"video"}, "video": {"video"}, "movies": {"video"}, "clips": {"video"},
                    "music": {"audio"}, "audio": {"audio"}, "songs": {"audio"}, "tracks": {"audio"},
                    "all": {"image", "raw", "video", "audio"}}
+SIFT_RAW_WORDS = {"apart": "apart", "separate": "apart", "separately": "apart", "independent": "apart",
+                  "together": "together", "pair": "together", "paired": "together"}
 SIFT_RATE_WORDS = {"x": "D", "reject": "D", "k": "K", "keep": "K", "-": "-", "clear": "-"}
 
 
@@ -14672,6 +15027,17 @@ def _face_pre():
     """Dee's happy face and a space, or nothing when faces are off (plain, piped, screen reader)."""
     f = T.face("done", 1.0, 0) if T.faces else ""
     return f + " " if f else ""
+
+
+LIBRARY_WELCOME = (
+    "Library shows and changes the tags stored inside your music and films (title, artist, album, year, cover ...)",
+    "and sorts the files into folders by them:  tags,  cover  and  shelve.",
+    "Changing a tag changes the file. You always see old and new values and type TAG n first; dsize writes a new copy,",
+    "checks that the sound and picture are exactly the same, and only then replaces the file. undo puts the old one back.",
+    "shelve moves files with the usual typed MOVE n, and undo moves them back.",
+    "dsize never goes online for this: covers and tag lists you downloaded yourself can be fed in.",
+    "MKV films need the free MKVToolNix (optional); dsize only opens its official page, you install it yourself.",
+    "This is experimental: it is still being tried out. Try it on a copy of a few files first.")
 
 
 class LabsMixin(object):
@@ -14683,6 +15049,7 @@ class LabsMixin(object):
 
     def precmd(self, line):
         self._labs_busy = True
+        self._asst_follow(line)           # 2.2.1: the assistant window shows the help of this command
         return line
 
     def postcmd(self, stop, line):
@@ -14712,8 +15079,16 @@ class LabsMixin(object):
             rest = line.split(None, 2 if w0 == "settings" else 1)
             self._labs(rest[-1] if len(rest) > (2 if w0 == "settings" else 1) else "")
             return True
-        if w0 in LABS_COMMANDS and labs_on("darkroom"):
-            self._sift(line.split(None, 1)[1] if len(words) > 1 else "")
+        feature = LABS_ALIASES.get(w0, w0)
+        if feature in LABS_FEATURES and labs_on(feature) and words[1:] in ([], ["help"], ["?"]):
+            return self._labs_help(feature)        # library, lib, darkroom on their own: what the feature can do
+        w0 = {"tag": "tags", "covers": "cover"}.get(w0, w0)
+        if w0 in LABS_COMMANDS and labs_on(LABS_COMMANDS[w0]):
+            rest = line.split(None, 1)[1] if len(words) > 1 else ""
+            if w0 == "sift":
+                self._sift(rest)
+            else:
+                self._library(w0, rest)            # 2.2: LibraryMixin
             return True
         return False
 
@@ -14729,15 +15104,27 @@ class LabsMixin(object):
 
     def completenames(self, text, *ignored):
         names = cmd.Cmd.completenames(self, text, *ignored)
-        if labs_on("darkroom"):
-            names += [c + " " for c in LABS_COMMANDS if c.startswith(text)]
+        names += [c + " " for c, feature in LABS_COMMANDS.items() if c.startswith(text) and labs_on(feature)]
         return names
 
     def complete_sift(self, text, line, begidx, endidx):
         subs = ["apps", "status", "stop", "resume", "next", "prev", "rate", "undo", "split", "rejects", "trueflac",
-                "spectrum", "spec", "xmp", "auto", "keys", "photos", "videos", "audio", "all", "unrated", "here", "mem",
+                "spectrum", "spec", "xmp", "auto", "raw apart", "raw together", "keys", "photos", "videos", "audio", "all", "unrated", "here", "mem",
                 "in mpv", "in browser", "name", "new", "old"]
         return [s for s in subs if s.startswith(text)]
+
+    def complete_tags(self, text, line, begidx, endidx):
+        subs = ["find", "replace", "set", "number", "from name", "from cue", "rename", "save", "load", "here", "album", "mem"] + [
+            k + "=" for k in LIB_FIELDS]
+        return [s for s in subs if s.startswith(text)]
+
+    def complete_cover(self, text, line, begidx, endidx):
+        return [s for s in ("set", "images", "save", "check", "remove", "here", "album", "auto", "mem",
+                             "mem add", "mem note", "mem show", "mem remove") if s.startswith(text)]
+
+    def complete_shelve(self, text, line, begidx, endidx):
+        return [s for s in ("music", "movies", "here", "mem", "by album", "by artist", "by albumartist", "by year", "by title",
+                            "by genre", "names", "copy") if s.startswith(text)]
 
     # --- labs ---
     def _labs(self, arg):
@@ -14752,9 +15139,11 @@ class LabsMixin(object):
         for name, what in LABS_FEATURES.items():
             on = labs_on(name)
             print("  %s %-9s %s" % (T.c("ok" if on else "meta", "[on] " if on else "[off]"), name, what))
-        print(T.hint("Switch on:  labs on darkroom   |   off again:  labs off darkroom   (your ratings stay)"))
+        print(T.hint("Switch on:  labs on darkroom | labs on library   -   off again:  labs off <feature>"
+                     "   (your ratings and files stay)"))
 
     def _labs_switch(self, name, on):
+        name = LABS_ALIASES.get(name, name)
         if name not in LABS_FEATURES:
             print("No Labs feature called %s. Labs features: %s" % (name, ", ".join(LABS_FEATURES)))
             return
@@ -14762,20 +15151,21 @@ class LabsMixin(object):
             if not labs_on(name):
                 print("%s is already off." % name)
                 return
-            if self.sift is not None:
+            if name == "darkroom" and self.sift is not None:
                 self.sift.save()                        # 2.1.1: kept for when Darkroom is switched on again
                 self.sift.close()
                 self.sift = None
             labs_set(name, False)
-            print("%s Labs: %s is off. Its commands are gone from help; ratings made with it stay in review."
-                  % (T.mark("ok"), name))
+            print("%s Labs: %s is off. Its commands are gone from help; %s."
+                  % (T.mark("ok"), name, "ratings made with it stay in review" if name == "darkroom" else
+                     "your files keep the tags and places they have, and undo still works"))
             return
         if labs_on(name):
-            print("%s is already on.  help sift  shows what it does." % name)
+            print("%s is already on.  help %s  shows what it does." % (name, "sift" if name == "darkroom" else name))
             return
         phrase = LABS_PHRASE[name]
         print("%sLabs: %s%s" % (C["b"], name, C["x"]))
-        for line in (
+        for line in LIBRARY_WELCOME if name == "library" else (
                 "Darkroom steps through the photos, videos and music in a folder. You rate each one with a single key",
                 "(1-5, K keep, X reject) in a page in your browser or in the free mpv player, then  sift split  moves",
                 "keepers and rejects with the usual typed confirmation. Rating itself never changes a file.",
@@ -14790,6 +15180,10 @@ class LabsMixin(object):
             return
         if not labs_set(name, True):
             print("%s Could not save the setting in %s." % (T.mark("error"), data_dir()))
+            return
+        if name == "library":
+            print("%sLibrary is on. Go to a folder with music or films and type  tags  (help lib for everything)."
+                  % _face_pre())
             return
         print("%sDarkroom is on. Start in a folder of photos with  sift  (help sift for everything; sift apps for"
               " the helper apps)." % _face_pre())
@@ -14808,9 +15202,26 @@ class LabsMixin(object):
             print(T.hint("  Carry on with  sift resume  (your ratings are kept in review either way)."))
 
     def _labs_help(self, name):
-        if name in ("labs", "settings"):
-            builtins.print(T.hint("labs | settings labs     the experimental features you can switch on yourself"))
-            builtins.print(T.hint("labs on <feature>        switch one on (asks you to type its phrase) | labs off <feature>"))
+        name = LABS_ALIASES.get(name, name)
+        if name in ("labs", "settings"):       # Labs itself; each feature has its own help
+            for line in ("labs | settings labs     the experimental features, and whether each is on",
+                         "labs on <feature>        switch one on (asks you to type its phrase)",
+                         "labs off <feature>       switch it off again",
+                         "Features:  darkroom | library (or lib)"):
+                builtins.print(T.hint(line))
+            for feature, more in (("darkroom", "help darkroom"), ("library", "help library (or help lib)")):
+                if labs_on(feature):
+                    builtins.print(T.hint("%s is on:  %s" % (feature.capitalize(), more)))
+            return True
+        if name in ("mkv", "mkvtoolnix") and labs_on("library"):
+            for line in MKV_HELP.splitlines():
+                builtins.print(T.hint(line))
+            return True
+        if name in ("tags", "tag", "cover", "covers", "shelve", "library") and labs_on("library"):
+            for text in {"t": (TAGS_HELP,), "c": (COVER_HELP,), "s": (SHELVE_HELP,)}.get(
+                    name[0], (TAGS_HELP, COVER_HELP, SHELVE_HELP)):
+                for line in text.splitlines():
+                    builtins.print(T.hint(line))
             return True
         if name in ("sift", "darkroom") and labs_on("darkroom"):
             for line in SIFT_HELP.splitlines():
@@ -14854,6 +15265,8 @@ class LabsMixin(object):
             return self._sift_spectrum(rest)
         if w in ("xmp", "auto"):
             return self._sift_toggle(w, rest)
+        if w == "raw" and len(words) == 2 and low[1] in SIFT_RAW_WORDS:      # sift raw on its own: only RAW files
+            return self._sift_raw(SIFT_RAW_WORDS[low[1]])
         if w == "unrated" and not live:
             return self._sift_start(arg)                        # no session: open the unrated items here
         if w in ("next", "prev", "back", "unrated", "undo", "rate") or (live and len(words) == 1 and (
@@ -14965,7 +15378,7 @@ class LabsMixin(object):
                                                             "audio": "audio files"}[k] for k in kinds)), desc))
             print(T.hint("Try another folder (cd), or say what:  sift photos | sift videos | sift audio | sift D:\\Camera"))
             return
-        items = sift_group(files)
+        items = sift_items(files, sift_apart())
         if opt["unrated"]:
             s = review_store()
             items = [it for it in items if not s.rating(it["show"])]
@@ -15022,6 +15435,12 @@ class LabsMixin(object):
         print("%sDarkroom open in %s: %s (%s)%s, %s already rated." % (
             _face_pre(), where, what, s.desc,
             ", %d RAW+JPEG pair%s shown once" % (pairs, "" if pairs == 1 else "s") if pairs else "", "{:,}".format(rated)))
+        twins = sum(1 for it in s.items if it.get("twin") and it["kind"] == "raw")
+        if twins:
+            print("  %d RAW+JPEG pair%s rated separately%s: two items each, the RAW file marked %s." % (
+                twins, "" if twins == 1 else "s", "" if s.apart else " (their ratings differ)", T.c("code", "[RAW]")))
+        elif pairs:
+            print(T.hint("  To rate RAW files and their JPEGs separately:  sift raw apart"))
         if s.engine == "browser":
             print("  Page: %s   (only this PC can open it; it ends when you type  sift stop  or close dsize)" % s.url)
             need = sum(1 for i in range(len(s.items)) if s.view(i) == "mpv")
@@ -15049,6 +15468,8 @@ class LabsMixin(object):
             s = SiftSession.load()
             if s is not None and not quiet:
                 print(T.hint("  (no Darkroom session for %s - this is the last one, for %s)" % (self.cur.path(), s.desc)))
+        if s is not None:
+            s.regroup()                                # sift raw apart|together may have changed since
         return s
 
     def _sift_resume(self):
@@ -15105,6 +15526,10 @@ class LabsMixin(object):
                 print("  %s  %-26s %s" % (T.c("rating", "*" + r), RATING_SAY.get(r, ""), T.count(c[r])))
         print("  %s  %-26s %s" % ("  ", "not rated", T.count(c.get("-", 0))))
         st = load_settings()
+        if live:
+            print("  now: %s" % s.label(s.pos))
+        print(T.c("meta", "  RAW and JPEG of one photo: rated %s" % (
+            "separately (sift raw together)" if s.apart else "together (sift raw apart)")))
         print(T.c("meta", "  auto-advance %s | .xmp sidecars %s%s" % (
             "on" if st.get("sift_auto", True) is not False else "off", "on" if st.get("sift_xmp") else "off",
             " (%d written this session, last %s)" % (s.xmp_count, s.xmp_last) if getattr(s, "xmp_count", 0) else "")))
@@ -15132,7 +15557,7 @@ class LabsMixin(object):
             if i is None:
                 print("Nothing to undo.")
                 return
-            print("Undone: item %d (%s)." % (i + 1, os.path.basename(s.items[i]["show"])))
+            print("Undone: item %d (%s)." % (i + 1, s.label(i)))
         elif r:
             try:
                 s.rate(s.pos, r)
@@ -15140,7 +15565,7 @@ class LabsMixin(object):
                 print("That file is not there any more.")
                 return
             print("%s %s  %s%s" % (T.c("rating", "*" + r if r != "-" else "(off)"), s.pos + 1,
-                                   os.path.basename(s.items[s.pos]["show"]),
+                                   s.label(s.pos),
                                    "   (sidecar %s)" % s.xmp_last if s.xmp and s.items[s.pos]["kind"] in ("image", "raw")
                                    and getattr(s, "xmp_last", "") else ""))
             i = s.pos + 1 if s.auto and r != "-" else s.pos
@@ -15155,7 +15580,39 @@ class LabsMixin(object):
             s.mpv.command("playlist-play-index", i)
         s.go(i)
         s.bump()
-        print("  now %d of %d: %s" % (i + 1, len(s.items), os.path.basename(s.items[i]["show"])))
+        print("  now %d of %d: %s" % (i + 1, len(s.items), s.label(i)))
+
+    def _sift_raw(self, mode):
+        """2.2.1: sift raw apart | together - are a RAW file and its JPEG rated separately or as one item?"""
+        apart = mode == "apart"
+        save_setting("sift_raw", "apart" if apart else None)
+        if apart:
+            print("RAW and JPEG files are now rated separately: a photo that has both is two items, the JPEG first,"
+                  " then the RAW.")
+            print("  RAW files are marked %s here and in mpv, and with a yellow RAW badge and frame on the page."
+                  % T.c("code", "[RAW]"))
+            print(T.hint("  sift split  then sorts each file by its own rating. Back to one item:  sift raw together"))
+        else:
+            print("A RAW file and its JPEG are one item again: shown once, rated and moved together.")
+        s = self.sift
+        if s is None or s.closed:
+            return
+        changed = s.regroup()
+        s.moved_by = "dsize"
+        s.bump()
+        s.save()
+        left = sum(1 for it in s.items if it.get("twin") and it["kind"] == "raw")
+        if not apart and left:
+            print("  %d pair%s with two different ratings stay%s two items, so no rating is lost." % (
+                left, "" if left == 1 else "s", "s" if left == 1 else ""))
+        if not changed:
+            return
+        if s.engine == "mpv":                           # its playlist is fixed: open it again at the same place
+            s.close()
+            self.sift = SiftSession(s.items, s.desc, s.engine)
+            self.sift.pos, self.sift.undo_stack = s.pos, s.undo_stack
+            return self._sift_open(self.sift)
+        print("  The open session follows: now %d of %d: %s" % (s.pos + 1, len(s.items), s.label(s.pos)))
 
     def _sift_toggle(self, what, rest):
         key = "sift_xmp" if what == "xmp" else "sift_auto"
@@ -15207,11 +15664,11 @@ class LabsMixin(object):
             if not r:
                 continue
             for p in it["paths"]:
-                sc = xmp_path(p)
+                sc = xmp_for(it, p)
                 if sc in seen:
                     continue
                 seen.add(sc)
-                _, why = xmp_write(p, r)
+                _, why = xmp_write(p, r, sc)
                 if why:
                     bad.append(why)
                 else:
@@ -15254,7 +15711,8 @@ class LabsMixin(object):
                 continue
             extra = []
             for p in it["paths"]:                 # .xmp sidecars (Lightroom name.xmp, darktable name.ext.xmp) go along
-                extra += [x for x in (xmp_path(p), p + ".xmp") if x not in extra and x not in it["paths"]]
+                own = [p + ".xmp"] if it.get("twin") and xmp_is_raws(p) else [xmp_path(p), p + ".xmp"]
+                extra += [x for x in own if x not in extra and x not in it["paths"]]
             for p in it["paths"] + extra:
                 try:
                     stt = os.lstat(lp(p))
@@ -15333,7 +15791,8 @@ class LabsMixin(object):
         for e in list(st.items.values()):
             if e.get("type") == "folder" or e.get("r") not in ("D", "0") or not under(e["path"]):
                 continue
-            for q in [e["path"], xmp_path(e["path"]), e["path"] + ".xmp"]:
+            own = [] if xmp_is_raws(e["path"]) else [xmp_path(e["path"])]       # the RAW file's sidecar stays with it
+            for q in [e["path"]] + own + [e["path"] + ".xmp"]:
                 k = os.path.normcase(q)
                 if k in seen:
                     continue
@@ -15393,8 +15852,9 @@ class LabsMixin(object):
     # --- partner apps ---
     def _sift_apps(self, arg, general=False):
         words = re.findall(r'"[^"]*"|\S+', arg)
-        low = [{"7z": "7zip", "7-zip": "7zip", "7za": "7zip"}.get(w.lower(), w.lower()) for w in words]
-        shown = [n for n in LAB_APPS if not general or LAB_APPS[n].get("general") or labs_on("darkroom")]
+        low = [{"7z": "7zip", "7-zip": "7zip", "7za": "7zip", "mkvpropedit": "mkvtoolnix",
+                "mkv": "mkvtoolnix"}.get(w.lower(), w.lower()) for w in words]
+        shown = [n for n in LAB_APPS if LAB_APPS[n].get("general") or labs_on(LAB_APPS[n].get("labs", "darkroom"))]
         if low[:1] in (["test"], ["pair"], ["check"]):
             names = [n for n in low[1:] if n in LAB_APPS] or [n for n in shown if app_candidates(n)]
             if not names:
@@ -15414,7 +15874,7 @@ class LabsMixin(object):
             print("%s forgotten (the program itself is untouched)." % LAB_APPS[low[1]]["title"])
             return
         if low:
-            print(T.hint("Use: apps | apps test [mpv|exiftool|ffmpeg|7zip] | apps get <app> |"
+            print(T.hint("Use: apps | apps test [mpv|exiftool|ffmpeg|mkvtoolnix|7zip] | apps get <app> |"
                          " apps set <app> <path> | apps forget <app>"))
             return
         print("%s%s%s (free; you install them, dsize checks and pairs them)" % (
@@ -15433,8 +15893,10 @@ class LabsMixin(object):
                     (T.c("meta", "not found") + "   ->  apps get %s" % n)
             print("  %-9s %s" % (info["title"], state))
             print(T.c("meta", "            %s" % info["use"]))
-        if not general or labs_on("darkroom"):
+        if labs_on("darkroom"):
             print(T.hint("mpv is the one Darkroom needs for video, music and HEIC; ExifTool and FFmpeg are optional."))
+        if labs_on("library"):
+            print(T.hint("MKVToolNix is optional: only for changing tags and covers inside MKV films (help mkv)."))
         print(T.hint("7-Zip is optional too: only for .7z and .rar in zip / unzip."))
         if any(not app_ready(n) for n in shown):
             print(T.c("warn", "  ! " + THIRD_PARTY_NOTE))
@@ -15450,7 +15912,7 @@ class LabsMixin(object):
             print("  " + line)
         print("  Official download page: %s" % info["page"])
         if IS_WIN:
-            print("  Or in a terminal:  winget install %s" % info["winget"])
+            print(T.hint("  Or with WinGet, from here:  psterm run winget install %s" % info["winget"]))
         print("  Portable dsize: unzip it into  %s" % os.path.join(app_dir(), "apps", n))
         print("  Then:  apps test %s   (dsize finds it and checks that it works with it)" % n)
         print(T.c("meta", "  dsize never downloads or installs anything itself."))
@@ -15654,7 +16116,7 @@ SIFT_HELP = r"""sift [here|#s|mem|path] [photos|videos|audio|all] [unrated] [old
                  Darkroom (Labs, experimental): step through the media there and rate each with one key.
                  Photos (JPEG, PNG, WebP ... and RAW: CR2 CR3 NEF ARW DNG RAF RW2 ORF PEF ...) show in a private page
                  in your browser (only this PC can open it). RAW files show the full-size JPEG the camera stored in them.
-                 RAW + JPEG with the same name are one item: rated and moved together.
+                 RAW + JPEG with the same name are one item: rated and moved together (or see sift raw apart).
                  Video, audio and HEIC go to mpv when it is paired (you rate inside its window); MP4/MP3/FLAC also
                  play in the page. Default: everything in this folder and below, oldest first.
    page          buttons for everything (Prev, Next, 1-5, 0, Keep, Reject, Clear, Undo, Zoom, Pause) and the
@@ -15687,11 +16149,3695 @@ sift apps        (also: apps) helper apps: mpv (video, audio, HEIC), ExifTool (m
                  page and the WinGet line. dsize never downloads anything; check the source yourself.
 sift xmp on|off  also write each new rating to <photo name>.xmp next to the photo (IMG_0001.CR3 -> IMG_0001.xmp)
                  for Lightroom, darktable, digiKam (off by default) | sift xmp write  for photos rated before
+sift raw apart   rate a RAW file and its JPEG separately: two items, the JPEG first, then the RAW, which is marked
+                 RAW on the page (yellow badge and frame, also read out), in mpv and here. sift split sorts each by
+                 its own rating | sift raw together   one item again (the default). Remembered.
+                 (sift raw on its own opens only the RAW files)
 sift auto on|off show the next item after each rating (on by default)
 labs off darkroom   switch Darkroom off again (ratings, the saved session and your verdicts stay for later)"""
 
 
-class Browser(TidyMixin, LabsMixin, cmd.Cmd):
+# =====================================================================================================================
+# 2.2 LIBRARY (Chokepoint Labs) - tags, cover, shelve
+#
+# NOTE FOR CODE REVIEWERS: everything from here to the end of LibraryMixin is an OPT-IN EXPERIMENTAL Labs feature, like
+# Darkroom above. It is OFF by default: `labs on library` asks the person using dsize to type ENABLE LIBRARY. While it
+# is off its commands are not listed in help, because it is still being evaluated - not to hide anything. README.md,
+# CHANGELOG.md and docs/labs.md describe it openly.
+# What it does: shows and changes the tags and covers stored inside music and film files, and sorts them into folders
+# by those tags. It never goes online: covers and tag lists you downloaded yourself can be fed in from files.
+# How a tag change is written (MP3, FLAC, M4A/MP4, Ogg): the new file is built next to the original as a temporary
+# copy. A tag change is a list of parts: bytes that are new (the tags) and ranges copied from the original (the sound
+# and picture). The copy is read back and must match byte for byte, its tags are read again, and only then does it take
+# the original's place. What was replaced is kept in tag-undo\, so `undo` gives back the exact original file.
+# MKV files are changed in place by MKVToolNix' mkvpropedit, a free helper app the user installs and pairs (optional).
+# =====================================================================================================================
+LIB_FIELDS = collections.OrderedDict([
+    ("title", "Title"), ("artist", "Artist"), ("albumartist", "Album artist"), ("album", "Album"), ("track", "Track"),
+    ("tracktotal", "Tracks"), ("disc", "Disc"), ("disctotal", "Discs"), ("year", "Year"), ("genre", "Genre"),
+    ("composer", "Composer"), ("comment", "Comment"), ("description", "Description"), ("show", "Show"),
+    ("season", "Season"), ("episode", "Episode")])
+LIB_NUMBERS = ("track", "tracktotal", "disc", "disctotal", "season", "episode")
+LIB_MUSIC = ("title", "artist", "albumartist", "album", "track", "tracktotal", "disc", "disctotal", "year", "genre",
+             "composer", "comment")
+LIB_FILM = ("title", "year", "genre", "description", "comment", "show", "season", "episode")
+LIB_CAN = {"mp3": LIB_MUSIC, "flac": LIB_MUSIC + ("description",), "ogg": LIB_MUSIC + ("description",),
+           "mp4": tuple(LIB_FIELDS), "mkv": LIB_FILM}
+LIB_ALIASES = {"name": "title", "song": "title", "performer": "artist", "aa": "albumartist", "album_artist": "albumartist",
+               "album-artist": "albumartist", "band": "albumartist", "trackno": "track", "tracknumber": "track",
+               "no": "track", "tracks": "tracktotal", "totaltracks": "tracktotal", "discnumber": "disc", "disk": "disc",
+               "discs": "disctotal", "totaldiscs": "disctotal", "date": "year", "released": "year", "style": "genre",
+               "writer": "composer", "comments": "comment", "note": "comment", "plot": "description",
+               "summary": "description", "synopsis": "description", "series": "show", "tvshow": "show", "ep": "episode"}
+COVER_BIG_SIDE = 1500                          # `cover check`: some players can't show covers larger than this
+COVER_BIG_BYTES = 1 << 20
+TAG_UNDO_MAX = 300 << 20                       # tag-undo\ keeps at most this much (oldest go first)
+ID3_GENRES = ("Blues|Classic Rock|Country|Dance|Disco|Funk|Grunge|Hip-Hop|Jazz|Metal|New Age|Oldies|Other|Pop|R&B|Rap|"
+              "Reggae|Rock|Techno|Industrial|Alternative|Ska|Death Metal|Pranks|Soundtrack|Euro-Techno|Ambient|Trip-Hop|"
+              "Vocal|Jazz+Funk|Fusion|Trance|Classical|Instrumental|Acid|House|Game|Sound Clip|Gospel|Noise|Alt. Rock|"
+              "Bass|Soul|Punk|Space|Meditative|Instrumental Pop|Instrumental Rock|Ethnic|Gothic|Darkwave|"
+              "Techno-Industrial|Electronic|Pop-Folk|Eurodance|Dream|Southern Rock|Comedy|Cult|Gangsta Rap|Top 40|"
+              "Christian Rap|Pop/Funk|Jungle|Native American|Cabaret|New Wave|Psychedelic|Rave|Showtunes|Trailer|Lo-Fi|"
+              "Tribal|Acid Punk|Acid Jazz|Polka|Retro|Musical|Rock & Roll|Hard Rock").split("|")
+
+
+class TagError(Exception):
+    """This file's tags can't be read or written (the message says why, in plain words)."""
+
+
+class TagInfo(object):
+    """What tag_info found in one file. fields: {name: text}; pics: [{type, mime, w, h, bytes, sha, prog, data}],
+    the front cover first; why: None when dsize can write this file's tags, else the reason."""
+    __slots__ = ("path", "fmt", "label", "fields", "pics", "why", "notes", "size", "raw")
+
+    def __init__(self, path, size=0):
+        self.path, self.size = path, size
+        self.fmt, self.label, self.fields, self.pics, self.notes, self.raw = "", "", {}, [], [], None
+        self.why = "dsize can't write tags in this kind of file"
+
+
+def picture_info(data):
+    """{mime, w, h, prog} from the first bytes of a picture (by its content, never its name). mime '' = unknown."""
+    out = {"mime": "", "w": 0, "h": 0, "prog": False}
+    if data[:3] == b"\xff\xd8\xff":
+        out["mime"] = "image/jpeg"
+        p = 2
+        while p + 9 < len(data):
+            if data[p] != 0xFF:
+                p += 1
+                continue
+            m = data[p + 1]
+            if m == 0xFF:
+                p += 1
+            elif m in (0x01,) or 0xD0 <= m <= 0xD8:
+                p += 2
+            elif 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+                out["h"], out["w"] = _st.unpack_from(">HH", data, p + 5)
+                out["prog"] = m in (0xC2, 0xC6, 0xCA, 0xCE)
+                break
+            elif m in (0xD9, 0xDA):
+                break
+            else:
+                p += 2 + _st.unpack_from(">H", data, p + 2)[0]
+    elif data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        out["mime"] = "image/png"
+        out["w"], out["h"] = _st.unpack_from(">II", data, 16)
+    elif data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+        out["mime"] = "image/gif"
+        out["w"], out["h"] = _st.unpack_from("<HH", data, 6)
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        out["mime"] = "image/webp"
+    elif data[:2] == b"BM" and len(data) >= 26:
+        out["mime"] = "image/bmp"
+        out["w"], out["h"] = _st.unpack_from("<ii", data, 18)
+        out["h"] = abs(out["h"])
+    return out
+
+
+def _pic(ptype, data, desc="", keep=False):
+    d = picture_info(data)
+    d.update(type=ptype, desc=desc, bytes=len(data), sha=hashlib.sha1(data).hexdigest(), data=data if keep else None)
+    return d
+
+
+def _front_first(pics):
+    """Front cover (type 3) first, then untyped ones (0), then the rest in file order."""
+    return sorted(pics, key=lambda p: {3: 0, 0: 1}.get(p["type"], 2))
+
+
+def tag_value(field, text):
+    """A value as it will be stored: numbers without leading zeros, one line except comment/description.
+    Raises TagError when it doesn't fit the field."""
+    v = str(text if text is not None else "").replace("\r\n", "\n").strip()
+    if field not in ("comment", "description"):
+        v = _clean(v)
+    else:
+        v = re.sub(r"[\x00-\x08\x0b-\x1f]", "", v)
+    if not v:
+        return ""
+    if field in LIB_NUMBERS:
+        if not re.match(r"^\d{1,5}$", v) or int(v) > 65535:
+            raise TagError("%s must be a number, not '%s'" % (LIB_FIELDS[field].lower(), v))
+        return str(int(v)) if int(v) or field == "season" else ""
+    if field == "year" and not re.match(r"^\d{4}(-\d\d(-\d\d)?)?$", v):
+        raise TagError("year must look like 1999 (or 1999-05-31), not '%s'" % v)
+    return v
+
+
+def _pair(text, fields, a, b):
+    """'3/12' -> fields[a]='3', fields[b]='12' (zero and rubbish are left out)."""
+    m = re.match(r"^\s*(\d+)?\s*(?:/\s*(\d+))?", text or "")
+    for k, v in ((a, m.group(1)), (b, m.group(2))):
+        if v and int(v) and k not in fields:
+            fields[k] = str(int(v))
+
+
+# ---------- ID3v2 (MP3) ----------
+ID3_TEXT = {"title": ("TIT2", "TT2"), "artist": ("TPE1", "TP1"), "albumartist": ("TPE2", "TP2"), "album": ("TALB", "TAL"),
+            "genre": ("TCON", "TCO"), "composer": ("TCOM", "TCM")}
+
+
+def _syncsafe(b):
+    return (b[0] & 127) << 21 | (b[1] & 127) << 14 | (b[2] & 127) << 7 | b[3] & 127
+
+
+def _to_syncsafe(n):
+    return bytes((n >> 21 & 127, n >> 14 & 127, n >> 7 & 127, n & 127))
+
+
+def _id3_walk(d, ver, plain):
+    """Frames of an ID3v2 tag body: ([(id, flags, raw body)], clean). clean = False when it stops making sense."""
+    frames, p, n, hl = [], 0, 3 if ver == 2 else 4, 6 if ver == 2 else 10
+    while p + hl <= len(d):
+        fid = d[p:p + n]
+        if fid[0] == 0:
+            return frames, True                    # padding
+        if not re.match(rb"^[A-Z][A-Z0-9]{2}[A-Z0-9 \x00]?$", fid):
+            return frames, False
+        if ver == 2:
+            ln, fl = int.from_bytes(d[p + 3:p + 6], "big"), b""
+        else:
+            ln = _syncsafe(d[p + 4:p + 8]) if ver == 4 and not plain else int.from_bytes(d[p + 4:p + 8], "big")
+            fl = d[p + 8:p + 10]
+        if p + hl + ln > len(d):
+            return frames, False
+        if ln:
+            frames.append((fid.decode("latin-1"), fl, d[p + hl:p + hl + ln]))
+        p += hl + ln
+    return frames, not d[p:].strip(b"\0")
+
+
+def id3_parse(tag):
+    """A whole ID3v2 tag (header included) -> {ver, frames, clean}."""
+    ver, flags, d = tag[3], tag[5], tag[10:10 + _syncsafe(tag[6:10])]
+    if ver not in (2, 3, 4):
+        return {"ver": ver, "frames": [], "clean": False}
+    unsync = bool(flags & 0x80)
+    if unsync and ver < 4:
+        d = d.replace(b"\xff\x00", b"\xff")
+    if ver == 2 and flags & 0x40:                  # never-used compression bit: contents unknown
+        return {"ver": ver, "frames": [], "clean": False}
+    if flags & 0x40 and ver >= 3 and len(d) >= 4:  # extended header (padding size, CRC): not written again
+        d = d[4 + int.from_bytes(d[:4], "big"):] if ver == 3 else d[_syncsafe(d[:4]):]
+    frames, clean = _id3_walk(d, ver, False)
+    if ver == 4 and not clean:                     # old iTunes wrote plain sizes in v2.4 tags
+        f2, c2 = _id3_walk(d, ver, True)
+        if c2:
+            frames, clean = f2, True
+    if ver == 4 and unsync:                        # the whole-tag flag becomes a flag on each frame
+        frames = [(i, bytes((f[0], f[1] | 2)), b) for i, f, b in frames]
+    return {"ver": ver, "frames": frames, "clean": clean}
+
+
+def _id3_plain(ver, frame):
+    """The frame's contents with group/unsync/compression taken off, or None (encrypted, damaged)."""
+    fid, fl, b = frame
+    try:
+        if ver == 4:
+            if fl[1] & 0x04:
+                return None
+            if fl[1] & 0x40:
+                b = b[1:]
+            if fl[1] & 0x01:
+                b = b[4:]
+            if fl[1] & 0x02:
+                b = b.replace(b"\xff\x00", b"\xff")
+            return zlib.decompress(b) if fl[1] & 0x08 else b
+        if ver == 3:
+            if fl[1] & 0x40:
+                return None
+            if fl[1] & 0x80:
+                b = b[4:]
+            if fl[1] & 0x20:
+                b = b[1:]
+            return zlib.decompress(b) if fl[1] & 0x80 else b
+    except (zlib.error, IndexError):
+        return None
+    return b
+
+
+def _id3_split(enc, b):
+    """Split 'description \\0 rest' for a text encoding -> (description text, rest bytes)."""
+    if enc in (1, 2):
+        i = 0
+        while i + 1 < len(b) and b[i:i + 2] != b"\0\0":
+            i += 2
+        return _id3_text(bytes((enc,)) + b[:i]), b[i + 2:]
+    a, _, rest = b.partition(b"\0")
+    return _id3_text(bytes((enc,)) + a), rest
+
+
+def id3_genre(v):
+    """'(17)', '17' and '(17)Rock' -> 'Rock'."""
+    m = re.match(r"^\((\d+)\)\s*(.*)$", v) or re.match(r"^(\d+)()$", v)
+    if not m:
+        return v
+    return m.group(2) or (ID3_GENRES[int(m.group(1))] if int(m.group(1)) < len(ID3_GENRES) else v)
+
+
+def _id3_pic(ver, b):
+    """An APIC / PIC frame -> (type, description, picture bytes) or None."""
+    if not b or len(b) < 6:
+        return None
+    enc = b[0]
+    if ver == 2:
+        rest = b[4:]
+    else:
+        mime, _, rest = b[1:].partition(b"\0")
+        if mime == b"-->":                         # a web link, not a picture
+            return None
+    if not rest:
+        return None
+    desc, data = _id3_split(enc, rest[1:])
+    return rest[0], desc, data
+
+
+def id3_fields(parsed, keep=False):
+    ver, fields, pics = parsed["ver"], {}, []
+    ids = dict((i, k) for k, v in ID3_TEXT.items() for i in v)
+    comments, date = [], {}
+    for fr in parsed["frames"]:
+        fid = fr[0].strip(" \0")
+        b = _id3_plain(ver, fr)
+        if not b:
+            continue
+        if fid in ids:
+            v = _id3_text(b)
+            if v:
+                fields.setdefault(ids[fid], id3_genre(v) if ids[fid] == "genre" else v)
+        elif fid in ("TRCK", "TRK"):
+            _pair(_id3_text(b), fields, "track", "tracktotal")
+        elif fid in ("TPOS", "TPA"):
+            _pair(_id3_text(b), fields, "disc", "disctotal")
+        elif fid in ("TDRC", "TYER", "TYE", "TDAT", "TDA"):
+            date[fid] = _id3_text(b)
+        elif fid in ("COMM", "COM") and len(b) > 4:
+            desc, rest = _id3_split(b[0], b[4:])
+            if not desc:
+                comments.append(_id3_text(b[:1] + rest))
+        elif fid in ("APIC", "PIC"):
+            got = _id3_pic(ver, b)
+            if got and got[2]:
+                pics.append(_pic(got[0], got[2], got[1], keep))
+    y = date.get("TDRC") or date.get("TYER") or date.get("TYE") or ""
+    m = re.match(r"^(\d{4})(-\d\d(-\d\d)?)?", y)
+    if m:
+        dm = date.get("TDAT") or date.get("TDA") or ""
+        fields["year"] = m.group(0) + ("-%s-%s" % (dm[2:], dm[:2]) if len(m.group(0)) == 4 and re.match(
+            r"^(0[1-9]|[12]\d|3[01])(0[1-9]|1[0-2])$", dm) else "")
+    if comments and comments[0]:
+        fields["comment"] = comments[0]
+    return fields, pics
+
+
+def _id3_encode(ver, s, zero=False):
+    """encoding byte + text (+ its terminator)."""
+    if all(ord(ch) < 128 for ch in s):
+        return b"\0", s.encode("ascii") + (b"\0" if zero else b"")
+    if ver == 4:
+        return b"\3", s.encode("utf-8") + (b"\0" if zero else b"")
+    return b"\1", b"\xff\xfe" + s.encode("utf-16-le", "surrogatepass") + (b"\0\0" if zero else b"")
+
+
+def id3_build(ver, frames, fields, changes, pic):
+    """The new ID3v2 tag (header, frames, padding), b'' when nothing is left. fields = the values before."""
+    frames = list(frames)
+    v2 = ver == 2
+
+    def put(ids, body):
+        ids = tuple(ids)
+        at = next((i for i, f in enumerate(frames) if f[0].strip(" \0") in ids), len(frames))
+        rest = [f for f in frames if f[0].strip(" \0") not in ids]
+        at = min(at, len(rest))
+        if body:
+            rest.insert(at, (ids[1] if v2 else ids[0], b"" if v2 else b"\0\0", body))
+        frames[:] = rest
+    for k, v in changes.items():
+        if k in ID3_TEXT:
+            put(ID3_TEXT[k], b"".join(_id3_encode(ver, v)) if v else None)
+    after = dict(fields)
+    after.update(changes)
+    for a, b, ids in (("track", "tracktotal", ("TRCK", "TRK")), ("disc", "disctotal", ("TPOS", "TPA"))):
+        if a in changes or b in changes:
+            n, t = after.get(a) or "", after.get(b) or ""
+            put(ids, b"\0" + (n or "0").encode() + (b"/" + t.encode() if t else b"") if n or t else None)
+    if "year" in changes:
+        y = changes["year"]
+        frames[:] = [f for f in frames if f[0].strip(" \0") not in ("TDAT", "TDA", "TIME", "TIM")]
+        if ver == 4:
+            put(("TDRC", "TYE", "TYER"), b"\0" + y.encode() if y else None)
+        else:
+            put(("TYER", "TYE", "TDRC"), b"\0" + y[:4].encode() if y else None)
+            if len(y) == 10:
+                frames.append(("TDA" if v2 else "TDAT", b"" if v2 else b"\0\0", b"\0" + (y[8:10] + y[5:7]).encode()))
+    if "comment" in changes:
+        def plain_comment(f):
+            b = _id3_plain(ver, f) if f[0].strip(" \0") in ("COMM", "COM") else None
+            return bool(b) and len(b) > 4 and not _id3_split(b[0], b[4:])[0]
+        frames[:] = [f for f in frames if not plain_comment(f)]
+        if changes["comment"]:
+            enc, txt = _id3_encode(ver, changes["comment"])
+            empty = b"\xff\xfe\0\0" if enc == b"\1" else b"\0"
+            frames.append(("COM" if v2 else "COMM", b"" if v2 else b"\0\0", enc + b"eng" + empty + txt))
+    if pic is not None:
+        def front(f):
+            got = _id3_pic(ver, _id3_plain(ver, f)) if f[0].strip(" \0") in ("APIC", "PIC") else None
+            return got is not None and got[0] in (0, 3)
+        frames[:] = [f for f in frames if not front(f)]
+        if pic:
+            mime, data = pic
+            body = b"\0" + ((b"PNG" if mime == "image/png" else b"JPG") if v2 else mime.encode() + b"\0") + b"\3\0" + data
+            at = next((i for i, f in enumerate(frames) if f[0].strip(" \0") in ("APIC", "PIC")), len(frames))
+            frames.insert(at, ("PIC" if v2 else "APIC", b"" if v2 else b"\0\0", body))
+    if not frames:
+        return b""
+    out = []
+    for fid, fl, b in frames:
+        if v2:
+            if len(b) >= 1 << 24:
+                raise TagError("the picture is too big for this file's old ID3v2.2 tag (16 MB at most)")
+            out.append(fid.encode("latin-1") + len(b).to_bytes(3, "big") + b)
+        else:
+            out.append(fid.encode("latin-1") + (_to_syncsafe(len(b)) if ver == 4 else len(b).to_bytes(4, "big")) + fl + b)
+    d = b"".join(out) + b"\0" * 1024
+    if len(d) >= 1 << 28:
+        raise TagError("the tag would be over 256 MB")
+    return b"ID3" + bytes((ver, 0, 0)) + _to_syncsafe(len(d)) + d
+
+
+def _id3v1(t):
+    """The old 128-byte tag at the end of an MP3 -> fields."""
+    f = {}
+    for k, a, b in (("title", 3, 33), ("artist", 33, 63), ("album", 63, 93), ("year", 93, 97), ("comment", 97, 127)):
+        v = _clean(t[a:b].split(b"\0")[0].decode("latin-1"))
+        if v and (k != "year" or re.match(r"^\d{4}$", v)):
+            f[k] = v
+    if t[125] == 0 and t[126]:
+        f["track"] = str(t[126])
+    if t[127] < len(ID3_GENRES):
+        f["genre"] = ID3_GENRES[t[127]]
+    return f
+
+
+def _id3v1_build(t, changes):
+    t = bytearray(t)
+    for k, a, b in (("title", 3, 33), ("artist", 33, 63), ("album", 63, 93), ("year", 93, 97), ("comment", 97, 125)):
+        if k in changes:
+            t[a:b] = changes[k][:4 if k == "year" else 30].encode("latin-1", "replace")[:b - a].ljust(b - a, b"\0")
+    if "track" in changes:
+        n = int(changes["track"] or 0)
+        t[125], t[126] = 0, n if n < 256 else 0
+    if "genre" in changes:
+        low = [g.lower() for g in ID3_GENRES]
+        t[127] = low.index(changes["genre"].lower()) if changes["genre"].lower() in low else 255
+    return bytes(t)
+
+
+def _mpeg_start(b):
+    """Does MPEG layer I-III sound start in these bytes (a frame header; not AAC)?"""
+    for i in range(min(len(b) - 2, 4096)):
+        if b[i] == 0xFF and b[i + 1] & 0xE0 == 0xE0 and b[i + 1] & 0x06 and (b[i + 1] >> 3) & 3 != 1 \
+                and b[i + 2] >> 4 not in (0, 15) and (b[i + 2] >> 2) & 3 != 3:
+            return True
+        if b[i] and i > 0 and b[i] != 0xFF and not b[:i].strip(b"\0"):
+            return False
+    return False
+
+
+# ---------- Vorbis comments + FLAC pictures (FLAC, Ogg Vorbis, Opus) ----------
+VC_KEYS = {"title": ("TITLE",), "artist": ("ARTIST",), "albumartist": ("ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST"),
+           "album": ("ALBUM",), "track": ("TRACKNUMBER", "TRACK"), "tracktotal": ("TRACKTOTAL", "TOTALTRACKS"),
+           "disc": ("DISCNUMBER", "DISC"), "disctotal": ("DISCTOTAL", "TOTALDISCS"), "year": ("DATE", "YEAR"),
+           "genre": ("GENRE",), "composer": ("COMPOSER",), "comment": ("COMMENT",), "description": ("DESCRIPTION",)}
+
+
+def vc_parse(b):
+    """Vorbis comment block -> (vendor bytes, [raw 'KEY=value' bytes], length used)."""
+    try:
+        n = _st.unpack_from("<I", b, 0)[0]
+        vendor, p = b[4:4 + n], 4 + n
+        cnt = _st.unpack_from("<I", b, p)[0]
+        p += 4
+        items = []
+        for _ in range(cnt):
+            n = _st.unpack_from("<I", b, p)[0]
+            if p + 4 + n > len(b):
+                raise TagError("the tag is damaged")
+            items.append(b[p + 4:p + 4 + n])
+            p += 4 + n
+    except _st.error:
+        raise TagError("the tag is damaged")
+    return vendor, items, p
+
+
+def _vc_key(item):
+    return item.split(b"=", 1)[0].decode("ascii", "replace").upper()
+
+
+def vc_fields(items):
+    got, f = {}, {}
+    for it in items:
+        k, eq, v = it.partition(b"=")
+        v = v.decode("utf-8", "replace").strip()
+        if eq and v:
+            got.setdefault(k.decode("ascii", "replace").upper(), []).append(v)
+    for name, keys in VC_KEYS.items():
+        vals = next((got[k] for k in keys if k in got), None)
+        if not vals:
+            continue
+        if name in ("track", "disc"):
+            _pair(vals[0], f, name, name + "total")
+        elif name in LIB_NUMBERS:
+            if re.match(r"^\d+$", vals[0]) and int(vals[0]):
+                f[name] = str(int(vals[0]))
+        elif name == "year":
+            m = re.match(r"^\d{4}(-\d\d(-\d\d)?)?", vals[0])
+            if m:
+                f[name] = m.group(0)
+        elif name in ("comment", "description"):
+            f[name] = vals[0]
+        else:
+            f[name] = _clean(" / ".join(vals))
+    return f
+
+
+def vc_build(vendor, items, changes, fields):
+    items = list(items)
+    changes = dict(changes)
+    for a in ("track", "disc"):                    # '3/12' in one comment: written as two
+        old = next((i for i in items if _vc_key(i) in VC_KEYS[a]), b"")
+        if a in changes and b"/" in old and a + "total" not in changes and fields.get(a + "total"):
+            changes[a + "total"] = fields[a + "total"]
+        elif a + "total" in changes and a not in changes and b"/" in old:
+            changes[a] = fields.get(a, "")
+    for k, v in changes.items():
+        keys = VC_KEYS[k]
+        at = next((i for i, it in enumerate(items) if _vc_key(it) in keys), len(items))
+        items = [it for it in items if _vc_key(it) not in keys]
+        if v:
+            items.insert(min(at, len(items)), keys[0].encode() + b"=" + v.encode("utf-8", "replace"))
+    return _st.pack("<I", len(vendor)) + vendor + _st.pack("<I", len(items)) + b"".join(
+        _st.pack("<I", len(i)) + i for i in items)
+
+
+def flac_pic_parse(b):
+    """FLAC picture block -> (type, description, data) or None."""
+    try:
+        t, n = _st.unpack_from(">II", b, 0)
+        p = 8 + n
+        n = _st.unpack_from(">I", b, p)[0]
+        desc = b[p + 4:p + 4 + n].decode("utf-8", "replace")
+        p += 4 + n + 16
+        n = _st.unpack_from(">I", b, p)[0]
+        return t, desc, b[p + 4:p + 4 + n]
+    except _st.error:
+        return None
+
+
+def flac_pic_build(mime, data):
+    d = picture_info(data)
+    m = mime.encode()
+    return _st.pack(">II", 3, len(m)) + m + _st.pack(">I", 0) + _st.pack(
+        ">IIIII", d["w"], d["h"], 24, 0, len(data)) + data
+
+
+def _flac_blocks(f, start):
+    """[(type, body)] and the offset where the sound starts."""
+    f.seek(start + 4)
+    blocks = []
+    while True:
+        h = f.read(4)
+        if len(h) < 4 or h[0] & 127 == 127:
+            raise TagError("the FLAC header is damaged")
+        n = int.from_bytes(h[1:], "big")
+        b = f.read(n)
+        if len(b) < n:
+            raise TagError("the FLAC header is damaged")
+        blocks.append((h[0] & 127, b))
+        if h[0] & 128:
+            return blocks, f.tell()
+
+
+# ---------- MP4 / M4A / MOV ----------
+MP4_TEXT = {"title": b"\xa9nam", "artist": b"\xa9ART", "albumartist": b"aART", "album": b"\xa9alb", "year": b"\xa9day",
+            "genre": b"\xa9gen", "composer": b"\xa9wrt", "comment": b"\xa9cmt", "description": b"desc", "show": b"tvsh"}
+MP4_TOP = (b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid")
+
+
+def _atom(typ, body):
+    return _st.pack(">I", 8 + len(body)) + typ + body
+
+
+def _mp4_kids(b):
+    """Child atoms of a container: [(type, whole atom bytes, header length)] and the bytes after the last one."""
+    out, p = [], 0
+    while p + 8 <= len(b):
+        n, t = _st.unpack_from(">I4s", b, p)
+        h = 8
+        if n == 1 and p + 16 <= len(b):
+            n, h = _st.unpack_from(">Q", b, p + 8)[0], 16
+        elif n == 0 and any(b[p:]):
+            n = len(b) - p
+        if n < h or p + n > len(b):
+            break
+        out.append((t, b[p:p + n], h))
+        p += n
+    return out, b[p:]
+
+
+def _mp4_child(b, *path):
+    """Body of the first atom at path below b, or None. 'meta' is unwrapped (with or without its 4 version bytes)."""
+    for t in path:
+        got = next((a[h:] for k, a, h in _mp4_kids(b)[0] if k == t), None)
+        if got is None:
+            return None
+        b = got[4:] if t == b"meta" and got[4:8] != b"hdlr" else got
+    return b
+
+
+def _mp4_top(f, size):
+    """[(type, offset, header length, length)] of the file's top level."""
+    out, p = [], 0
+    while p + 8 <= size:
+        f.seek(p)
+        h = f.read(16)
+        n, t = _st.unpack_from(">I4s", h, 0)
+        hl = 8
+        if n == 1 and len(h) == 16:
+            n, hl = _st.unpack_from(">Q", h, 8)[0], 16
+        elif n == 0:
+            n = size - p
+        if n < hl or p + n > size:
+            raise TagError("the file is cut short or damaged")
+        out.append((t, p, hl, n))
+        p += n
+    return out
+
+
+def _mp4_data(atom, h):
+    """[(type code, value bytes)] of an ilst item."""
+    return [(int.from_bytes(a[hh + 1:hh + 4], "big"), a[hh + 8:]) for t, a, hh in _mp4_kids(atom[h:])[0] if t == b"data"]
+
+
+def _qt_text(b):
+    """QuickTime user-data text (length, language, text)."""
+    if len(b) < 4:
+        return ""
+    n, lang = _st.unpack_from(">HH", b, 0)
+    s = b[4:4 + n]
+    return _clean(s.decode("mac-roman" if lang < 0x400 else "utf-16" if s[:2] in (b"\xfe\xff", b"\xff\xfe") else "utf-8",
+                           "replace"))
+
+
+def mp4_fields(moov, keep=False):
+    f, pics = {}, []
+    names = dict((v, k) for k, v in MP4_TEXT.items())
+    ilst = _mp4_child(moov, b"udta", b"meta", b"ilst") or b""
+    for t, a, h in _mp4_kids(ilst)[0]:
+        data = _mp4_data(a, h)
+        if t == b"covr":
+            pics += [_pic(3 if i == 0 else 0, d, "", keep) for i, (_, d) in enumerate(data) if d]
+        elif not data:
+            continue
+        elif t in names:
+            v = data[0][1].decode("utf-8", "replace").strip()
+            v = v if names[t] in ("comment", "description") else _clean(v)
+            if names[t] == "year":
+                m = re.match(r"^\d{4}(-\d\d(-\d\d)?)?", v)
+                v = m.group(0) if m else ""
+            if v:
+                f.setdefault(names[t], v)
+        elif t in (b"trkn", b"disk") and len(data[0][1]) >= 6:
+            n, tot = _st.unpack_from(">HH", data[0][1], 2)
+            a_ = "track" if t == b"trkn" else "disc"
+            if n:
+                f[a_] = str(n)
+            if tot:
+                f[a_ + "total"] = str(tot)
+        elif t in (b"tvsn", b"tves"):
+            n = int.from_bytes(data[0][1], "big")
+            if n or t == b"tvsn":
+                f["season" if t == b"tvsn" else "episode"] = str(n)
+        elif t == b"gnre" and "genre" not in f:
+            n = int.from_bytes(data[0][1], "big") - 1
+            if 0 <= n < len(ID3_GENRES):
+                f["genre"] = ID3_GENRES[n]
+    for t, a, h in _mp4_kids(_mp4_child(moov, b"udta") or b"")[0]:      # .mov from cameras and editors
+        if t in names and names[t] not in f:
+            v = _qt_text(a[h:])
+            if names[t] == "year":
+                m = re.match(r"^\d{4}(-\d\d(-\d\d)?)?", v)
+                v = m.group(0) if m else ""
+            if v:
+                f[names[t]] = v
+    return f, pics
+
+
+def mp4_ilst(old, changes, fields, pic):
+    """New contents of the ilst atom."""
+    items = [(t, a) for t, a, h in _mp4_kids(old)[0]]
+
+    def put(t, body, drop=()):
+        at = next((i for i, x in enumerate(items) if x[0] == t), len(items))
+        rest = [x for x in items if x[0] != t and x[0] not in drop]
+        if body is not None:
+            rest.insert(min(at, len(rest)), (t, _atom(t, body)))
+        items[:] = rest
+
+    def data(code, v):
+        return _atom(b"data", _st.pack(">II", code, 0) + v)
+    for k, v in changes.items():
+        if k in MP4_TEXT:
+            put(MP4_TEXT[k], data(1, v.encode("utf-8", "replace")) if v else None, (b"gnre",) if k == "genre" else ())
+            if k == "description" and (any(x[0] == b"ldes" for x in items) or len(v) > 255):
+                put(b"ldes", data(1, v.encode("utf-8", "replace")) if v else None)
+        elif k in ("season", "episode"):
+            put(b"tvsn" if k == "season" else b"tves", data(21, int(v).to_bytes(4, "big")) if v else None)
+    after = dict(fields)
+    after.update(changes)
+    for a, t, tail in (("track", b"trkn", b"\0\0"), ("disc", b"disk", b"")):
+        if a in changes or a + "total" in changes:
+            n, tot = int(after.get(a) or 0), int(after.get(a + "total") or 0)
+            put(t, data(0, _st.pack(">HHH", 0, n, tot) + tail) if n or tot else None)
+    if pic is not None:
+        old_pics = next(([x for x in _mp4_kids(a[8:])[0]] for t, a in items if t == b"covr"), [])
+        rest = b"".join(a for t, a, h in old_pics[1:])
+        body = (data(14 if pic[0] == "image/png" else 13, pic[1]) if pic else b"") + rest
+        put(b"covr", body or None)
+    return b"".join(a for t, a in items)
+
+
+def mp4_moov(moov, changes, fields, pic):
+    """New contents of moov (without its header). Chunk offsets are corrected by the caller."""
+    kids, tail = _mp4_kids(moov)
+    udta = next((a[h:] for t, a, h in kids if t == b"udta"), b"")
+    ukids, utail = _mp4_kids(udta)
+    meta = next((a[h:] for t, a, h in ukids if t == b"meta"), None)
+    if meta is None:
+        full = b"\0\0\0\0"
+        mkids = [(b"hdlr", _atom(b"hdlr", b"\0" * 8 + b"mdirappl" + b"\0" * 9), 8)]
+    else:
+        full = b"" if meta[4:8] == b"hdlr" else meta[:4]
+        mkids = _mp4_kids(meta[len(full):])[0]
+        hd = next((a[h:] for t, a, h in mkids if t == b"hdlr"), b"")
+        if hd[8:12] != b"mdir":
+            raise TagError("its tags are stored in a way dsize doesn't write (handler %s)" % (
+                hd[8:12].decode("latin-1").strip("\0") or "?"))
+    ilst = next((a[h:] for t, a, h in mkids if t == b"ilst"), b"")
+    new = _atom(b"ilst", mp4_ilst(ilst, changes, fields, pic))
+    if any(t == b"ilst" for t, a, h in mkids):
+        mkids = [(t, new if t == b"ilst" else a, h) for t, a, h in mkids if t != b"free"]
+    else:
+        mkids = [x for x in mkids if x[0] != b"free"] + [(b"ilst", new, 8)]
+    meta_new = _atom(b"meta", full + b"".join(a for t, a, h in mkids))
+    qt = dict((MP4_TEXT[k], v) for k, v in changes.items() if k in MP4_TEXT)
+    out = []
+    for t, a, h in ukids:
+        if t == b"meta":
+            a = meta_new
+        elif t in qt:                              # a camera's own text atom would contradict the new value
+            if not qt[t]:
+                continue
+            v = qt[t].encode("utf-8", "replace")[:65000]
+            a = _atom(t, _st.pack(">HH", len(v), 0x55C4) + v)
+        out.append(a)
+    if meta is None:
+        out.append(meta_new)
+    udta_new = _atom(b"udta", b"".join(out) + utail)
+    if any(t == b"udta" for t, a, h in kids):
+        return b"".join(udta_new if t == b"udta" else a for t, a, h in kids) + tail
+    return b"".join(a for t, a, h in kids) + udta_new + tail
+
+
+def _mp4_tables(moov):
+    """Every chunk-offset table: [(position of the first entry, entries, struct letter)] in moov's contents."""
+    out = []
+
+    def walk(start, end, depth):
+        p = start
+        while p + 8 <= end:
+            n, t = _st.unpack_from(">I4s", moov, p)
+            h = 8
+            if n == 1:
+                n, h = _st.unpack_from(">Q", moov, p + 8)[0], 16
+            elif n == 0:
+                n = end - p
+            if n < h or p + n > end:
+                return
+            if t in (b"cmov", b"saio", b"mvex"):
+                raise TagError("this film is stored in a way dsize doesn't rewrite (%s)" % {
+                    b"cmov": "compressed header", b"saio": "encrypted", b"mvex": "in fragments"}[t])
+            if t in (b"stco", b"co64"):
+                cnt = _st.unpack_from(">I", moov, p + h + 4)[0]
+                if h + 8 + cnt * (4 if t == b"stco" else 8) > n:
+                    raise TagError("its chunk table is damaged")
+                out.append((p + h + 8, cnt, "I" if t == b"stco" else "Q"))
+            elif t in (b"trak", b"mdia", b"minf", b"stbl") and depth < 6:
+                walk(p + h, p + n, depth + 1)
+            p += n
+    walk(0, len(moov), 0)
+    return out
+
+
+def mp4_build(f, size, info, changes, pic):
+    top = info.raw["top"]
+    off, h, n = next((o, h, n) for t, o, h, n in top if t == b"moov")
+    old = info.raw["moov"]
+    new = bytearray(mp4_moov(old, changes, info.fields, pic))
+    if len(new) + 8 >= 1 << 32:
+        raise TagError("the header would be over 4 GB")
+    delta = 8 + len(new) - n
+    for pos, cnt, letter in _mp4_tables(bytes(new)):
+        fmt = ">%d%s" % (cnt, letter)
+        vals = [v + delta if v >= off + n else v for v in _st.unpack_from(fmt, new, pos)]
+        if letter == "I" and vals and max(vals) >= 1 << 32:
+            raise TagError("the film is too close to 4 GB for its old-style index")
+        _st.pack_into(fmt, new, pos, *vals)
+    return [("c", 0, off), ("l", _st.pack(">I", 8 + len(new)) + b"moov" + bytes(new)), ("c", off + n, size - off - n)]
+
+
+def mp4_same_chunks(old_path, new_path, old_moov, new_moov):
+    """Every track's first, middle and last sound/picture chunk must be found at its new address."""
+    a, b = _mp4_tables(old_moov), _mp4_tables(new_moov)
+    if [x[1:] for x in a] != [x[1:] for x in b]:
+        return False
+    with open(lp(old_path), "rb") as fa, open(lp(new_path), "rb") as fb:
+        for (pa, cnt, letter), (pb, _, _) in zip(a, b):
+            w = _st.calcsize(">" + letter)
+            for i in sorted({0, cnt // 2, cnt - 1} if cnt else ()):
+                fa.seek(_st.unpack_from(">" + letter, old_moov, pa + i * w)[0])
+                fb.seek(_st.unpack_from(">" + letter, new_moov, pb + i * w)[0])
+                if fa.read(32) != fb.read(32):
+                    return False
+    return True
+
+
+# ---------- Ogg (Vorbis, Opus) ----------
+_REV8 = bytes(int("{:08b}".format(i)[::-1], 2) for i in range(256))
+
+
+def ogg_crc(b):
+    """Ogg's checksum (CRC-32 without reflection), through zlib's with every byte mirrored."""
+    c = zlib.crc32(b.translate(_REV8), 0xFFFFFFFF) ^ 0xFFFFFFFF
+    return int("{:032b}".format(c)[::-1], 2)
+
+
+def _ogg_page(f, off):
+    """One page header at off -> dict or None at the end."""
+    f.seek(off)
+    h = f.read(27)
+    if len(h) < 27 or h[:4] != b"OggS":
+        return None
+    segs = f.read(h[26])
+    return {"off": off, "flags": h[5], "serial": h[14:18], "seq": _st.unpack_from("<I", h, 18)[0], "segs": segs,
+            "head": 27 + len(segs), "body": sum(segs)}
+
+
+def ogg_headers(f):
+    """The header packets of a Vorbis or Opus file: {kind, first (page), packets [comment, ...], end, pages, seq}."""
+    p0 = _ogg_page(f, 0)
+    if p0 is None:
+        raise TagError("not an Ogg file")
+    f.seek(p0["head"])
+    first = f.read(p0["body"])
+    kind = "vorbis" if first[:7] == b"\x01vorbis" else "opus" if first[:8] == b"OpusHead" else None
+    if kind is None:
+        raise TagError("an Ogg file that is neither Vorbis nor Opus")
+    want, packets, cur = 2 if kind == "vorbis" else 1, [], b""
+    off, pages = p0["head"] + p0["body"], 0
+    while len(packets) < want:
+        p = _ogg_page(f, off)
+        if p is None or pages > 5000:
+            raise TagError("the Ogg header is damaged")
+        if p["serial"] != p0["serial"]:
+            raise TagError("several streams in one Ogg file (a film?) - dsize doesn't change those")
+        f.seek(off + p["head"])
+        body, q = f.read(p["body"]), 0
+        for s in p["segs"]:
+            cur += body[q:q + s]
+            q += s
+            if s < 255:
+                packets.append(cur)
+                cur = b""
+        off += p["head"] + p["body"]
+        pages += 1
+    return {"kind": kind, "first": p0, "packets": packets, "tidy": len(packets) == want and not cur, "end": off,
+            "pages": pages}
+
+
+def ogg_build(f, size, info, changes, pic):
+    hd = info.raw
+    if not hd["tidy"]:
+        raise TagError("its header is laid out in a way dsize doesn't rewrite")
+    mark = b"\x03vorbis" if hd["kind"] == "vorbis" else b"OpusTags"
+    com = hd["packets"][0]
+    vendor, items, used = vc_parse(com[len(mark):])
+    if pic is not None:
+        def front(it):
+            k = _vc_key(it)
+            if k in ("COVERART", "COVERARTMIME"):
+                return True
+            if k != "METADATA_BLOCK_PICTURE":
+                return False
+            got = _b64_pic(it)
+            return got is not None and got[0] in (0, 3)
+        items = [i for i in items if not front(i)]
+        if pic:
+            items.append(b"METADATA_BLOCK_PICTURE=" + base64.b64encode(flac_pic_build(*pic)))
+    new = mark + vc_build(vendor, items, changes, info.fields) + com[len(mark) + used:]
+    out, seq, n = [], hd["first"]["seq"] + 1, 0
+    lace, body = [], b""
+    for pk in [new] + hd["packets"][1:]:           # packets -> segments of 255 -> pages of up to 255 segments
+        lace += [255] * (len(pk) // 255) + [len(pk) % 255]
+        body += pk
+    pos, cont = 0, False
+    while lace:
+        segs, lace = lace[:255], lace[255:]
+        b = body[pos:pos + sum(segs)]
+        pos += len(b)
+        ends = any(s < 255 for s in segs)
+        page = b"OggS\0" + bytes((1 if cont else 0,)) + _st.pack("<q", 0 if ends else -1) + hd["first"]["serial"] + \
+            _st.pack("<II", seq + n, 0) + bytes((len(segs),)) + bytes(segs) + b
+        out.append(page[:22] + _st.pack("<I", ogg_crc(page)) + page[26:])
+        cont = segs[-1] == 255
+        n += 1
+    start = hd["first"]["head"] + hd["first"]["body"]
+    parts = [("c", 0, start), ("l", b"".join(out))]
+    if n == hd["pages"]:
+        return parts + [("c", hd["end"], size - hd["end"])]
+    off, shift, copied = hd["end"], n - hd["pages"], hd["end"]       # more or fewer pages: renumber the rest
+    while True:
+        p = _ogg_page(f, off)
+        if p is None:
+            break
+        if p["serial"] == hd["first"]["serial"]:
+            f.seek(off)
+            b = bytearray(f.read(p["head"] + p["body"]))
+            _st.pack_into("<II", b, 18, p["seq"] + shift & 0xFFFFFFFF, 0)
+            _st.pack_into("<I", b, 22, ogg_crc(bytes(b)))
+            parts += [("c", copied, off + 18 - copied), ("l", bytes(b[18:26]))]
+            copied = off + 26
+        off += p["head"] + p["body"]
+    return parts + [("c", copied, size - copied)]
+
+
+def _b64_pic(item):
+    try:
+        return flac_pic_parse(base64.b64decode(item.split(b"=", 1)[1]))
+    except (ValueError, IndexError):
+        return None
+
+
+# ---------- MKV (read here, written by MKVToolNix) ----------
+MKV_IDS = {"seek": 0x114D9B74, "info": 0x1549A966, "tags": 0x1254C367, "files": 0x1941A469, "cluster": 0x1F43B675}
+MKV_NAMES = {"genre": ("GENRE",), "description": ("DESCRIPTION", "SUMMARY", "SYNOPSIS"), "comment": ("COMMENT",),
+             "year": ("DATE_RELEASED", "DATE_RELEASE", "DATE", "YEAR")}
+
+
+def _ebml_num(b, p, marker=False):
+    first = b[p]
+    n = next((i for i in range(1, 9) if first & (0x80 >> (i - 1))), 0)
+    if not n or p + n > len(b):
+        raise ValueError
+    v = int.from_bytes(b[p:p + n], "big")
+    return (v if marker else v & ((1 << 7 * n) - 1)), n
+
+
+def _ebml_kids(b):
+    """[(id, body)] of an element held in memory."""
+    out, p = [], 0
+    try:
+        while p < len(b):
+            i, n1 = _ebml_num(b, p, True)
+            sz, n2 = _ebml_num(b, p + n1)
+            s = p + n1 + n2
+            if s + sz > len(b):
+                break
+            out.append((i, b[s:s + sz]))
+            p = s + sz
+    except (ValueError, IndexError):
+        pass
+    return out
+
+
+def mkv_parts(f, size):
+    """{'title', 'tags': [tag], 'files': [(uid, name, mime, data)]} without reading the film itself.
+    tag = {'targets': [(id, value bytes)], 'simple': [node]}; node = {name, lang, ietf, default, text, bin, kids}."""
+    def head(off):
+        f.seek(off)
+        b = f.read(16)
+        i, n1 = _ebml_num(b, 0, True)
+        sz, n2 = _ebml_num(b, n1)
+        return i, off + n1 + n2, None if sz == (1 << 7 * n2) - 1 else sz
+    out = {"title": "", "tags": [], "files": []}
+    try:
+        i, s, n = head(0)
+        i, seg, n = head(s + n)
+        if i != 0x18538067:
+            raise TagError("not a Matroska file")
+        end = size if n is None else min(size, seg + n)
+        want = dict((v, k) for k, v in MKV_IDS.items() if k in ("info", "tags", "files"))
+        done, jumps, off, hops = set(), [], seg, 0
+
+        def take(i, s, n):
+            if s in done or n is None or n > 256 << 20 or s + n > size:
+                return
+            done.add(s)
+            f.seek(s)
+            b = f.read(n)
+            if i == MKV_IDS["seek"]:
+                for k, e in _ebml_kids(b):
+                    d = dict(_ebml_kids(e))
+                    if k == 0x4DBB and 0x53AB in d and 0x53AC in d:
+                        jumps.append((int.from_bytes(d[0x53AB], "big"), seg + int.from_bytes(d[0x53AC], "big")))
+            elif i == MKV_IDS["info"]:
+                out["title"] = _clean(dict(_ebml_kids(b)).get(0x7BA9, b"").decode("utf-8", "replace").strip("\0"))
+            elif i == MKV_IDS["tags"]:
+                for k, e in _ebml_kids(b):
+                    if k == 0x7373:
+                        out["tags"].append({"targets": [x for q, t in _ebml_kids(e) if q == 0x63C0 for x in _ebml_kids(t)],
+                                            "simple": [_mkv_simple(t) for q, t in _ebml_kids(e) if q == 0x67C8]})
+            elif i == MKV_IDS["files"]:
+                for k, e in _ebml_kids(b):
+                    d = dict(_ebml_kids(e))
+                    if k == 0x61A7:
+                        out["files"].append((int.from_bytes(d.get(0x46AE, b""), "big"),
+                                             d.get(0x466E, b"").decode("utf-8", "replace").strip("\0"),
+                                             d.get(0x4660, b"").decode("latin-1").strip("\0"), d.get(0x465C, b"")))
+        while off < end and hops < 200000:
+            i, s, n = head(off)
+            if i in want or i == MKV_IDS["seek"]:
+                take(i, s, n)
+            if n is None or (i == MKV_IDS["cluster"] and jumps):
+                break                              # the index at the start says where the rest is
+            off = s + n
+            hops += 1
+        k = 0
+        while k < len(jumps) and k < 200:
+            i, at = jumps[k]
+            k += 1
+            if (i in want or i == MKV_IDS["seek"]) and at < size:
+                j, s, n = head(at)
+                if j == i:
+                    take(j, s, n)
+    except (ValueError, IndexError):
+        out["cut"] = True
+    return out
+
+
+def _mkv_simple(b):
+    d = {"name": "", "lang": None, "ietf": None, "default": None, "text": None, "bin": None, "kids": []}
+    for k, v in _ebml_kids(b):
+        if k == 0x45A3:
+            d["name"] = v.decode("utf-8", "replace").strip("\0")
+        elif k == 0x447A:
+            d["lang"] = v.decode("latin-1").strip("\0")
+        elif k == 0x447B:
+            d["ietf"] = v.decode("latin-1").strip("\0")
+        elif k == 0x4484:
+            d["default"] = int.from_bytes(v, "big")
+        elif k == 0x4487:
+            d["text"] = v.decode("utf-8", "replace").strip("\0")
+        elif k == 0x4485:
+            d["bin"] = v
+        elif k == 0x67C8:
+            d["kids"].append(_mkv_simple(v))
+    return d
+
+
+def _mkv_level(tag):
+    """Target level of a tag that is about the whole file (50 film/episode, 60 season, 70 series), else None."""
+    lv = 50
+    for k, v in tag["targets"]:
+        if k in (0x63C5, 0x63C9, 0x63C4, 0x63C6) and int.from_bytes(v, "big"):
+            return None
+        if k == 0x68CA:
+            lv = int.from_bytes(v, "big")
+    return lv
+
+
+def _mkv_is_track(tag):
+    return any(k == 0x63C5 and int.from_bytes(v, "big") for k, v in tag["targets"])
+
+
+def mkv_fields(parts):
+    f, by = {}, {}
+    if parts["title"]:
+        f["title"] = parts["title"]
+    for t in parts["tags"]:
+        lv = _mkv_level(t)
+        for s in t["simple"] if lv is not None else ():
+            if s["text"]:
+                by.setdefault((lv, s["name"].upper()), s["text"].strip())
+    for k, names in MKV_NAMES.items():
+        v = next((by[(50, n)] for n in names if (50, n) in by), "")
+        if k == "year":
+            m = re.match(r"^\d{4}(-\d\d(-\d\d)?)?", v)
+            v = m.group(0) if m else ""
+        if v:
+            f[k] = v
+    f.setdefault("title", by.get((50, "TITLE"), ""))
+    show = by.get((70, "TITLE")) or by.get((50, "SHOW"))
+    if show:
+        f["show"] = show
+    for k, a in (("season", by.get((60, "PART_NUMBER")) or by.get((50, "SEASON_NUMBER"))),
+                 ("episode", by.get((50, "PART_NUMBER")) or by.get((50, "EPISODE_SORT")))):
+        if a and re.match(r"^\d+$", a):
+            f[k] = str(int(a))
+    return dict((k, v) for k, v in f.items() if v)
+
+
+def mkv_change(tags, changes):
+    """The whole-file tags after the changes (a new list; nested and unknown tags are kept)."""
+    import copy
+    tags = copy.deepcopy([t for t in tags if not _mkv_is_track(t)])
+
+    def put(level, names, text):
+        for t in tags:
+            if _mkv_level(t) == level:
+                t["simple"] = [s for s in t["simple"] if s["name"].upper() not in names]
+        if text:
+            t = next((t for t in tags if _mkv_level(t) == level), None)
+            if t is None:
+                t = {"targets": [(0x68CA, bytes((level,)))], "simple": []}
+                tags.append(t)
+            t["simple"].append({"name": names[0], "lang": None, "ietf": None, "default": None, "text": text, "bin": None,
+                                "kids": []})
+    for k, v in changes.items():
+        if k in MKV_NAMES:
+            put(50, MKV_NAMES[k], v)
+        elif k == "title":
+            if any(s["name"].upper() == "TITLE" for t in tags if _mkv_level(t) == 50 for s in t["simple"]):
+                put(50, ("TITLE",), v)
+        elif k == "show":
+            put(50, ("SHOW",), "")
+            put(70, ("TITLE",), v)
+        elif k == "season":
+            put(50, ("SEASON_NUMBER",), "")
+            put(60, ("PART_NUMBER",), v)
+        elif k == "episode":
+            put(50, ("EPISODE_SORT",), "")
+            put(50, ("PART_NUMBER",), v)
+    return [t for t in tags if t["simple"]]
+
+
+def mkv_xml(tags):
+    """The tags as the XML file mkvpropedit reads."""
+    names = {0x63CA: "TargetType", 0x68CA: "TargetTypeValue", 0x63C9: "EditionUID", 0x63C4: "ChapterUID",
+             0x63C6: "AttachmentUID"}
+
+    def esc(s):
+        return _esc(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", s))
+
+    def simple(s):
+        x = "<Simple><Name>%s</Name>" % esc(s["name"])
+        if s["bin"] is not None:
+            x += '<Binary format="hex">%s</Binary>' % s["bin"].hex()
+        else:
+            x += "<String>%s</String>" % esc(s["text"] or "")
+        if s["lang"]:
+            x += "<TagLanguage>%s</TagLanguage>" % esc(s["lang"])
+        if s["ietf"]:
+            x += "<TagLanguageIETF>%s</TagLanguageIETF>" % esc(s["ietf"])
+        if s["default"] is not None:
+            x += "<DefaultLanguage>%d</DefaultLanguage>" % s["default"]
+        return x + "".join(simple(k) for k in s["kids"]) + "</Simple>"
+    out = ['<?xml version="1.0" encoding="UTF-8"?>\n<Tags>\n']
+    for t in tags:
+        out.append("<Tag><Targets>")
+        for k, v in t["targets"]:
+            if k in names:
+                out.append("<%s>%s</%s>" % (names[k], esc(v.decode("utf-8", "replace").strip("\0")) if k == 0x63CA else
+                                            int.from_bytes(v, "big"), names[k]))
+        out.append("</Targets>%s</Tag>\n" % "".join(simple(s) for s in t["simple"]))
+    return "".join(out) + "</Tags>\n"
+
+
+def _mkv_covers(files):
+    """Attachments that are covers: [(uid, name, mime, data)], the one players show first."""
+    pics = [x for x in files if x[2].lower().startswith("image/") or x[1].lower().endswith((".jpg", ".jpeg", ".png"))]
+    order = {"cover": 0, "cover_land": 2, "small_cover": 3, "small_cover_land": 4}
+    return sorted(pics, key=lambda x: order.get(os.path.splitext(x[1])[0].lower(), 1))
+
+
+def _mkv_tags_json(tags):
+    def simple(s):
+        return dict(s, bin=None if s["bin"] is None else s["bin"].hex(), kids=[simple(k) for k in s["kids"]])
+    return json.dumps([{"targets": [[k, v.hex()] for k, v in t["targets"]], "simple": [simple(s) for s in t["simple"]]}
+                       for t in tags]).encode("utf-8")
+
+
+def _mkv_tags_back(b):
+    def simple(s):
+        return dict(s, bin=None if s["bin"] is None else bytes.fromhex(s["bin"]), kids=[simple(k) for k in s["kids"]])
+    return [{"targets": [(k, bytes.fromhex(v)) for k, v in t["targets"]], "simple": [simple(s) for s in t["simple"]]}
+            for t in json.loads(b.decode("utf-8"))]
+
+
+def mkv_write(exe, path, title, tags, drop=(), pic=None, name=None):
+    """Run mkvpropedit: title ('' = take it off, None = leave), tags (None = leave), attachments to drop (uids) and one
+    to add. Raises TagError with its message when it fails."""
+    import tempfile
+    d = tempfile.mkdtemp(prefix="dsize-mkv-")
+    try:
+        args = [exe, disp(path)]
+        if title is not None:
+            args += ["--edit", "info"] + (["--set", "title=" + title] if title else ["--delete", "title"])
+        if tags is not None:
+            fn = ""
+            if tags:
+                fn = os.path.join(d, "tags.xml")
+                with open(fn, "w", encoding="utf-8") as f:
+                    f.write(mkv_xml(tags))
+            args += ["--tags", "global:" + fn]
+        for uid in drop:
+            args += ["--delete-attachment", "=%d" % uid]
+        if pic:
+            fn = os.path.join(d, "cover.png" if pic[0] == "image/png" else "cover.jpg")
+            with open(fn, "wb") as f:
+                f.write(pic[1])
+            args += ["--attachment-name", name or os.path.basename(fn), "--attachment-mime-type", pic[0],
+                     "--add-attachment", fn]
+        code, out = _run_out(args, timeout=1800)
+        if code not in (0, 1):
+            lines = [x for x in (out or "").splitlines() if x.lower().startswith("error")] or (out or "?").splitlines()[-1:]
+            raise TagError("MKVToolNix: %s" % " ".join(lines)[:300])
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# ---------- read-only formats ----------
+def _ape_fields(f, size):
+    """APEv2 tag at the end (Monkey's Audio, WavPack, some MP3s) -> fields, or None when there is none."""
+    for back in (32, 160):
+        if size < back:
+            continue
+        f.seek(size - back)
+        h = f.read(32)
+        if h[:8] != b"APETAGEX":
+            continue
+        n, cnt = _st.unpack_from("<II", h, 12)
+        if n > 64 << 20 or size - back + 32 - n < 0:
+            return {}
+        f.seek(size - back + 32 - n)
+        b, p, got = f.read(n - 32), 0, []
+        for _ in range(min(cnt, 1000)):
+            if p + 8 > len(b):
+                break
+            ln, fl = _st.unpack_from("<II", b, p)
+            k, _, rest = b[p + 8:p + 300].partition(b"\0")
+            s = p + 8 + len(k) + 1
+            if not fl & 6:
+                got.append(k.upper() + b"=" + b[s:s + ln].replace(b"\0", b" / "))
+            p = s + ln
+        return vc_fields(got)
+    return None
+
+
+def tag_info(path, keep=False, ext=None):
+    """Read one file's tags and covers (never raises for damaged files; .why says what is wrong)."""
+    ext = (ext or os.path.splitext(path)[1]).lower()
+    info = TagInfo(path)
+    try:
+        with open(lp(path), "rb") as f:
+            info.size = size = os.fstat(f.fileno()).st_size
+            head = f.read(16)
+            start, tag = 0, None
+            if head[:3] == b"ID3" and len(head) > 10:
+                start = 10 + _syncsafe(head[6:10]) + (10 if head[3] == 4 and head[5] & 0x10 else 0)
+                f.seek(0)
+                tag = f.read(min(start, 256 << 20))
+                f.seek(start)
+                head = f.read(16)
+            if head[:4] == b"fLaC":
+                _info_flac(f, info, start, keep)
+            elif tag is None and head[:4] == b"OggS":
+                info.fmt, info.label = "ogg", "Ogg"
+                info.raw = hd = ogg_headers(f)
+                info.label = "Opus" if hd["kind"] == "opus" else "Ogg Vorbis"
+                items = vc_parse(hd["packets"][0][8 if hd["kind"] == "opus" else 7:])[1]
+                info.fields = vc_fields(items)
+                pics = [_b64_pic(i) for i in items if _vc_key(i) == "METADATA_BLOCK_PICTURE"]
+                info.pics = _front_first([_pic(p[0], p[2], p[1], keep) for p in pics if p and p[2]])
+                info.why = None
+            elif tag is None and head[4:8] in MP4_TOP and _st.unpack_from(">I", head, 0)[0] != 0:
+                _info_mp4(f, info, keep)
+            elif tag is None and head[:4] == b"\x1a\x45\xdf\xa3":
+                info.fmt, info.label = "mkv", "WebM" if ext == ".webm" else "MKV"
+                info.raw = mkv_parts(f, size)
+                info.fields = mkv_fields(info.raw)
+                info.pics = [_pic(3 if i == 0 else 0, x[3], x[1], keep) for i, x in enumerate(_mkv_covers(info.raw["files"]))]
+                info.why = "WebM files are shown only" if ext == ".webm" else \
+                    "its header is damaged" if info.raw.get("cut") else None
+            elif tag is not None or (ext == ".mp3" and _mpeg_start(head + f.read(8192))):
+                _info_mp3(f, info, tag, start, keep)
+            else:
+                _info_other(f, info, head, ext, keep)
+    except TagError as ex:
+        info.why = str(ex)
+    except OSError as ex:
+        info.why = "could not be read: %s" % (ex.strerror or ex)
+    except (ValueError, IndexError, _st.error, OverflowError, MemoryError):
+        info.why = "its tags are damaged"
+    if not info.label:
+        info.label = ext.lstrip(".").upper() or "?"
+    return info
+
+
+def _info_flac(f, info, start, keep):
+    info.fmt, info.label = "flac", "FLAC"
+    blocks, audio = _flac_blocks(f, start)
+    info.raw = {"start": start, "blocks": blocks, "audio": audio}
+    for t, b in blocks:
+        if t == 4 and not info.fields:
+            info.fields = vc_fields(vc_parse(b)[1])
+        elif t == 6:
+            p = flac_pic_parse(b)
+            if p and p[2]:
+                info.pics.append(_pic(p[0], p[2], p[1], keep))
+    info.pics = _front_first(info.pics)
+    info.why = None
+
+
+def _info_mp4(f, info, keep):
+    info.fmt = "mp4"
+    top = _mp4_top(f, info.size)
+    ext = os.path.splitext(info.path)[1].lower()
+    info.label = "MOV" if ext == ".mov" else "M4A" if ext in (".m4a", ".m4b", ".alac", ".aac") else "MP4"
+    at = [(o, h, n) for t, o, h, n in top if t == b"moov"]
+    if len(at) != 1:
+        raise TagError("no film header found in it" if not at else "it has two headers")
+    if at[0][2] > 512 << 20:
+        raise TagError("its header is over 512 MB")
+    f.seek(at[0][0] + at[0][1])
+    moov = f.read(at[0][2] - at[0][1])
+    info.raw = {"top": top, "moov": moov}
+    info.fields, info.pics = mp4_fields(moov, keep)
+    if any(t == b"moof" for t, o, h, n in top):
+        raise TagError("this film is stored in fragments, which dsize doesn't rewrite")
+    _mp4_tables(moov)
+    info.why = None
+
+
+def _info_mp3(f, info, tag, start, keep):
+    info.fmt, info.label = "mp3", "MP3"
+    f.seek(start)
+    is_mpeg = _mpeg_start(f.read(8192))
+    v1 = b""
+    if info.size - start >= 128:
+        f.seek(info.size - 128)
+        v1 = f.read(128)
+        v1 = v1 if v1[:3] == b"TAG" else b""
+    parsed = id3_parse(tag) if tag else None
+    info.raw = {"start": start, "v1": v1, "id3": parsed}
+    if parsed and (parsed["frames"] or not v1):
+        info.fields, info.pics = id3_fields(parsed, keep)
+        info.pics = _front_first(info.pics)
+    elif v1:
+        info.fields = _id3v1(v1)
+        info.raw["from_v1"] = dict(info.fields)
+    if _ape_fields(f, info.size) is not None:
+        info.notes.append("it also has an APE tag, which stays as it is (a few players read that one first)")
+    if parsed and not parsed["clean"]:
+        raise TagError("its ID3 tag is damaged")
+    if start > info.size or not is_mpeg:
+        raise TagError("no MP3 sound found right after its tag")
+    info.why = None
+
+
+def _info_other(f, info, head, ext, keep):
+    """WAV, AIFF, APE, WavPack, AVI and the rest: shown, never written."""
+    def chunks(big):
+        p, out = 12, []
+        while p + 8 <= info.size and len(out) < 2000:
+            f.seek(p)
+            h = f.read(8)
+            n = int.from_bytes(h[4:8], "big" if big else "little")
+            if h[:4].lower() in (b"id3 ",) and n < 64 << 20:
+                out.append(f.read(n))
+            p += 8 + n + (n & 1)
+        return out
+    info.why = "%s files are shown only; dsize doesn't write tags in them" % (ext.lstrip(".").upper() or "these")
+    id3 = []
+    if head[:4] in (b"RIFF", b"RF64") and head[8:12] == b"WAVE":
+        info.fmt, info.label, id3 = "wav", "WAV", chunks(False)
+    elif head[:4] == b"FORM":
+        info.fmt, info.label, id3 = "aiff", "AIFF", chunks(True)
+    elif head[:4] in (b"MAC ", b"wvpk"):
+        info.fmt, info.label = ("ape", "APE") if head[:1] == b"M" else ("wv", "WavPack")
+        info.fields = _ape_fields(f, info.size) or {}
+        return
+    for b in id3:
+        if b[:3] == b"ID3" and len(b) > 10:
+            info.fields, info.pics = id3_fields(id3_parse(b), keep)
+            return
+    m = file_meta(info.path, info.size)
+    info.fields = dict((k, str(m[k])) for k in ("title", "artist", "albumartist", "album", "track", "genre", "comment")
+                       if m.get(k))
+
+
+def tag_parts(f, info, changes, pic):
+    """The new file as parts: ('l', bytes) is new, ('c', offset, length) is copied from the old file."""
+    size = info.size
+    if info.fmt == "mp4":
+        return mp4_build(f, size, info, changes, pic)
+    if info.fmt == "ogg":
+        return ogg_build(f, size, info, changes, pic)
+    if info.fmt == "flac":
+        blocks, start, audio = info.raw["blocks"], info.raw["start"], info.raw["audio"]
+        out, done = [], False
+        com = next((b for t, b in blocks if t == 4), None)
+        vendor, items = vc_parse(com)[:2] if com is not None else (b"dsize", [])
+        new = vc_build(vendor, items, changes, info.fields)
+
+        def front(b):
+            p = flac_pic_parse(b)
+            return p is not None and p[0] in (0, 3)
+        for t, b in blocks:
+            if t == 4:
+                if not done:
+                    out.append((4, new))
+                done = True
+            elif t == 1 or (t == 6 and pic is not None and front(b)):
+                continue
+            else:
+                out.append((t, b))
+        if not done:
+            out.insert(1, (4, new))
+        if pic:
+            out.insert(next((i for i, x in enumerate(out) if x[0] == 6), len(out)), (6, flac_pic_build(*pic)))
+        out.append((1, b"\0" * 4096))
+        if any(len(b) >= 1 << 24 for t, b in out):
+            raise TagError("the picture is too big for a FLAC file (16 MB at most)")
+        data = b"".join(bytes((t | (128 if i == len(out) - 1 else 0),)) + len(b).to_bytes(3, "big") + b
+                        for i, (t, b) in enumerate(out))
+        return [("c", 0, start + 4), ("l", data), ("c", audio, size - audio)]
+    if info.fmt == "mp3":
+        raw = info.raw
+        old = raw["id3"]
+        ver, frames, base = (old["ver"], old["frames"], info.fields) if old and old["frames"] else (3, [], {})
+        if raw.get("from_v1"):                     # only the old 30-letter tag so far: take its values along
+            changes = dict(raw["from_v1"], **changes)
+        new = id3_build(ver, frames, base, dict((k, v) for k, v in changes.items() if v or k in base), pic)
+        end = size - len(raw["v1"])
+        parts = [("l", new), ("c", raw["start"], end - raw["start"])]
+        if raw["v1"]:
+            parts.append(("l", _id3v1_build(raw["v1"], changes)))
+        return parts
+    raise TagError(info.why or "dsize can't write this kind of file")
+
+
+# ---------- writing safely ----------
+def tag_undo_dir():
+    return os.path.join(data_dir(), "tag-undo")
+
+
+def _tag_undo_trim():
+    """Oldest undo files go when they take more than TAG_UNDO_MAX together."""
+    try:
+        with os.scandir(tag_undo_dir()) as it:
+            fs = sorted(((e.stat().st_mtime, e.stat().st_size, e.path) for e in it if e.is_file()), reverse=True)
+    except OSError:
+        return
+    total = 0
+    for i, (mt, sz, p) in enumerate(fs):
+        total += sz
+        if total > TAG_UNDO_MAX and i:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def _tag_undo_save(head, blob):
+    os.makedirs(tag_undo_dir(), exist_ok=True)
+    name = "%s-%s.undo" % (time.strftime("%Y%m%d_%H%M%S"), os.urandom(4).hex())
+    with open(os.path.join(tag_undo_dir(), name), "wb") as f:
+        f.write(json.dumps(head).encode("utf-8") + b"\n")
+        for b in blob:
+            f.write(b)
+    _tag_undo_trim()
+    return name
+
+
+def _swap_in(tmp, path):
+    """The checked copy takes the original's place. Windows' ReplaceFile keeps the creation date, permissions and
+    hidden streams; where it isn't supported (some network drives) a plain replace does it."""
+    if IS_WIN:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.ReplaceFileW.argtypes = [wintypes.LPCWSTR] * 3 + [wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p]
+        k.ReplaceFileW.restype = wintypes.BOOL
+        back = tmp + ".old"
+        if k.ReplaceFileW(lp(path), lp(tmp), lp(back), 2, None, None):       # 2 = ignore merge errors
+            try:
+                os.remove(lp(back))
+            except OSError:
+                pass
+            return
+        err = ctypes.get_last_error()
+        if os.path.exists(lp(back)) and not os.path.exists(lp(path)):        # stopped half way: put it back
+            os.rename(lp(back), lp(path))
+        if err in (5, 32, 33):                     # no access / open in another program: a plain replace fails too
+            raise ctypes.WinError(err)
+    else:
+        shutil.copymode(path, tmp)
+    os.replace(lp(tmp), lp(path))
+
+
+def _read_exact(f, n, on=None):
+    while n > 0:
+        b = f.read(min(COPY_BLOCK, n))
+        if not b:
+            raise TagError("the file ended too early")
+        n -= len(b)
+        if on:
+            on(len(b))
+        yield b
+
+
+def tag_commit(path, parts, check=None, want_old=None, want_new=None, mtime=None, on_bytes=None):
+    """Build the new file beside the old one from parts, prove it, swap it in. check(tmp) may raise TagError.
+    want_old / want_new: SHA-256 the old file must have / the result must have (undo). Returns {undo, sha, size}."""
+    tmp = os.path.join(os.path.dirname(path), ".dsize-tag-%s.tmp" % os.urandom(5).hex())
+    st0 = os.stat(lp(path))
+    old, new, back, blob, pos, npos = hashlib.sha256(), hashlib.sha256(), [], [], 0, 0
+    undo = None
+    try:
+        with open(lp(path), "rb") as fi, open(lp(tmp), "xb") as fo:
+            def gap(upto):
+                got = []
+                fi.seek(pos)
+                for b in _read_exact(fi, upto - pos, on_bytes):
+                    old.update(b)
+                    got.append(b)
+                if got:
+                    blob.append(b"".join(got))
+                    back.append(["l", len(blob[-1])])
+            for part in parts:
+                if part[0] == "l":
+                    fo.write(part[1])
+                    new.update(part[1])
+                    npos += len(part[1])
+                    continue
+                _, off, n = part
+                if off < pos or n < 0:
+                    raise TagError("internal: parts out of order")
+                gap(off)
+                if n:
+                    back.append(["c", npos, n])
+                    fi.seek(off)
+                    for b in _read_exact(fi, n, on_bytes):
+                        old.update(b)
+                        new.update(b)
+                        fo.write(b)
+                    npos += n
+                pos = off + n
+            gap(st0.st_size)
+            fo.flush()
+            os.fsync(fo.fileno())
+        if want_old and old.hexdigest() != want_old:
+            raise TagError("the file changed since - left alone")
+        if want_new and new.hexdigest() != want_new:
+            raise TagError("the original could not be rebuilt exactly - left alone")
+        if os.path.getsize(lp(tmp)) != npos or full_hash(tmp) != new.hexdigest():
+            raise TagError("the new copy does not read back the same (the disk may be failing) - nothing was changed")
+        if check:
+            check(tmp)
+        st = os.stat(lp(path))
+        if (st.st_size, st.st_mtime) != (st0.st_size, st0.st_mtime):
+            raise TagError("the file was changed by another program just now - left alone")
+        head = {"kind": "parts", "path": path, "size": npos, "sha": new.hexdigest(), "old_size": st0.st_size,
+                "old_sha": old.hexdigest(), "old_mtime": st0.st_mtime, "parts": back}
+        undo = _tag_undo_save(head, blob)
+        if mtime is not None:
+            os.utime(lp(tmp), (mtime, mtime))
+        _swap_in(tmp, path)
+        return {"undo": undo, "sha": new.hexdigest(), "size": npos}
+    except BaseException:
+        for p in (tmp, os.path.join(tag_undo_dir(), undo) if undo else ""):
+            try:
+                if p and os.path.exists(lp(p)):
+                    os.remove(lp(p))
+            except OSError:
+                pass
+        raise
+
+
+def tag_write(path, changes, pic=None, on_bytes=None, exe=None):
+    """Change tags and/or the front cover of one file. changes: {field: text, '' = take off}; pic: None = leave it,
+    False = take it off, (mime, bytes) = set it. Returns {undo, sha, size}. Raises TagError / OSError; then the file
+    is as it was."""
+    info = tag_info(path, keep=False)
+    if info.why:
+        raise TagError(info.why)
+    bad = [k for k in changes if k not in LIB_CAN.get(info.fmt, ())]
+    if bad:
+        raise TagError("%s files have no %s tag" % (info.label, ", ".join(LIB_FIELDS[k].lower() for k in bad)))
+    changes = dict((k, tag_value(k, v)) for k, v in changes.items())
+
+    def check(p):
+        now = tag_info(p, ext=os.path.splitext(path)[1])
+        for k, v in changes.items():
+            got = now.fields.get(k, "")
+            if _clean(got) != _clean(v) and not (k == "year" and info.fmt == "mp3" and got[:4] == v[:4]):
+                raise TagError("the new %s did not read back right (%s) - nothing was changed" % (
+                    LIB_FIELDS[k].lower(), got or "empty"))
+        for k in LIB_FIELDS:
+            if k not in changes and _clean(now.fields.get(k, "")) != _clean(info.fields.get(k, "")):
+                raise TagError("the %s would have changed too - nothing was changed" % LIB_FIELDS[k].lower())
+        if pic and (not now.pics or now.pics[0]["sha"] != hashlib.sha1(pic[1]).hexdigest()):
+            raise TagError("the new cover did not read back right - nothing was changed")
+        if pic is None and [x["sha"] for x in now.pics] != [x["sha"] for x in info.pics]:
+            raise TagError("the cover would have changed too - nothing was changed")
+        if info.fmt == "mp4" and not mp4_same_chunks(path, p, info.raw["moov"], now.raw["moov"]):
+            raise TagError("the sound or picture would not be where the index says - nothing was changed")
+    if info.fmt == "mkv":
+        return _mkv_commit(path, info, changes, pic, exe or app_ready("mkvtoolnix"), check)
+    with open(lp(path), "rb") as f:
+        parts = tag_parts(f, info, changes, pic)
+    return tag_commit(path, parts, check, on_bytes=on_bytes)
+
+
+def _mkv_commit(path, info, changes, pic, exe, check):
+    if not exe:
+        raise TagError("MKV files need the free MKVToolNix (apps get mkvtoolnix)")
+    raw = info.raw
+    covers = _mkv_covers(raw["files"])
+    drop = [covers[0][0]] if covers and pic is not None else []
+    tags = [t for t in raw["tags"] if not _mkv_is_track(t)]
+    head = {"kind": "mkv", "path": path, "title": raw["title"] if "title" in changes else None,
+            "xml": bool(tags) if set(changes) - {"title"} or "title" in changes else None, "cover": None,
+            "old_mtime": os.stat(lp(path)).st_mtime}
+    blob = []
+    if head["xml"]:
+        blob.append(_mkv_tags_json(tags))
+    if drop:
+        head["cover"] = [covers[0][1], covers[0][2]]
+        blob.append(covers[0][3])
+    head["lens"] = [len(b) for b in blob]
+    head["pic"] = pic is not None
+    undo = _tag_undo_save(head, blob)
+    try:
+        mkv_write(exe, path, changes.get("title"), mkv_change(tags, changes) if head["xml"] is not None else None, drop,
+                  pic or None)
+    except TagError:
+        os.remove(os.path.join(tag_undo_dir(), undo))
+        raise
+    try:
+        check(path)
+    except TagError:                               # changed in place, so it has to be put back
+        tag_undo_run(undo, path)
+        raise TagError("MKVToolNix' result did not read back right - the old tags were put back")
+    return {"undo": undo, "sha": None, "size": os.path.getsize(lp(path))}
+
+
+def tag_undo_run(name, path):
+    """Give `path` back the exact contents it had (MKV: its old title, tags and cover). Returns like tag_write."""
+    fn = os.path.join(tag_undo_dir(), os.path.basename(name or "?"))
+    try:
+        with open(fn, "rb") as f:
+            head = json.loads(f.readline().decode("utf-8"))
+            blob = f.read()
+    except (OSError, ValueError):
+        raise TagError("the old tags are no longer kept")
+    if head["kind"] == "mkv":
+        exe = app_ready("mkvtoolnix")
+        if not exe:
+            raise TagError("MKV files need the free MKVToolNix (apps get mkvtoolnix)")
+        got, p = [], 0
+        for n in head["lens"]:
+            got.append(blob[p:p + n])
+            p += n
+        info = tag_info(path)
+        if info.raw is None:
+            raise TagError(info.why or "it can't be read")
+        tags = None if head["xml"] is None else _mkv_tags_back(got.pop(0)) if head["xml"] else []
+        pic = (head["cover"][1], got.pop(0)) if head["cover"] else None
+        covers = _mkv_covers(info.raw["files"])
+        again = {"kind": "mkv", "path": path, "title": None if head["title"] is None else info.raw["title"],
+                 "xml": None, "cover": None, "pic": head["pic"], "old_mtime": os.stat(lp(path)).st_mtime, "lens": []}
+        b2 = []
+        if tags is not None:
+            cur = [t for t in info.raw["tags"] if not _mkv_is_track(t)]
+            again["xml"] = bool(cur)
+            b2 += [_mkv_tags_json(cur)] if cur else []
+        drop = [covers[0][0]] if covers and head["pic"] else []
+        if drop:
+            again["cover"] = [covers[0][1], covers[0][2]]
+            b2.append(covers[0][3])
+        again["lens"] = [len(b) for b in b2]
+        undo = _tag_undo_save(again, b2)
+        mkv_write(exe, path, head["title"], tags, drop, pic, head["cover"][0] if head["cover"] else None)
+        os.utime(lp(path), (head["old_mtime"],) * 2)
+        return {"undo": undo, "sha": None, "size": os.path.getsize(lp(path))}
+    if os.path.getsize(lp(path)) != head["size"]:
+        raise TagError("the file changed since - left alone")
+    parts, p = [], 0
+    for x in head["parts"]:
+        if x[0] == "l":
+            parts.append(("l", blob[p:p + x[1]]))
+            p += x[1]
+        else:
+            parts.append(("c", x[1], x[2]))
+    return tag_commit(path, parts, None, head["sha"], head["old_sha"], head["old_mtime"])
+
+
+# ---------- names: films, songs, folders ----------
+LIB_AUDIO_EXT = SIFT_AUDIO_EXT | {".wv"}
+LIB_VIDEO_EXT = SIFT_VIDEO_EXT
+DISC_FOLDER = re.compile(r"^(?:cd|disc|disk)[\s._-]*(\d{1,2})(?!\d)", re.I)
+EPISODE_RES = (re.compile(r"(?<![a-z0-9])s(\d{1,2})[\s._-]*e(\d{1,3})(?:[\s._-]*(?:-[\s._]*)?e(\d{1,3}))?(?![a-z0-9])", re.I),
+               re.compile(r"(?<![a-z0-9])(\d{1,2})x(\d{2,3})()(?![a-z0-9])", re.I),
+               re.compile(r"(?<![a-z])season[\s._-]*(\d{1,2})[\s._-]+episode[\s._-]*(\d{1,3})()(?!\d)", re.I))
+SEASON_FOLDER = re.compile(r"^(?:season|series|s)[\s._-]*\d{1,2}$|^specials$", re.I)
+FILM_JUNK = re.compile(r"[\s._(\[-]+(?:2160p|1080[pi]|720p|576p|480p|4k|uhd|hdr(?:10)?|blu-?ray|bdrip|brrip|web-?dl|web-?rip|"
+                       r"hdtv|dvdrip|dvd|x26[45]|h[ .]?26[45]|hevc|xvid|divx|remux|proper|repack|extended|unrated|"
+                       r"remastered|director'?s cut)(?![a-z0-9]).*$", re.I)
+FILM_PART = re.compile(r"[\s._-]+(cd|disc|disk|part|pt)[\s._-]?(\d)(?!\d)", re.I)
+SUB_EXT = set(".srt .ass .ssa .sub .idx .vtt .sup .smi".split())
+COVER_NAMES = ("cover", "folder", "front", "albumart", "album")
+POSTER_NAMES = ("poster", "folder", "cover", "movie")
+NAME_FIELDS = {"n": "track", "d": "disc", "t": "title", "a": "artist", "A": "albumartist", "b": "album", "y": "year",
+               "g": "genre", "s": "show", "S": "season", "e": "episode"}
+
+
+def lib_name(text, limit=110):
+    """A tag made into a file or folder name Windows accepts: AC/DC -> AC-DC, What? -> What."""
+    s = re.sub(r"\s*:\s+", " - ", text or "")
+    s = s.replace(":", "-").replace("/", "-").replace("\\", "-").replace("|", "-").replace('"', "'")
+    s = "".join(ch for ch in s if ch not in BAD_NAME_CHARS and ord(ch) >= 32)
+    s = re.sub(r"\s+", " ", s).strip()[:limit].strip().rstrip(". ")
+    if s and s.split(".")[0].strip().lower() in WIN_RESERVED:
+        s = "_" + s
+    return s
+
+
+def film_name(path):
+    """What a film's or episode's file name (and folder) says: {title, year} or {show, season, episode, episode2, title}."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    folder = os.path.dirname(path)
+
+    def tidy(s):
+        s = re.sub(r"\[[^\]]*\]", " ", s)
+        if "." in s and " " not in s.strip() or "_" in s:
+            s = re.sub(r"[._]+", " ", s)
+        return re.sub(r"\s+", " ", s).strip(" -._([")
+    for rx in EPISODE_RES:
+        m = rx.search(stem)
+        if not m:
+            continue
+        show = tidy(FILM_JUNK.sub("", stem[:m.start()]))
+        up = folder
+        while not show and up and os.path.dirname(up) != up:
+            if not SEASON_FOLDER.match(os.path.basename(up)):
+                show = tidy(FILM_JUNK.sub("", os.path.basename(up)))
+                break
+            up = os.path.dirname(up)
+        out = {"show": show, "season": str(int(m.group(1))), "episode": str(int(m.group(2)))}
+        if m.group(3) and int(m.group(3)) > int(m.group(2)):
+            out["episode2"] = str(int(m.group(3)))
+        t = tidy(FILM_JUNK.sub("", stem[m.end():]))
+        if t:
+            out["title"] = t
+        return out
+
+    def film(s):
+        top = time.localtime().tm_year + 1
+        ys = [m for m in re.finditer(r"(?:^|[\s._(\[-])((?:19|20)\d\d)(?=$|[\s._)\]-])", s)
+              if m.start(1) > 0 and 1900 <= int(m.group(1)) <= top]
+        if not ys:
+            return {"title": tidy(FILM_JUNK.sub("", s))}
+        m = ys[-1]
+        out = {"title": tidy(s[:m.start()]), "year": m.group(1)}
+        part = FILM_PART.search(s[m.end():])
+        if part:
+            out["part"] = "%s%s" % (part.group(1).lower(), part.group(2))
+        return out
+    got = film(stem)
+    if "year" not in got or not got["title"]:
+        up = film(os.path.basename(folder))
+        if up.get("year") and up["title"]:
+            part = FILM_PART.search(stem)
+            if part:
+                up["part"] = "%s%s" % (part.group(1).lower(), part.group(2))
+            return up
+    return got
+
+
+def name_pattern(text):
+    """'%n - %t' or '%A/%b (%y)/%n %t' -> (compiled regex, [field], number of folders) or raises TagError."""
+    text = text.replace("\\", "/")
+    rx, fields, i = "", [], 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "%" and i + 1 < len(text):
+            k = text[i + 1]
+            i += 2
+            if k == "x":
+                rx += r"[^/]+?"
+                continue
+            if k not in NAME_FIELDS:
+                raise TagError("%%%s is not a field" % k)
+            f = NAME_FIELDS[k]
+            if f in fields:
+                raise TagError("%%%s is there twice" % k)
+            fields.append(f)
+            rx += "(?P<%s>%s)" % (f, r"\d{4}" if f == "year" else r"\d{1,4}" if f in LIB_NUMBERS else r"[^/]+?")
+            continue
+        rx += r"[\s_]+" if ch in " _" else re.escape(ch)
+        i += 1
+    if not fields:
+        raise TagError("the pattern has no fields")
+    return re.compile("^" + rx + "$", re.I), fields, text.count("/")
+
+
+def parse_cue(path):
+    """A .cue sheet -> {album, albumartist, year, genre, tracks: [{track, title, artist, file}]}."""
+    with open(lp(path), "rb") as f:
+        b = f.read(1 << 20)
+    text = None
+    for enc in ("utf-8-sig", "utf-16") if b[:2] in (b"\xff\xfe", b"\xfe\xff") else ("utf-8-sig",):
+        try:
+            text = b.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    text = b.decode("cp1252", "replace") if text is None else text
+    out, cur, fn = {"tracks": []}, None, ""
+    for line in text.splitlines():
+        m = re.match(r'^\s*(?:REM\s+)?(\w+)\s+(?:"([^"]*)"|(.*?))\s*(WAVE|MP3|AIFF|BINARY|AUDIO|FLAC)?\s*$', line)
+        if not m:
+            continue
+        k, v = m.group(1).upper(), (m.group(2) if m.group(2) is not None else m.group(3) or "").strip()
+        if k == "FILE":
+            fn = v
+        elif k == "TRACK":
+            n = re.match(r"\d+", v)
+            cur = {"track": str(int(n.group(0))) if n else str(len(out["tracks"]) + 1), "file": fn}
+            out["tracks"].append(cur)
+        elif k == "TITLE" and v:
+            if cur is None:
+                out["album"] = v
+            else:
+                cur["title"] = v
+        elif k == "PERFORMER" and v:
+            if cur is None:
+                out["albumartist"] = v
+            else:
+                cur["artist"] = v
+        elif k == "DATE" and cur is None and re.match(r"^\d{4}", v):
+            out["year"] = v[:4]
+        elif k == "GENRE" and cur is None and v:
+            out["genre"] = v
+    return out
+
+
+def _first_artist(a):
+    """'Queen feat. David Bowie' -> 'queen' (to tell one artist with guests from a compilation)."""
+    return re.split(r"\s+(?:feat\.?|ft\.?|featuring|with)\s+|\s*\((?:feat|ft)", a, maxsplit=1, flags=re.I)[0].strip().lower()
+
+
+def _most(vals):
+    vals = [v for v in vals if v]
+    return collections.Counter(vals).most_common(1)[0][0] if vals else ""
+
+
+def album_home(path):
+    """(folder an album belongs to, disc number from a 'CD 2' folder or '')."""
+    d = os.path.dirname(path)
+    m = DISC_FOLDER.match(os.path.basename(d))
+    return (os.path.dirname(d), str(int(m.group(1)))) if m else (d, "")
+
+
+def cover_words(p):
+    """'JPEG 600 x 600, 84 KB' for a picture found by tag_info."""
+    kind = (p["mime"].split("/")[-1] or "unknown picture").upper()
+    return "%s%s, %s" % (kind, " %d x %d" % (p["w"], p["h"]) if p["w"] else "", hs(p["bytes"]))
+
+
+def cover_mem_dir():
+    d = os.path.join(data_dir(), "covers")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def cover_mem_load():
+    """2.2.1: covers kept with a comment (cover mem): {"next": 3, "items": [{id, sha, file, note, words, added}]}."""
+    try:
+        with open(os.path.join(cover_mem_dir(), "covers.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        items = [x for x in d["items"] if re.match(r"^M\d{2,}$", x["id"]) and re.match(r"^[0-9a-f]{40}\.(jpg|png)$", x["file"])]
+        return {"next": max([int(d["next"])] + [int(x["id"][1:]) + 1 for x in items]), "items": items}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"next": 1, "items": []}
+
+
+def cover_mem_save(store):
+    p = os.path.join(cover_mem_dir(), "covers.json")
+    with open(p + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(store, f, ensure_ascii=False, indent=1)
+    os.replace(p + ".tmp", p)
+
+
+class LibraryMixin(object):
+    """2.2 Labs: `tags`, `cover` and `shelve`. See the note for code reviewers above LIB_FIELDS: none of this is
+    reachable until the user switches it on with `labs on library`."""
+
+    _lib_groups = (None, [])          # (list name, [files of each row]) of the last cover check
+    _lib_codes = None                 # 2.2.1: OrderedDict code -> (key, [files]): A01 is one album until dsize closes
+    _lib_pics = ()                    # 2.2.1: the pictures P01, P02 ... of the last  cover images
+    ALBUM_CODE = re.compile(r"^a\d{2,4}(-a?\d{2,4})?(,a\d{2,4}(-a?\d{2,4})?)*,?$", re.I)
+
+    def _library(self, w0, rest):
+        if w0 == "tags":
+            return self._tags(rest)
+        if w0 == "cover":
+            return self._cover(rest)
+        return self._shelve(rest)
+
+    # --- 2.2.1: album codes ---
+    def _album_codes(self, infos):
+        """Gives every album in infos its code (A01, A02 ...) -> {(home, album): code}. An album keeps its code while
+        dsize runs, also after its tags were changed: it is recognised by its name, else by its files."""
+        if self._lib_codes is None:
+            self._lib_codes = collections.OrderedDict()
+        codes, groups = self._lib_codes, collections.OrderedDict()
+        for i in infos:
+            if os.path.splitext(i.path)[1].lower() in LIB_AUDIO_EXT:
+                groups.setdefault(self._album_key(i), []).append(i.path)
+        by_key = dict((v[0], c) for c, v in codes.items())
+        by_file = dict((os.path.normcase(f), c) for c, v in codes.items() for f in v[1])
+        out = dict((k, by_key[k]) for k in groups if k in by_key)
+        for k, files in groups.items():
+            if k not in out:
+                seen = collections.Counter(by_file.get(os.path.normcase(f)) for f in files)
+                old = [c for c, _ in seen.most_common() if c and c not in out.values()]
+                out[k] = old[0] if old else "A%02d" % (len(codes) + 1)
+            codes[out[k]] = (k, files)
+        return out
+
+    @staticmethod
+    def _album_key(info):
+        return os.path.normcase(album_home(info.path)[0]), info.fields.get("album", "").lower()
+
+    def _album_code_files(self, text):
+        """'A01 A03-A05' -> the songs of those albums, all of them, as they are on disk now. None = message printed."""
+        files = []
+        for a, b in re.findall(r"a(\d+)(?:-a?(\d+))?", text.lower()):
+            for n in range(int(a), int(b or a) + 1):
+                code = "A%02d" % n
+                got = (self._lib_codes or {}).get(code)
+                here = [f for f in got[1] if os.path.isfile(lp(f))] if got else []
+                if not here:
+                    print("%s  %s" % ("There is no album %s." % code if not got else
+                                      "The songs of %s are not where they were." % code,
+                                      T.hint("tags  lists the albums here with their codes.")))
+                    return None
+                files += self._album_files(here[0], tag_info(here[0]).fields.get("album", ""))
+        return files
+
+    # --- which files ---
+    def _lib_split(self, text, paths=True):
+        """'1-3 title=x' -> ('1-3', 'title=x'); also here, album, album 3, mem ..., review ... and a path."""
+        toks = [(m.group(0), m.start(), m.end()) for m in re.finditer(r'"[^"]*"|\S+', text)]
+        n = 0
+        if toks:
+            w = toks[0][0].lower()
+            if w in ("here", "."):
+                n = 1
+            elif w == "album":
+                n = 2 if len(toks) > 1 and toks[1][0].isdigit() else 1
+            elif self._is_code(w):
+                while n < len(toks) and self._is_code(toks[n][0]):
+                    n += 1
+            elif w in ("mem", "memory", "basket", "review", "rated") or self.SEL_TOKEN.match(w):
+                n = 1
+                while n < len(toks) and (self.SEL_TOKEN.match(toks[n][0]) or (w in ("review", "rated") and
+                                                                              norm_rating(toks[n][0]))):
+                    n += 1
+            elif paths and os.path.exists(lp(self._abs_path(toks[0][0]))):
+                n = 1
+        if not n:
+            return "", text.strip()
+        return text[toks[0][1]:toks[n - 1][2]], text[toks[n - 1][2]:].strip()
+
+    def _is_code(self, word):
+        """A01, A01-A03 or A01,A04 (but a file or folder that really has this name wins while the code is not in use)."""
+        return bool(self.ALBUM_CODE.match(word)) and (
+            re.match(r"a\d+", word, re.I).group(0).upper() in (self._lib_codes or {}) or not os.path.exists(lp(self._abs_path(word))))
+
+    @staticmethod
+    def _lib_walk(folder, exts, deep=True):
+        out, todo = [], [folder]
+        while todo and len(out) < SIFT_MAX:
+            d = todo.pop()
+            try:
+                with os.scandir(lp(d)) as it:
+                    ents = sorted(it, key=lambda e: _natural(e.name))
+            except OSError:
+                continue
+            subs = []
+            for e in ents:
+                p = os.path.join(d, e.name)
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if deep and e.name.lower() not in SIFT_SKIP_DIRS and not e.name.startswith(".") \
+                                and not in_app_folder(p):
+                            subs.append(p)
+                    elif e.is_file() and os.path.splitext(e.name)[1].lower() in exts and not e.name.startswith("._"):
+                        out.append(p)
+                except OSError:
+                    continue
+            todo.extend(reversed(subs))
+        return out
+
+    def _album_files(self, p, album=None):
+        """The songs of the album p belongs to: its folder, plus CD 1 / CD 2 folders beside it."""
+        home, disc = album_home(p)
+        dirs = [] if disc else [os.path.dirname(p)]
+        try:
+            subs = [os.path.join(home, n) for n in sorted(os.listdir(lp(home)), key=_natural)
+                    if DISC_FOLDER.match(n) and os.path.isdir(lp(os.path.join(home, n)))]
+        except OSError:
+            subs = []
+        files = []
+        for d in dirs + subs + ([home] if disc else []):
+            files += self._lib_walk(d, LIB_AUDIO_EXT, deep=False)
+        if album is None:
+            return files
+        return [f for f in files if tag_info(f).fields.get("album", "").lower() == album.lower()]
+
+    def _lib_files(self, sel, exts, verb):
+        """Files a selection means, in list order. None = message printed."""
+        s = sel.strip()
+        low = s.lower()
+        if low in ("", "here", "."):
+            files, where = self._lib_walk(self.cur.path(), exts), self.cur.path()
+        elif all(self._is_code(t) for t in low.split()):
+            files, where = self._album_code_files(low), s.upper()
+            if files is None:
+                return None
+        elif low.split()[0] == "album":
+            num = low.split()[1:]
+            if not num:
+                files, where = self._album_files(os.path.join(self.cur.path(), "x")), self.cur.path()
+            else:
+                desc, rows = self.last_rows
+                if not 1 <= int(num[0]) <= len(rows):
+                    print("There is no item %s in the last list (it has %d)." % (num[0], len(rows)))
+                    return None
+                r = rows[int(num[0]) - 1]
+                if self._lib_groups[0] and self._lib_groups[0] == desc:
+                    files = [f for f in self._lib_groups[1][int(num[0]) - 1] if os.path.exists(lp(f))]
+                elif r[0] == "folder":
+                    files = self._album_files(os.path.join(r[3], "x"))
+                else:
+                    files = self._album_files(r[3], tag_info(r[3]).fields.get("album", ""))
+                where = "that album"
+        elif self._mem_word(s) is not None or self._rv_word(s) is not None or \
+                all(self.SEL_TOKEN.match(t) for t in s.split()):
+            try:
+                rows = self._pick(s, verb)
+            except ValueError as ex:
+                print("%s (the list on screen has %d items)." % (str(ex).capitalize(), len(self.last_rows[1])))
+                return None
+            if rows is None:
+                return None
+            files, where = [], "those items"
+            for r in rows:
+                if r[0] == "folder":
+                    files += self._lib_walk(r[3], exts)
+                elif os.path.splitext(r[3])[1].lower() in exts and os.path.isfile(lp(r[3])):
+                    files.append(r[3])
+        else:
+            p = self._abs_path(s)
+            where = p
+            if os.path.isdir(lp(p)):
+                files = self._lib_walk(p, exts)
+            elif os.path.isfile(lp(p)):
+                files = [p]
+            else:
+                print("%s is not there." % p)
+                return None
+        seen, out = set(), []
+        for f in files:
+            k = os.path.normcase(f)
+            if k not in seen and os.path.splitext(f)[1].lower() in exts:
+                seen.add(k)
+                out.append(f)
+        if not out:
+            print("No %s found in %s." % ("music or films" if exts >= LIB_AUDIO_EXT | LIB_VIDEO_EXT else
+                                          "music" if exts & LIB_AUDIO_EXT else "films", where))
+            return None
+        return out
+
+    def _lib_read(self, files, label="reading tags"):
+        """[TagInfo] for files, with a progress line. Ctrl+C returns None."""
+        out = []
+        job = Job(label, total=len(files)).start() if len(files) > 20 else None
+        try:
+            for i, p in enumerate(files, 1):
+                if job:
+                    job.set(i, os.path.basename(p))
+                info = tag_info(p)
+                info.raw = None                    # headers can be big; the list needs only the fields
+                out.append(info)
+        except KeyboardInterrupt:
+            print("(stopped)")
+            return None
+        finally:
+            if job:
+                job.close()
+        return out
+
+    def _lib_remember(self, desc, files):
+        rows = []
+        for p in files:
+            try:
+                st = os.stat(lp(p))
+                rows.append(("file", st.st_size, st.st_mtime, p))
+            except OSError:
+                rows.append(("file", 0, None, p))
+        self.remember(desc, rows)
+
+    # --- tags ---
+    def _tags(self, arg):
+        words = arg.split(None, 1)
+        w = words[0].lower() if words else ""
+        rest = words[1].strip() if len(words) > 1 else ""
+        if w in ("help", "?"):
+            return self._labs_help("tags")
+        try:
+            if w in ("set", "edit"):
+                return self._tags_set(rest)
+            if w in ("find", "search"):
+                return self._tags_find(rest)
+            if w == "replace":
+                return self._tags_replace(rest)
+            if w in ("number", "renumber"):
+                return self._tags_number(rest)
+            if w == "from":
+                k = rest.split(None, 1)
+                tail = k[1] if len(k) > 1 else ""
+                if k and k[0].lower() in ("name", "names"):
+                    return self._tags_from_name(tail)
+                if k and k[0].lower() == "cue":
+                    return self._tags_from_cue(tail)
+                print(T.hint('Use:  tags from name "%n - %t" [#s] | tags from name [#s] | tags from cue album.cue'))
+                return
+            if w == "rename":
+                return self._tags_rename(rest)
+            if w in ("save", "export"):
+                return self._tags_save(rest)
+            if w in ("load", "import"):
+                return self._tags_load(rest)
+        except TagError as ex:
+            text = str(ex)
+            print("%s%s." % (text[:1].upper(), text[1:]))
+            return
+        if w in ("show", "list"):
+            arg = rest
+        toks = arg.split()
+        exts = LIB_AUDIO_EXT | LIB_VIDEO_EXT
+        if toks and toks[-1].lower() in ("music", "songs", "audio"):
+            exts, toks = LIB_AUDIO_EXT, toks[:-1]
+        elif toks and toks[-1].lower() in ("movies", "films", "videos", "video", "tv"):
+            exts, toks = LIB_VIDEO_EXT, toks[:-1]
+        sel = " ".join(toks)
+        files = self._lib_files(sel, exts, "tags")
+        if files is None:
+            return
+        infos = self._lib_read(files)
+        if infos is None:
+            return
+        if len(infos) == 1 and sel and (sel.isdigit() or os.path.isfile(lp(self._abs_path(sel)))):
+            return self._tags_one(infos[0])
+        self._tags_list(infos, sel)
+
+    def _tags_one(self, info):
+        """Every tag of one file."""
+        print("%s%s%s  (%s, %s)" % (C["b"], info.path, C["x"], info.label, hs(info.size)))
+        for k in LIB_FIELDS:
+            v = info.fields.get(k)
+            if k in ("tracktotal", "disctotal"):
+                continue
+            tot = info.fields.get({"track": "tracktotal", "disc": "disctotal"}.get(k, ""))
+            if v or (tot and k in ("track", "disc")):
+                print("  %-13s %s%s" % (LIB_FIELDS[k], v or "?", " of %s" % tot if tot else ""))
+        for i, p in enumerate(info.pics):
+            print("  %-13s %s%s" % ("Cover" if i == 0 else "Other picture", cover_words(p),
+                                    T.c("warn", "  progressive JPEG: some players can't show it") if p["prog"] else ""))
+        if not info.fields and not info.pics:
+            print("  (no tags)")
+        if not info.pics:
+            print("  %-13s none" % "Cover")
+        missing = [LIB_FIELDS[k] for k in LIB_CAN.get(info.fmt, ()) if k not in info.fields and k not in (
+            "comment", "composer", "tracktotal", "disc", "disctotal", "description", "show", "season", "episode")
+            and (k in LIB_FILM or os.path.splitext(info.path)[1].lower() in LIB_AUDIO_EXT)]
+        if missing and not info.why:
+            print(T.c("meta", "  empty: %s" % ", ".join(missing).lower()))
+        for n in info.notes:
+            print(T.c("meta", "  note: %s" % n))
+        if info.why:
+            print(T.c("warn", "  can't be changed: %s" % info.why))
+        else:
+            print(T.hint('Next: tags set <#> title="..." year=1999 | cover <#> | cover set <#> <picture file>'))
+
+    def _tags_list(self, infos, sel, found=False):
+        cap, n = self._cap(500), 0
+        last = None
+        films = [i for i in infos if os.path.splitext(i.path)[1].lower() in LIB_VIDEO_EXT]
+        songs = len(infos) - len(films)
+        groups = collections.Counter(self._tag_group(i) for i in infos)
+        codes = self._album_codes(infos)
+        for k, i in enumerate(infos, 1):
+            if k > cap:
+                break
+            n = k
+            g = self._tag_group(i)
+            film = os.path.splitext(i.path)[1].lower() in LIB_VIDEO_EXT
+            f = i.fields
+            if g != last:
+                last = g
+                if film:
+                    print("%sFilms and episodes%s  %s" % (C["b"], C["x"], T.c("meta", g[0])))
+                else:
+                    print("%s  %s%s%s%s  %s  %s" % (
+                        T.c("group", codes[self._album_key(i)]), C["b"], "%s - %s" % (g[2] or f.get("artist") or "(no artist)", f.get("album") or "(no album)"),
+                        " (%s)" % f["year"][:4] if f.get("year") else "", C["x"],
+                        T.c("count", "%d song%s" % (groups[g], "" if groups[g] == 1 else "s")), T.c("meta", g[0])))
+            pic = T.c("ok", "%-10s" % ("%dx%d" % (i.pics[0]["w"], i.pics[0]["h"]) if i.pics[0]["w"] else "yes")) \
+                if i.pics else T.c("warn", "%-10s" % ("no poster" if film else "no cover"))
+            name = os.path.basename(i.path)
+            if film:
+                if f.get("show"):
+                    what = "%s S%02dE%02d%s" % (f["show"], int(f.get("season") or 0), int(f.get("episode") or 0),
+                                                "  " + f["title"] if f.get("title") else "")
+                else:
+                    what = "%s%s" % (f.get("title") or T.c("warn", "(no title)"),
+                                     " (%s)" % f["year"][:4] if f.get("year") else "")
+                print("%s  %s %-7s %s  %s" % (self._rn(k, i.path, 4), pic, i.label, what, T.c("meta", name)))
+                continue
+            tr = "%s%s" % (f.get("disc", "") + "-" if f.get("disc") and f.get("disctotal", "1") != "1" else "",
+                           f.get("track", "--").zfill(2))
+            art = f.get("artist", "")
+            print("%s  %5s  %s %-7s %s%s%s" % (
+                self._rn(k, i.path, 4), tr, pic, i.label, f.get("title") or T.c("warn", "(no title)"),
+                "  -  " + art if art and art != g[2] else "",
+                "" if f.get("title") else "  " + T.c("meta", name)))
+        if len(infos) > n:
+            print("%s  ... %d more (more | all)%s" % (C["d"], len(infos) - n, C["x"]))
+        mus = [i for i in infos if os.path.splitext(i.path)[1].lower() in LIB_AUDIO_EXT]
+        lacks = [("%d without %s" % (c, w)) for c, w in (
+            (sum(1 for i in infos if not i.fields.get("title")), "a title"),
+            (sum(1 for i in mus if not i.fields.get("artist")), "an artist"),
+            (sum(1 for i in mus if not i.fields.get("album")), "an album"),
+            (sum(1 for i in mus if not i.fields.get("albumartist")), "an album artist"),
+            (sum(1 for i in mus if not i.fields.get("track")), "a track number"),
+            (sum(1 for i in mus if not i.pics), "a cover"),
+            (sum(1 for i in films if not i.fields.get("year")), "a year"),
+            (sum(1 for i in films if not i.pics), "a poster")) if c]
+        print("%s%s%s" % (C["b"], ", ".join(x for x in (
+            "%s song%s" % ("{:,}".format(songs), "" if songs == 1 else "s") if songs else "",
+            "%s film%s or episode%s" % ("{:,}".format(len(films)), *("" if len(films) == 1 else "s",) * 2) if films else "")
+            if x), C["x"]) + (T.c("warn", "   " + ", ".join(lacks)) if lacks else T.c("ok", "   nothing missing")))
+        ro = sum(1 for i in infos if i.why)
+        if ro:
+            print(T.c("meta", "  %d can only be shown, not changed (tags <#> says why)" % ro))
+        self._lib_remember("tags %s" % (sel or self.cur.path()), [i.path for i in infos])
+        if found:
+            print(T.hint('Change what was found:  tags set all genre=Jazz | tags set 1-3 year=1959 | tags replace artist'
+                         ' "old words" "new words" all | cover set all P03' if mus else
+                         'Change what was found:  tags set all genre=Drama | tags replace title "old words" "new words" all'))
+            if mus:
+                print(T.c("meta", "  all = the rows above.  A code such as %s = every song of that album, found or not."
+                          % codes[self._album_key(mus[0])]))
+            return
+        code = codes[self._album_key(mus[0])] if mus else ""
+        print(T.hint('Next: tags 3 (every tag) | tags set 1-12 album="..." | tags set %s year=2001 (the whole album) |'
+                     ' tags find <words> | cover %s | shelve music D:\\Music' % (code, code) if mus else
+                     'Next: tags 3 (every tag) | tags from name | tags set 2 title="..." year=1999 | cover set 2'
+                     ' poster.jpg | shelve movies D:\\Films'))
+
+    @staticmethod
+    def _tag_group(i):
+        d = os.path.dirname(i.path)
+        if os.path.splitext(i.path)[1].lower() in LIB_VIDEO_EXT:
+            return d, "", ""
+        return d, i.fields.get("album", "").lower(), i.fields.get("albumartist", "")
+
+    @staticmethod
+    def _pair_split(text, extra=()):
+        """'words artist=Miles Davis album="Blue"' -> ('words', [(field, 'Miles Davis'), ...]). Raises TagError."""
+        text = re.sub(r"\balbum\s+artist\s*=", "albumartist=", text, flags=re.I)
+        hide = re.sub(r'"[^"]*"', lambda m: '"' + "x" * (len(m.group(0)) - 2) + '"', text)
+        got = list(re.finditer(r"(?:^|(?<=\s))([A-Za-z][\w-]*)=", hide))
+        out = []
+        for m, nxt in zip(got, got[1:] + [None]):
+            k = m.group(1).lower()
+            k = LIB_ALIASES.get(k, k)
+            if k not in LIB_FIELDS and k not in extra:
+                raise TagError("%s is not a tag dsize knows; use %s" % (m.group(1), ", ".join(list(LIB_FIELDS) + list(extra))))
+            v = text[m.end():nxt.start() if nxt else len(text)].strip()
+            if len(v) >= 2 and v[0] == v[-1] == '"':
+                v = v[1:-1]
+            out.append((k, v))
+        return (text[:got[0].start()] if got else text).strip(), out
+
+    @classmethod
+    def _tag_pairs(cls, text):
+        """'artist=Miles Davis cover=P03' -> OrderedDict of checked values (cover as typed). Raises TagError."""
+        words, pairs = cls._pair_split(text, ("cover",))
+        if words or not pairs:
+            raise TagError('say what to set, e.g.  tags set 1-12 album="Kind of Blue" year=1959')
+        out = collections.OrderedDict()
+        for k, v in pairs:
+            t = re.match(r"^(\d+)\s*/\s*(\d+)$", v) if k in ("track", "disc") else None
+            if t:
+                out[k], out[k + "total"] = tag_value(k, t.group(1)), tag_value(k + "total", t.group(2))
+            else:
+                out[k] = v if k == "cover" else tag_value(k, v)
+        return out
+
+    def _tags_set(self, text):
+        sel, rest = self._lib_split(text)
+        if not sel:
+            print(T.hint('Say which files first:  tags set 1-12 album="..." | tags set album 3 year=1999 |'
+                         ' tags set here genre=Jazz   (an empty value takes a tag off: comment=)'))
+            return
+        changes = self._tag_pairs(rest)
+        files = self._lib_files(sel, LIB_AUDIO_EXT | LIB_VIDEO_EXT, "tags set")
+        if files is None:
+            return
+        cover = changes.pop("cover", None)             # 2.2.1: cover=P03, cover=M01, cover=auto, cover= (off)
+        if cover:
+            items, bad = self._cover_items(files, changes, cover)
+            return self._tag_apply(items, bad)
+        self._tag_apply([(p, changes, None if cover is None else False) for p in files])
+
+    # --- 2.2.1: search, then change what was found ---
+    @staticmethod
+    def _fold(text):
+        """Upper case, accents and punctuation differences don't matter when searching: Bjork finds Bj\u00f6rk."""
+        t = unicodedata.normalize("NFKD", text.replace("\u2019", "'"))
+        return "".join(ch for ch in t if not unicodedata.combining(ch)).casefold()
+
+    @classmethod
+    def _tag_match(cls, info, words, pairs):
+        f = info.fields
+        text = [cls._fold(v) for v in f.values()] + [cls._fold(os.path.basename(info.path))]
+        if not all(any(w in t for t in text) for w in words):
+            return False
+        for k, v in pairs:
+            have = f.get(k, "")
+            if k == "cover":
+                if bool(info.pics) != (v.lower() in ("yes", "on", "any")):
+                    return False
+            elif not v:                                 # genre= : the ones without
+                if have:
+                    return False
+            elif k == "year" or k in LIB_NUMBERS:
+                m = re.match(r"^(\d+)\s*-\s*(\d+)$", v)
+                n = re.match(r"\d+", have)
+                if not n or not (int(m.group(1)) <= int(n.group(0)) <= int(m.group(2)) if m else
+                                 v.isdigit() and int(n.group(0)) == int(v)):
+                    return False
+            elif cls._fold(v) not in cls._fold(have):
+                return False
+        return True
+
+    def _tags_find(self, text):
+        words, pairs = self._pair_split(text, ("cover",))
+        toks = [a or b for a, b in re.findall(r'"([^"]*)"|(\S+)', words)]
+        exts = LIB_AUDIO_EXT | LIB_VIDEO_EXT
+        toks = [self._fold(t) for t in toks if t.strip()]
+        if not toks and not pairs:
+            for line in ('tags find <words>                    in any tag or file name, from this folder down:  tags find miles blue',
+                         'tags find artist="miles" year=1959   only in that tag; all of them must fit',
+                         'tags find year=1990-1999 | tags find genre= (the ones without a genre) | tags find cover=no',
+                         'Then change the results together:  tags set all genre=Jazz'):
+                print(T.hint(line))
+            return
+        files = self._lib_files("here", exts, "tags find")
+        infos = self._lib_read(files, "searching tags") if files else None
+        if infos is None:
+            return
+        hits = [i for i in infos if self._tag_match(i, toks, pairs)]
+        if not hits:
+            print("Nothing fits  %s  among %d files in %s and below." % (text, len(infos), self.cur.path()))
+            return
+        print("%s%d of %d files fit  %s%s" % (C["b"], len(hits), len(infos), text, C["x"]))
+        self._tags_list(hits, "find %s" % text, found=True)
+
+    def _tags_replace(self, text):
+        m = re.match(r'^([A-Za-z-]+)\s+"([^"]+)"\s+(?:with\s+)?"([^"]*)"\s*(.*)$', text)
+        any_ = ("title", "artist", "albumartist", "album", "genre", "composer", "comment")
+        k = m.group(1).lower() if m else ""
+        k = LIB_ALIASES.get(k, k)
+        if not m or k not in any_ + ("any", "description", "show"):
+            print(T.hint('Use:  tags replace <artist|album|title|...|any> "old words" "new words" [#s|A01]'
+                         '   (without #s: the tags list on screen)'))
+            return
+        files = self._lib_default(m.group(4).strip(), LIB_AUDIO_EXT | LIB_VIDEO_EXT, "tags replace")
+        infos = self._lib_read(files) if files else None
+        if infos is None:
+            return
+        rx, items = re.compile(re.escape(m.group(2)), re.I), []
+        for i in infos:
+            c = {}
+            for f in any_ if k == "any" else (k,):
+                new = re.sub(r"\s+", " ", rx.sub(lambda _: m.group(3), i.fields.get(f, ""))).strip()
+                if rx.search(i.fields.get(f, "")):
+                    c[f] = new
+            if c:
+                items.append((i.path, c, None))
+        if not items:
+            print('"%s" is not in the %s of these %d files.' % (m.group(2), "tags" if k == "any" else LIB_FIELDS[k].lower(),
+                                                              len(infos)))
+            return
+        self._tag_apply(items)
+
+    def _tags_number(self, text):
+        sel, rest = self._lib_split(text)
+        low = rest.lower().split()
+        start = 1
+        if "from" in low and low.index("from") + 1 < len(low) and low[low.index("from") + 1].isdigit():
+            i = low.index("from")
+            start = int(low[i + 1])
+            del low[i:i + 2]
+        total = "total" in low
+        low = [w for w in low if w != "total"]
+        if not sel or low:
+            print(T.hint("Use:  tags number <#s|album 3|here> [from 5] [total]   numbers them 1, 2, 3 in list order,"
+                         " starting again in each folder"))
+            return
+        files = self._lib_files(sel, LIB_AUDIO_EXT, "tags number")
+        if files is None:
+            return
+        by = collections.OrderedDict()
+        for p in files:
+            by.setdefault(os.path.dirname(p), []).append(p)
+        items = []
+        for d, fs in by.items():
+            for i, p in enumerate(fs):
+                c = {"track": str(start + i)}
+                if total:
+                    c["tracktotal"] = str(start + len(fs) - 1)
+                items.append((p, c, None))
+        self._tag_apply(items)
+
+    def _lib_default(self, sel, exts, verb):
+        """The given selection, else the tags list on screen, else this folder."""
+        if not sel and (self.last_rows[0] or "").startswith("tags ") and self.last_rows[1]:
+            sel = "all"
+        return self._lib_files(sel, exts, verb)
+
+    def _tags_from_name(self, text):
+        m = re.search(r'"([^"]*%[^"]*)"', text)
+        pat = m.group(1) if m else None
+        sel = (text[:m.start()] + text[m.end():]).strip() if m else text.strip()
+        if pat is None and "%" in sel:
+            print(T.hint('Put the pattern in quotes:  tags from name "%n - %t" 1-12'))
+            return
+        files = self._lib_default(sel, LIB_AUDIO_EXT | LIB_VIDEO_EXT, "tags from name")
+        if files is None:
+            return
+        print("Reading the file names and filling the tags from them. The files keep their names.%s" % (
+            "" if pat is not None else " Songs keep the tags they have; only empty ones are filled."))
+        items, bad = [], []
+        if pat is not None:
+            rx, fields, ups = name_pattern(pat)
+            for p in files:
+                stem = "/".join(os.path.splitext(p)[0].replace("\\", "/").split("/")[-ups - 1:])
+                g = rx.match(stem)
+                if not g:
+                    bad.append((p, "the name doesn't fit the pattern"))
+                    continue
+                items.append((p, dict((f, g.group(f).replace("_", " ") if " " not in stem else g.group(f)) for f in fields),
+                              None))
+        else:
+            for p in files:
+                stem = os.path.splitext(os.path.basename(p))[0]
+                if os.path.splitext(p)[1].lower() in LIB_VIDEO_EXT:
+                    got = film_name(p)
+                    items.append((p, dict((k, v) for k, v in got.items() if k in LIB_FIELDS and v), None))
+                    continue
+                have = tag_info(p).fields          # songs: only empty tags are filled
+                s = stem if " " in stem else stem.replace("_", " ")
+                c = {}
+                g = re.match(r"^(?:(\d)-)?(\d{1,3})(?:\s*[-.]\s*|\s+)(\S.*)$", s)
+                if g:
+                    c.update(track=g.group(2), **({"disc": g.group(1)} if g.group(1) else {}))
+                    s = g.group(3)
+                part = s.split(" - ")
+                if len(part) == 2 and not have.get("artist"):
+                    c["artist"], s = part[0], part[1]
+                c["title"] = s
+                items.append((p, dict((k, v) for k, v in c.items() if v and not have.get(k)), None))
+        self._tag_apply(items, bad)
+
+    def _tags_from_cue(self, text):
+        m = re.match(r'^\s*("[^"]+"|.*?\.cue)(?:\s+(.*))?$', text, re.I)
+        if not m:
+            print(T.hint("Use:  tags from cue album.cue [#s]"))
+            return
+        cue = self._abs_path(m.group(1))
+        if not os.path.isfile(lp(cue)):
+            print("%s is not there." % cue)
+            return
+        got = parse_cue(cue)
+        sel = (m.group(2) or "").strip()
+        files = self._lib_files(sel, LIB_AUDIO_EXT, "tags from cue") if sel else \
+            self._lib_walk(os.path.dirname(cue), LIB_AUDIO_EXT, deep=False)
+        if files is None:
+            return
+        tracks = got["tracks"]
+        if not tracks or not files:
+            print("No tracks in %s." % cue if not tracks else "No music next to %s." % cue)
+            return
+        if len(files) == 1 and len(tracks) > 1:
+            print("The cue sheet has %d tracks but there is one music file: the whole album in one file. dsize fills in tags"
+                  " when every track is its own file." % len(tracks))
+            return
+        by = {}
+        named = [os.path.splitext(os.path.basename(t["file"].replace("\\", "/")))[0].lower() for t in tracks]
+        stems = [os.path.splitext(os.path.basename(p))[0].lower() for p in files]
+        if len(set(named)) == len(tracks) and set(stems) <= set(named):
+            by = dict((files[i], tracks[named.index(s)]) for i, s in enumerate(stems))
+        else:
+            nums = [tag_info(p).fields.get("track") for p in files]
+            nums = [n or (re.match(r"^0*(\d{1,3})(?!\d)", s) or [None, None])[1] for n, s in zip(nums, stems)]
+            want = dict((t["track"], t) for t in tracks)
+            if len(set(nums)) == len(files) and all(n in want for n in nums):
+                by = dict((p, want[n]) for p, n in zip(files, nums))
+            elif len(files) == len(tracks):
+                by = dict(zip(files, tracks))
+        if not by:
+            print("The cue sheet has %d tracks and there are %d music files, and neither names nor track numbers fit."
+                  " Nothing was changed." % (len(tracks), len(files)))
+            print(T.hint("Say which files, in order:  tags from cue %s 1-%d" % (os.path.basename(cue), len(tracks))))
+            return
+        items = []
+        for p in files:
+            t = by[p]
+            c = dict((k, got[k]) for k in ("album", "albumartist", "year", "genre") if got.get(k))
+            c.update((k, t[k]) for k in ("track", "title", "artist") if t.get(k))
+            if "artist" not in c and got.get("albumartist"):
+                c["artist"] = got["albumartist"]
+            c["tracktotal"] = str(len(tracks))
+            items.append((p, c, None))
+        self._tag_apply(items)
+
+    def _tags_rename(self, text):
+        m = re.search(r'"([^"]*%[^"]*)"', text)
+        if not m:
+            print(T.hint('Use:  tags rename "%n %t" [#s]    fields: %n track  %d disc  %t title  %a artist  %A album artist'
+                         '  %b album  %y year  %s show  %S season  %e episode'))
+            return
+        pat, sel = m.group(1), (text[:m.start()] + text[m.end():]).strip()
+        dry = sel.lower().split()[-1:] in (["dry"], ["preview"])
+        if dry:
+            sel = sel.rsplit(None, 1)[0] if " " in sel else ""
+        for k in re.findall(r"%(.)", pat):
+            if k not in NAME_FIELDS:
+                raise TagError("%%%s is not a field" % k)
+        if re.search(r"[\\/]", pat):
+            raise TagError("a new name can't hold \\ or / - shelve sorts files into folders")
+        files = self._lib_default(sel, LIB_AUDIO_EXT | LIB_VIDEO_EXT, "tags rename")
+        if files is None:
+            return
+        names, rows = {}, []
+        for p in files:
+            f = tag_info(p).fields
+            miss = [NAME_FIELDS[k] for k in re.findall(r"%(.)", pat) if not f.get(NAME_FIELDS[k])]
+
+            def field(g, f=f):
+                k = NAME_FIELDS[g.group(1)]
+                v = f.get(k, "")
+                return v.zfill(2) if k in ("track", "season", "episode") else v[:4] if k == "year" else v
+            new = lib_name(re.sub(r"%(.)", field, pat), 200) + os.path.splitext(p)[1]
+            names[os.path.normcase(p)] = (new, [], "no %s tag" % LIB_FIELDS[miss[0]].lower() if miss else None)
+            st = os.stat(lp(p))
+            rows.append(("file", st.st_size, st.st_mtime, p))
+        self._rename_many(rows, [], dry, False, names)
+
+    def _tags_save(self, text):
+        sel, rest = self._lib_split(text)
+        if not sel and rest and not rest.lower().endswith(".csv"):
+            print("%s is not there. Use:  tags save <#s|here> [file.csv]" % rest)
+            return
+        files = self._lib_default(sel, LIB_AUDIO_EXT | LIB_VIDEO_EXT, "tags save")
+        if files is None:
+            return
+        infos = self._lib_read(files)
+        if infos is None:
+            return
+        if rest:
+            out = self._abs_path(rest)
+            out = out if out.lower().endswith(".csv") else out + ".csv"
+        else:
+            out = os.path.join(reports_dir(), "dsize-tags-%s.csv" % time.strftime("%Y%m%d-%H%M"))
+        if not os.path.isdir(lp(os.path.dirname(out))):
+            print("%s is not there." % os.path.dirname(out))
+            return
+        out = unique_path(os.path.dirname(out), os.path.basename(out))
+        with open(lp(out), "x", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            w.writerow(["file"] + list(LIB_FIELDS) + ["folder"])
+            for i in infos:
+                w.writerow([os.path.basename(i.path)] + [i.fields.get(k, "") for k in LIB_FIELDS] + [
+                    os.path.dirname(i.path)])
+        hist_add("make", "", out, "file", os.path.getsize(lp(out)), mt=hist_mtime(out))
+        print("%s %d file%s listed in %s" % (T.mark("done"), len(infos), "" if len(infos) == 1 else "s", out))
+        print(T.hint('Fill it in (Excel, or paste what you copied), save it as CSV, then:  tags load "%s"' % out))
+        print(T.c("meta", "  Empty cells change nothing; a single - in a cell takes that tag off."))
+
+    def _tags_load(self, text):
+        m = re.match(r'^\s*("[^"]+"|.*?\.(?:csv|tsv|txt))(?:\s+(.*))?$', text, re.I)
+        if not m:
+            print(T.hint("Use:  tags load list.csv [#s]"))
+            return
+        fn = self._abs_path(m.group(1))
+        try:
+            with open(lp(fn), "rb") as f:
+                b = f.read(64 << 20)
+        except OSError as ex:
+            print("Can't read %s: %s" % (fn, ex.strerror or ex))
+            return
+        try:
+            txt = b.decode("utf-16" if b[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+        except UnicodeDecodeError:
+            txt = b.decode("cp1252", "replace")
+        first = txt.split("\n", 1)[0]
+        delim = max(",;\t", key=first.count)
+        rows = [r for r in csv.reader(io.StringIO(txt, newline=""), delimiter=delim) if any(c.strip() for c in r)]
+        if len(rows) < 2:
+            print("%s has no rows under its heading line." % fn)
+            return
+        cols, unknown = [], []
+        for h in rows[0]:
+            k = re.sub(r"[\s_]+", "", h.strip().lower())
+            k = {"filename": "file", "path": "file", "directory": "folder", "tracktitle": "title"}.get(k, k)
+            k = LIB_ALIASES.get(k, k)
+            cols.append(k if k in LIB_FIELDS or k in ("file", "folder") else None)
+            if cols[-1] is None and h.strip():
+                unknown.append(h.strip())
+        if "file" not in cols:
+            print('%s needs a column called "file" with the file names (tags save writes one).' % fn)
+            return
+        sel = (m.group(2) or "").strip()
+        base = self._lib_files(sel, LIB_AUDIO_EXT | LIB_VIDEO_EXT, "tags load") if sel else None
+        if sel and base is None:
+            return
+        by = {}
+        for p in base if base is not None else self._lib_walk(self.cur.path(), LIB_AUDIO_EXT | LIB_VIDEO_EXT):
+            by.setdefault(os.path.basename(p).lower(), []).append(p)
+        items, bad, seen = [], [], set()
+        for r in rows[1:]:
+            d = dict((c, v.strip()) for c, v in zip(cols, r) if c and v.strip())
+            name = d.pop("file", "")
+            folder = d.pop("folder", "")
+            if not name:
+                continue
+            full = name if os.path.isabs(name) else os.path.join(folder, name) if folder else ""
+            hits = by.get(os.path.basename(name.replace("\\", "/")).lower(), [])
+            if full and any(same_path(full, h) for h in hits):
+                p = next(h for h in hits if same_path(full, h))
+            elif full and base is None and os.path.isfile(lp(full)):
+                p = os.path.abspath(full)
+            elif len(hits) == 1:
+                p = hits[0]
+            else:
+                bad.append((name, "not found here" if not hits else "%d files have this name" % len(hits)))
+                continue
+            if os.path.normcase(p) in seen:
+                bad.append((name, "is in the list twice"))
+                continue
+            seen.add(os.path.normcase(p))
+            c = {}
+            try:
+                for k, v in d.items():
+                    t = re.match(r"^(\d+)\s*/\s*(\d+)$", v) if k in ("track", "disc") else None
+                    if t:
+                        c[k], c[k + "total"] = t.group(1), t.group(2)
+                    else:
+                        c[k] = "" if v == "-" else tag_value(k, re.sub(r"\.0$", "", v) if k in LIB_NUMBERS or k == "year"
+                                                             else v)
+            except TagError as ex:
+                bad.append((name, str(ex)))
+                continue
+            items.append((p, c, None))
+        if unknown:
+            print(T.c("meta", "Columns left out (not tags dsize knows): %s" % ", ".join(unknown)))
+        self._tag_apply(items, bad)
+
+    # --- showing and writing changes ---
+    def _tag_apply(self, items, bad=()):
+        """items: [(path, {field: new value}, None | False | (mime, bytes, words))]. Shows old and new, asks TAG n, writes."""
+        bad, plan, same, linked = list(bad), [], 0, 0
+        job = Job("comparing", total=len(items)).start() if len(items) > 20 else None
+        mkv = None
+        try:
+            for i, (p, want, pic) in enumerate(items, 1):
+                if job:
+                    job.set(i, os.path.basename(p))
+                info = tag_info(p)
+                why, change = info.why, {}
+                try:
+                    want = dict((k, tag_value(k, v)) for k, v in want.items())
+                except TagError as ex:
+                    why = why or str(ex)
+                change = dict((k, v) for k, v in want.items() if _clean(info.fields.get(k, "")) != _clean(v))
+                if pic is False and not info.pics:
+                    pic = None
+                elif pic and info.pics and info.pics[0]["sha"] == hashlib.sha1(pic[1]).hexdigest():
+                    pic = None
+                if not why and not change and pic is None:
+                    same += 1
+                    continue
+                cant = [k for k in change if k not in LIB_CAN.get(info.fmt, ())]
+                if why is None and cant:
+                    why = "%s files have no %s tag" % (info.label, ", ".join(LIB_FIELDS[k].lower() for k in cant))
+                if why is None:
+                    why = protected_reason(p) and "protected (%s)" % protected_reason(p)
+                if why is None and is_link(p):
+                    why = "a link - change the original"
+                if why is None:
+                    st = os.lstat(lp(p))
+                    if is_read_only(st):
+                        why = "read-only (tweak <#> readonly off  first)"
+                    elif getattr(st, "st_file_attributes", 0) & CLOUD_ATTRS:
+                        why = "online-only in the cloud - download it first"
+                if why is None and info.fmt == "mkv":
+                    mkv = mkv or app_ready("mkvtoolnix")
+                    if not mkv:
+                        why = "MKV needs the free MKVToolNix:  apps get mkvtoolnix"
+                if why:
+                    bad.append((p, why))
+                    continue
+                if info.fmt != "mkv" and st.st_nlink > 1:
+                    linked += 1
+                plan.append((p, info, change, pic))
+        except KeyboardInterrupt:
+            print("(stopped - nothing was changed)")
+            return
+        finally:
+            if job:
+                job.close()
+        self._tag_preview(plan)
+        if bad:
+            print("%sLeft out (%d):%s" % (C["y"], len(bad), C["x"]))
+            for p, why in bad[:self._cap(50)]:
+                print("       %s  %s- %s%s" % (p, C["d"], why, C["x"]))
+            if len(bad) > 50:
+                print(T.c("meta", "       ... and %d more" % (len(bad) - 50)))
+        if same:
+            print(T.c("meta", "%d already ha%s these values." % (same, "s" if same == 1 else "ve")))
+        if not plan:
+            print("Nothing to change.")
+            return
+        need = max(x[1].size for x in plan if x[1].fmt != "mkv") if any(x[1].fmt != "mkv" for x in plan) else 0
+        free = free_space(os.path.dirname(plan[0][0]))
+        if need and free is not None and need * 1.05 + (16 << 20) > free:
+            print("%s Not enough free space: dsize writes a checked copy first and needs %s, %s is free." % (
+                T.mark("warn"), hs(need), hs(free)))
+            return
+        if any(cloud_service(x[0]) for x in plan):
+            print("  %s" % T.c("meta", "Some are in a cloud-synced folder: they will be uploaded again."))
+        if linked:
+            print(T.c("warn", "  %d of them %s one file under several names (hard links). The other names keep the old tags,"
+                              " and the space is used twice from then on." % (linked, "is" if linked == 1 else "are")))
+        if any(x[1].fmt != "mkv" for x in plan):
+            print(T.c("meta", "  Each file is written as a new copy, read back and checked; then it takes the old one's"
+                              " place."))
+        if any(x[1].fmt == "mkv" for x in plan):
+            print(T.c("meta", "  MKV files are changed in place by MKVToolNix and read again afterwards."))
+        phrase = "TAG %d" % len(plan)
+        try:
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip() != phrase:
+            print("Cancelled - nothing was changed.")
+            return
+        if not self._safepoint_before([("file", x[1].size, None, x[0]) for x in plan]):
+            return
+        done, failed, stopped = 0, 0, False
+        job = Carry("tagging", len(plan), sum(x[1].size for x in plan))
+        job.start()
+        try:
+            for i, (p, info, change, pic) in enumerate(plan, 1):
+                job.item(i, os.path.basename(p))
+                keep = self._lib_before(p)
+                try:
+                    res = tag_write(p, change, pic and pic[:2], job.add_bytes, mkv)
+                except (TagError, OSError) as ex:
+                    failed += 1
+                    log_action("tags", info.size, p, "FAILED: %s" % ex)
+                    job.say("  %s  %s - %s%s" % (T.c("error", "FAILED"), p, ex, busy_note(ex, p)))
+                    continue
+                done += 1
+                old = dict((k, info.fields.get(k, "")[:200]) for k in change)
+                new = dict((k, v[:200]) for k, v in change.items())
+                if pic is not None:
+                    old["cover"] = cover_words(info.pics[0]) if info.pics else ""
+                    new["cover"] = pic[2] if pic else ""
+                log_action("tags", info.size, p, "%s" % "; ".join("%s: %s -> %s" % (k, old[k], new[k]) for k in new))
+                hist_add("tags", p, "", "file", info.size, old=old, new=new, undo=res["undo"])
+                self._lib_after(p, info.size, res, keep)
+        except KeyboardInterrupt:
+            stopped = True
+        finally:
+            job.close()
+        if stopped:
+            print("  Stopped with Ctrl+C: the file being written is as it was; the ones before it are done.")
+        print("%s %d of %d changed.%s" % (T.mark("done" if not failed and not stopped else "warn"), done, len(plan),
+                                          T.c("meta", "   undo puts the old tags and covers back.") if done else ""))
+        self._lib_flush()
+
+    def _tag_preview(self, plan):
+        """What changes, said once when it is the same for every file."""
+        if not plan:
+            return
+
+        def say(v):
+            v = _clean(v)
+            return T.c("meta", "(empty)") if not v else v if len(v) <= 90 else v[:87] + "..."
+
+        def pic_say(info, pic):
+            return cover_words(info.pics[0]) if info.pics else "none", pic[2] if pic else "none"
+        print("%sTags of %d file%s%s" % (C["b"], len(plan), "" if len(plan) == 1 else "s", C["x"]))
+        common, arrow = [], T.g("arrow")
+        for k in list(LIB_FIELDS) + ["cover"]:
+            moves = set((pic_say(i, pic) if pic is not None else None) if k == "cover" else
+                        ((i.fields.get(k, ""), c[k]) if k in c else None) for p, i, c, pic in plan)
+            if len(moves) == 1 and None not in moves and len(plan) > 1:
+                common.append(k)
+                a, b = next(iter(moves))
+                print("  all: %s  %s %s %s" % (LIB_FIELDS.get(k, "Cover").lower(), say(a), arrow, say(b)))
+        cap = self._cap(200)
+        for n, (p, i, c, pic) in enumerate(plan, 1):
+            own = [(LIB_FIELDS[k].lower(), i.fields.get(k, ""), c[k]) for k in LIB_FIELDS if k in c and k not in common]
+            if pic is not None and "cover" not in common:
+                own.append(("cover",) + pic_say(i, pic))
+            if n > cap:
+                print(T.c("meta", "  ... and %d more files" % (len(plan) - cap)))
+                break
+            print("  %s  %s" % (T.num(n), os.path.basename(p)))
+            for k, a, b in own:
+                print("         %s  %s %s %s" % (k, say(a), arrow, say(b)))
+
+    @staticmethod
+    def _lib_before(p):
+        """What dsize itself knows about a file by its size and date, read before the file changes."""
+        return {"verdict": verdict_get(p), "rated": review_store().get(p)}
+
+    def _lib_after(self, p, old_size, res, keep):
+        """The file got new tags: lists, scan, mem, ratings and spectrum verdicts keep recognising it."""
+        try:
+            st = os.stat(lp(p))
+        except OSError:
+            return
+        k, size, mt = os.path.normcase(p), st.st_size, round(st.st_mtime, 3)
+        desc, rows = self.last_rows
+        if rows:
+            self.last_rows = (desc, [(t, size, mt, q) if os.path.normcase(q) == k else (t, sz, m, q)
+                                     for t, sz, m, q in rows])
+        for attr in ("big", "media", "docs"):
+            lst = getattr(self.sc, attr, None)
+            if lst:
+                setattr(self.sc, attr, [(size, mt) + tuple(b[2:]) if os.path.normcase(b[2]) == k else b for b in lst])
+        node = find_node(self.top_node, os.path.dirname(p)) if inside(p, self.top_node.path()) else None
+        if node is not None:
+            node.own += size - old_size
+            self.sc.scanned_bytes += size - old_size
+        while node is not None:
+            node.size += size - old_size
+            node.newest = max(node.newest or 0, mt)
+            node = node.parent
+        items = self._mem_load()
+        hit = [it for it in items if os.path.normcase(it["path"]) == k]
+        for it in hit:
+            it["size"], it["mtime"] = size, mt
+            if it.get("sha256"):
+                it["sha256"] = res.get("sha") or full_hash(p)
+        if hit:
+            self._mem_save(items)
+        if keep.get("rated"):
+            keep["rated"].update(size=size, mtime=int(mt), fp=file_fingerprint(p))
+            self._lib_rated = True
+        if keep.get("verdict"):
+            verdict_set(p, keep["verdict"]["v"], keep["verdict"].get("auto"))
+
+    def _lib_flush(self):
+        """After a batch: save what _lib_after changed."""
+        if getattr(self, "_lib_rated", False):
+            review_store().save()
+            self._lib_rated = False
+        self.gen += 1
+        if self.cache_file:
+            save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
+
+    # --- cover ---
+    def _cover(self, arg):
+        words = arg.split(None, 1)
+        w = words[0].lower() if words else ""
+        rest = words[1].strip() if len(words) > 1 else ""
+        if not words or w in ("help", "?"):
+            return self._labs_help("cover")
+        both = LIB_AUDIO_EXT | LIB_VIDEO_EXT
+        try:
+            if w == "set":
+                return self._cover_set(rest)
+            if w in ("images", "image", "pictures", "scan", "find"):
+                return self._cover_images(rest)
+            if w in ("mem", "memory"):
+                return self._cover_mem(rest)
+            if re.match(r"^[pm]\d{1,4}$", w) and not rest:
+                return self._cover_view([(w.upper(),) + self._cover_source(w, view=True)])
+        except TagError as ex:
+            print("%s%s." % (str(ex)[:1].upper(), str(ex)[1:]))
+            return
+        if w in ("remove", "delete", "off"):
+            files = self._lib_files(rest, both, "cover remove") if rest else None
+            if not rest:
+                print(T.hint("Say which:  cover remove 3 | cover remove album 3"))
+            if files:
+                self._tag_apply([(p, {}, False) for p in files])
+            return
+        if w == "check":
+            return self._cover_check(rest)
+        if w == "save":
+            return self._cover_save(rest)
+        files = self._lib_files(rest if w == "show" else arg, both, "cover")
+        if files is None:
+            return
+        if len(files) > 60:
+            print("That is %d files - pick up to 60, or use  cover check." % len(files))
+            return
+        cells = []
+        for p in files:
+            info = tag_info(p, keep=True)
+            print("  %s  %s" % (os.path.basename(p), "; ".join(cover_words(x) for x in info.pics) or T.c("warn", "no cover")))
+            for i, x in enumerate(info.pics):
+                if x["mime"] not in ("image/jpeg", "image/png", "image/gif", "image/bmp", "image/webp"):
+                    continue
+                words_ = "%s: %s" % (os.path.basename(p), cover_words(x))
+                cells.append("<figure><img alt=\"%s\" src=\"data:%s;base64,%s\"><figcaption>%s%s<br><span class=\"meta\">%s"
+                             "%s</span></figcaption></figure>" % (
+                                 _esc(words_), x["mime"], base64.b64encode(x["data"]).decode(), _esc(os.path.basename(p)),
+                                 "" if i == 0 else " (other picture)", _esc(cover_words(x)),
+                                 ", progressive JPEG" if x["prog"] else ""))
+        if not cells:
+            return
+        self._cover_page(cells, os.path.dirname(files[0]))
+
+    @staticmethod
+    def _cover_page(cells, sub, note=""):
+        page = html_page("dsize cover", "Covers", _esc(sub), "%s<div class=\"covers\">%s</div>" % (note, "".join(cells)),
+                         extra_css=".covers{display:flex;flex-wrap:wrap;gap:18px}figure{margin:0;max-width:420px}"
+                                   "figure img{max-width:100%;border:1px solid var(--line);border-radius:6px}"
+                                   "figcaption{padding:6px 2px;word-break:break-word}")
+        out = write_report(page, "dsize-cover-%s" % time.strftime("%Y%m%d-%H%M%S"))
+        why = open_report(out)
+        print("Cover page: %s%s" % (out, "" if not why else "  (%s)" % why))
+
+    # --- 2.2.1: any picture here and below, and the cover memory ---
+    def _cover_images(self, rest):
+        """cover images [folder]: every picture from this folder down gets a code P01, P02 ... and shows on a page."""
+        folder = self.cur.path() if rest.lower() in ("", "here", ".") else self._abs_path(rest)
+        if not os.path.isdir(lp(folder)):
+            print("%s is not a folder." % folder)
+            return
+        job = Job("looking for pictures").start()
+        found = []
+        try:
+            for p in self._lib_walk(folder, WEB_IMAGE_EXT - {".ico"}):
+                job.set(len(found), os.path.basename(p))
+                try:
+                    with open(lp(p), "rb") as f:
+                        d = picture_info(f.read(1 << 20))     # enough to get past camera data in front of the size
+                    d["bytes"] = os.path.getsize(lp(p))
+                except OSError:
+                    continue
+                found.append((p, d))
+        except KeyboardInterrupt:
+            print("(stopped - showing what was found)")
+        finally:
+            job.close()
+        if not found:
+            print("No pictures (JPEG, PNG, WebP, GIF, BMP, AVIF) in %s and below." % folder)
+            return
+        self._lib_pics = [p for p, _ in found]
+        print("%s%d picture%s in %s and below%s" % (C["b"], len(found), "" if len(found) == 1 else "s", folder, C["x"]))
+        cells, cap, last = [], self._cap(200), None
+        for n, (p, d) in enumerate(found, 1):
+            code = "P%02d" % n
+            usable = d["mime"] in ("image/jpeg", "image/png") and d["w"]
+            words = cover_words(d) if d["mime"] else hs(d["bytes"])
+            why = "" if usable else "can't be a cover: save it as JPEG first (Paint can)"
+            if n <= cap:
+                sub = os.path.dirname(p)
+                if sub != last:
+                    last = sub
+                    print("  %s" % T.c("meta", sub))
+                print("  %s  %-28s %s%s" % (T.c("group", code), words, os.path.basename(p), T.c("warn", "  " + why) if why else ""))
+            if n <= 300:
+                cells.append('<figure><img loading="lazy" alt="%s" src="%s"><figcaption><b>%s</b> %s<br><span class="meta">%s%s'
+                             '</span></figcaption></figure>' % (
+                                 _esc("%s: %s" % (code, os.path.basename(p))), _esc(pathlib.Path(p).as_uri()), code,
+                                 _esc(os.path.relpath(p, folder)), _esc(words), _esc("; " + why if why else "")))
+        if len(found) > cap:
+            print(T.c("meta", "  ... and %d more; their codes work too" % (len(found) - cap)))
+        self._cover_page(cells, folder, "<p>In dsize, use the code of a picture:  cover set A01 P01</p>")
+        code = next(iter(self._lib_codes)) if self._lib_codes else "A01"
+        print(T.hint("Next: cover set %s P01 (picture P01 on album %s; tags lists the albums) | cover P01 (view it) |"
+                     " cover mem add P01 \"comment\"" % (code, code)))
+        print(T.c("meta", "  The numbered list you had before still works: cover set 1-3 P01."))
+
+    def _cover_source(self, word, view=False):
+        """'P03', 'M01' or a picture file -> (mime, bytes, words, where it is from). Raises TagError."""
+        w = word.strip().strip('"')
+        m = re.match(r"^([pm])(\d{1,4})$", w, re.I)
+        if m and m.group(1).lower() == "p":
+            n = int(m.group(2))
+            if not 1 <= n <= len(self._lib_pics):
+                raise TagError("there is no picture P%02d - cover images  lists the pictures here and below" % n)
+            w = self._lib_pics[n - 1]
+            if view:                                # to look at, any picture will do
+                try:
+                    with open(lp(w), "rb") as f:
+                        data = f.read(64 << 20)
+                except OSError as ex:
+                    raise TagError("can't read %s: %s" % (w, ex.strerror or ex))
+                d = _pic(3, data)
+                return d["mime"] or "image/avif", data, cover_words(d), w
+        elif m:
+            it = next((x for x in cover_mem_load()["items"] if x["id"] == "M%02d" % int(m.group(2))), None)
+            if it is None:
+                raise TagError("there is no cover %s in memory - cover mem  lists them" % w.upper())
+            return self._cover_load(os.path.join(cover_mem_dir(), it["file"])) + (
+                "%s%s" % (it["id"], " (%s)" % it["note"] if it.get("note") else ""),)
+        else:
+            w = self._abs_path(w)
+        return self._cover_load(w) + (w,)
+
+    def _cover_items(self, files, changes, word):
+        """(items, bad) for _tag_apply: this picture (or auto: the one next to each file) plus other tag changes."""
+        items, bad, cache = [], [], {}
+        for p in files:
+            src = self._cover_beside(p) if word.lower() == "auto" else word
+            if src is None:
+                bad.append((p, "no cover.jpg, folder.jpg or poster next to it (cover images  finds others)"))
+                continue
+            if src not in cache:
+                cache[src] = self._cover_source('"%s"' % src)
+            items.append((p, changes, cache[src][:3]))
+        for mime, data, words, where in cache.values():
+            print("  %s  %s" % (where, words))
+            for w in self._cover_worries([_pic(3, data)]):
+                print("  %s %s" % (T.mark("warn"), w))
+        return items, bad
+
+    def _cover_view(self, covers):
+        """covers: [(code, mime, data, words, where)] on a page."""
+        cells = []
+        for code, mime, data, words, where in covers:
+            print("  %s  %s  %s" % (T.c("group", code), words, where))
+            cells.append('<figure><img alt="%s" src="data:%s;base64,%s"><figcaption><b>%s</b> %s<br><span class="meta">%s</span>'
+                         '</figcaption></figure>' % (_esc("%s: %s" % (code, where)), mime, base64.b64encode(data).decode(),
+                                                     code, _esc(where), _esc(words)))
+        self._cover_page(cells, "")
+
+    def _cover_mem(self, rest):
+        """cover mem [words] | add <P01|A01|#|file> [comment] | note M01 <comment> | show [M01] | remove M01"""
+        store = cover_mem_load()
+        toks = re.findall(r'"[^"]*"|\S+', rest)
+        w = toks[0].lower() if toks else ""
+        tail = rest.split(None, 1)[1].strip() if len(toks) > 1 else ""
+        if w in ("add", "keep", "save"):
+            m = re.match(r'^("[^"]+"|\S+)\s*(.*)$', tail)
+            if not m:
+                print(T.hint('Use:  cover mem add <P01|A01|3|"picture file"> "comment"'))
+                return
+            auto = ""
+            what, note = m.group(1), re.sub(r"\s+", " ", m.group(2).strip().strip('"'))[:200]
+            if self._is_code(what) or what.isdigit():                       # the cover inside that album or file
+                files = self._lib_files(what, LIB_AUDIO_EXT | LIB_VIDEO_EXT, "cover mem add")
+                if files is None:
+                    return
+                info = next((i for i in (tag_info(p, keep=True) for p in files) if i.pics), None)
+                if info is None:
+                    print("There is no cover in %s." % what.upper())
+                    return
+                x = info.pics[0]
+                if x["mime"] not in ("image/jpeg", "image/png"):
+                    raise TagError("that cover is not a JPEG or PNG picture")
+                mime, data, words = x["mime"], x["data"], cover_words(x)
+                auto = " - ".join(v for v in (info.fields.get("albumartist") or info.fields.get("artist"),
+                                                      info.fields.get("album") or info.fields.get("title")) if v)[:200]
+            else:
+                mime, data, words, _ = self._cover_source(what)
+            sha = hashlib.sha1(data).hexdigest()
+            old = next((x for x in store["items"] if x["sha"] == sha), None)
+            if old:
+                old["note"] = note or old["note"] or auto
+                cover_mem_save(store)
+                print("%s is this picture already.%s" % (old["id"], "  Comment: %s" % old["note"] if old["note"] else ""))
+                return
+            note = note or auto
+            it = {"id": "M%02d" % store["next"], "sha": sha, "note": note, "words": words, "added": time.strftime("%Y-%m-%d"),
+                  "file": sha + (".png" if mime == "image/png" else ".jpg")}
+            with open(os.path.join(cover_mem_dir(), it["file"]), "wb") as f:
+                f.write(data)
+            store["next"] += 1
+            store["items"].append(it)
+            cover_mem_save(store)
+            print("%s %s  %s%s" % (T.mark("done"), T.c("group", it["id"]), words, "  " + note if note else ""))
+            print(T.hint("Use it any time:  cover set A01 %s | tags set A01 year=1959 cover=%s | cover mem note %s <comment>" % (
+                (it["id"],) * 3)))
+            return
+        if w in ("note", "comment", "remove", "delete", "forget"):
+            m = re.match(r"^(m\d{1,4})\s*(.*)$", tail, re.I)
+            it = next((x for x in store["items"] if m and x["id"] == "M%02d" % int(m.group(1)[1:])), None)
+            if it is None:
+                print(T.hint("Say which one:  cover mem %s M01   (cover mem  lists them)" % w))
+                return
+            if w in ("note", "comment"):
+                it["note"] = re.sub(r"\s+", " ", m.group(2).strip().strip('"'))[:200]
+                cover_mem_save(store)
+                print("%s %s  %s" % (T.mark("done"), it["id"], it["note"] or "(no comment)"))
+                return
+            if input("Forget %s%s? Covers already in files stay. [y/N] " % (
+                    it["id"], " (%s)" % it["note"] if it["note"] else "")).strip().lower() not in ("y", "yes"):
+                print("Nothing was changed.")
+                return
+            store["items"].remove(it)
+            cover_mem_save(store)
+            try:
+                os.remove(os.path.join(cover_mem_dir(), it["file"]))
+            except OSError:
+                pass
+            print("%s %s forgotten." % (T.mark("done"), it["id"]))
+            return
+        show = w in ("show", "view")
+        want = self._fold(tail if show else "" if w == "list" else rest)
+        items = [x for x in store["items"] if all(k in self._fold("%s %s" % (x["id"], x["note"])) for k in want.split())]
+        if not items:
+            print("No cover in memory fits  %s." % want if store["items"] else "No covers in memory yet.")
+            print(T.hint('Keep one:  cover mem add P01 "comment" (from cover images) | cover mem add A01 (the cover of an album)'))
+            return
+        if show:
+            return self._cover_view([(x["id"],) + self._cover_source(x["id"]) for x in items[:60]])
+        print("%s%d cover%s in memory%s" % (C["b"], len(items), "" if len(items) == 1 else "s", C["x"]))
+        for x in items:
+            print("  %s  %-28s %s  %s" % (T.c("group", x["id"]), x["words"], T.c("date", x["added"]), x["note"] or
+                                          T.c("meta", "(no comment)")))
+        print(T.hint("Next: cover set A01 %s | cover mem show (see them) | cover mem note %s <comment> | cover mem remove %s" % (
+            (items[0]["id"],) * 3)))
+
+    @staticmethod
+    def _cover_load(p):
+        """A picture file ready to put in tags -> (mime, bytes, words). Raises TagError."""
+        try:
+            if os.path.getsize(lp(p)) > 15 << 20:
+                raise TagError("%s is over 15 MB - too big for a cover" % p)
+            with open(lp(p), "rb") as f:
+                data = f.read()
+        except OSError as ex:
+            raise TagError("can't read %s: %s" % (p, ex.strerror or ex))
+        d = _pic(3, data)
+        if d["mime"] not in ("image/jpeg", "image/png") or not d["w"]:
+            raise TagError("%s is not a JPEG or PNG picture, the two kinds players understand%s" % (
+                p, " (it is %s: open it in Paint and save it as JPEG)" % d["mime"].split("/")[1].upper() if d["mime"] else ""))
+        return d["mime"], data, cover_words(d)
+
+    @staticmethod
+    def _cover_beside(p):
+        """The cover picture lying next to a song or film, or None."""
+        d, stem = os.path.dirname(p), os.path.splitext(os.path.basename(p))[0]
+        film = os.path.splitext(p)[1].lower() in LIB_VIDEO_EXT
+        names = list(COVER_NAMES)
+        if film:                               # poster.jpg can only mean this film when it is alone in its folder
+            alone = len(LibraryMixin._lib_walk(d, LIB_VIDEO_EXT, deep=False)) == 1
+            names = [stem + "-poster", stem] + (list(POSTER_NAMES) if alone else [])
+        home, disc = album_home(p)
+        for folder in [d] + ([home] if disc and not film else []):
+            try:
+                have = dict((n.lower(), n) for n in os.listdir(lp(folder)))
+            except OSError:
+                continue
+            for n in names:
+                for ext in (".jpg", ".jpeg", ".png"):
+                    if n.lower() + ext in have:
+                        return os.path.join(folder, have[n.lower() + ext])
+        return None
+
+    def _cover_set(self, text):
+        sel, rest = self._lib_split(text)
+        if not sel or not rest:
+            print(T.hint("Use:  cover set <A01|#s|here> <picture>   picture = a file | P03 (from cover images) | M01 (from cover"
+                         " mem) | auto (the cover.jpg or folder.jpg next to the songs)"))
+            return
+        files = self._lib_files(sel, LIB_AUDIO_EXT | LIB_VIDEO_EXT, "cover set")
+        if files is None:
+            return
+        items, bad = self._cover_items(files, {}, rest.strip('"'))
+        self._tag_apply(items, bad)
+
+    @staticmethod
+    def _cover_worries(pics):
+        out = []
+        if any(max(p["w"], p["h"]) > COVER_BIG_SIDE or p["bytes"] > COVER_BIG_BYTES for p in pics):
+            out.append("very large (over %d pixels or 1 MB): some portable players can't show it" % COVER_BIG_SIDE)
+        if any(p["prog"] for p in pics):
+            out.append("progressive JPEG: many portable players can't show it")
+        if any(p["mime"] not in ("image/jpeg", "image/png") for p in pics):
+            out.append("not JPEG or PNG: many players can't show it")
+        return out
+
+    def _cover_check(self, rest):
+        toks = rest.split()
+        film = bool(toks) and toks[-1].lower() in ("movies", "films", "videos")
+        sel = " ".join(toks[:-1] if film else toks)
+        files = self._lib_files(sel, LIB_VIDEO_EXT if film else LIB_AUDIO_EXT, "cover check")
+        infos = self._lib_read(files, "checking covers") if files else None
+        if infos is None:
+            return
+        groups = collections.OrderedDict()
+        codes = self._album_codes(infos)               # 2.2.1: the same codes as in  tags
+        for i in infos:
+            k = i.path if film else self._album_key(i)
+            groups.setdefault(k, []).append(i)
+        rows, members, lines = [], [], []
+        for k, g in groups.items():
+            say = []
+            none = [i for i in g if not i.pics]
+            pics = [i.pics[0] for i in g if i.pics]
+            if len(none) == len(g):
+                say.append("no poster" if film else "no cover")
+            elif none:
+                say.append("%d of %d songs have no cover" % (len(none), len(g)))
+            if len(set(p["sha"] for p in pics)) > 1:
+                say.append("mixed: %d different covers" % len(set(p["sha"] for p in pics)))
+            say += self._cover_worries(pics)
+            if not say:
+                continue
+            f = g[0].fields
+            folder = g[0].path if film else album_home(g[0].path)[0]
+            if any(not i.why for i in none) and self._cover_beside(g[0].path):
+                say.append("a picture is next to it: cover set %s auto" % (len(rows) + 1 if film else codes[k]))
+            lines.append(("" if film else codes[k], f.get("title" if film else "album") or "(no %s)" % ("title" if film else "album"),
+                          "" if film else _most([i.fields.get("albumartist") or i.fields.get("artist") for i in g]), say, folder))
+            size = sum(i.size for i in g)
+            rows.append(("file" if film else "folder", size, hist_mtime(folder), folder))
+            members.append([i.path for i in g])
+        what = "film" if film else "album"
+        if not rows:
+            print("%s %d %s%s checked: every one has a cover that players can show." % (
+                T.mark("done"), len(groups), what, "" if len(groups) == 1 else "s"))
+            return
+        print("%s%d of %d %ss need a look%s" % (C["b"], len(rows), len(groups), what, C["x"]))
+        for n, (code, name, artist, say, folder) in enumerate(lines[:self._cap(200)], 1):
+            print("%s  %s%s%s  %s" % (self._rn(n, folder, 4), T.c("group", code) + "  " if code else "", artist + " - " if artist else "", name, T.c("meta", folder)))
+            for s in say:
+                print("         %s" % T.c("warn", s.replace("  ", " ")))
+        if len(lines) > 200:
+            print(T.c("meta", "  ... and %d more (more | all)" % (len(lines) - 200)))
+        desc = "cover check %s" % (sel or self.cur.path())
+        self.remember(desc, rows)
+        self._lib_groups = (desc, members)
+        print(T.hint("Next: cover set 2 poster.jpg | cover set 2 auto | cover 2" if film else
+                     "Next: cover images (every picture here and below) | cover set %s P01 | cover set %s auto | cover %s"
+                     % ((lines[0][0],) * 3)))
+
+    def _cover_save(self, text):
+        m = re.search(r'\s+as\s+("[^"]+"|\S+)\s*$', text, re.I)
+        name = m.group(1).strip('"') if m else ""
+        sel = text[:m.start()].strip() if m else text.strip()
+        if not sel or name and (name_problem(name) or os.path.basename(name) != name):
+            print(T.hint("Use:  cover save <#s|album 3>   (folder.jpg next to the songs)   or   cover save 3 as cover.jpg"))
+            return
+        files = self._lib_files(sel, LIB_AUDIO_EXT | LIB_VIDEO_EXT, "cover save")
+        if files is None:
+            return
+        done = set()
+        for p in files:
+            film = os.path.splitext(p)[1].lower() in LIB_VIDEO_EXT
+            d = os.path.dirname(p)
+            if not film and os.path.normcase(d) in done:
+                continue
+            info = tag_info(p, keep=True)
+            if not info.pics:
+                print("  %s has no cover." % os.path.basename(p))
+                continue
+            x = info.pics[0]
+            ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/bmp": ".bmp",
+                   "image/webp": ".webp"}.get(x["mime"])
+            if not ext:
+                print("  %s: the cover is of a kind dsize doesn't know." % os.path.basename(p))
+                continue
+            stem = os.path.splitext(name)[0] if name else os.path.splitext(os.path.basename(p))[0] + "-poster" if film else \
+                "folder"
+            out = os.path.join(d, stem + ext)
+            done.add(os.path.normcase(d))
+            why = protected_reason(out)
+            if why:
+                print("  Refusing to write in %s (%s)." % (d, why))
+            elif os.path.lexists(lp(out)):
+                same = os.path.isfile(lp(out)) and full_hash(out) == hashlib.sha256(x["data"]).hexdigest()
+                print("  %s is there already%s" % (out, " (the same picture)." if same else
+                                                   " and is another picture; nothing is overwritten. Give a name:  cover"
+                                                   " save <#> as cover2.jpg"))
+            else:
+                try:
+                    with open(lp(out), "xb") as f:
+                        f.write(x["data"])
+                except OSError as ex:
+                    print("  %s Could not write %s: %s" % (T.mark("error"), out, ex.strerror or ex))
+                    continue
+                hist_add("make", "", out, "file", x["bytes"], mt=hist_mtime(out))
+                log_action("cover-save", x["bytes"], out, "from %s" % p)
+                self._tree_add("file", out)
+                print("  %s %s  (%s)" % (T.mark("done"), out, cover_words(x)))
+
+    # --- shelve ---
+    SHELVE_BY = {"music": ("album", "artist", "albumartist", "year"), "movies": ("title", "year", "genre")}
+
+    def _shelve(self, arg):
+        words = arg.split(None, 1)
+        w = words[0].lower() if words else ""
+        kind = "music" if w in ("music", "songs", "albums") else "movies" if w in ("movies", "films", "tv", "videos") else ""
+        text = words[1].strip() if len(words) > 1 else ""
+        if not kind or not text:
+            return self._labs_help("shelve")
+        by, copy, names = self.SHELVE_BY[kind][0], False, False
+        while True:
+            m = re.search(r"(?:^|\s+)(?:(copy)|(?:keep\s+)?(names)|by\s+(album\s?artist|\w+))$", text, re.I)
+            if not m or m.start() == 0:
+                break
+            if m.group(1):
+                copy = True
+            elif m.group(2):
+                names = True
+            else:
+                by = m.group(3).lower().replace(" ", "")
+                if by not in self.SHELVE_BY[kind]:
+                    print(T.hint("shelve %s sorts  by %s" % (kind, " | by ".join(self.SHELVE_BY[kind]))))
+                    return
+            text = text[:m.start()].strip()
+        hide = re.sub(r'"[^"]*"', lambda m: "x" * len(m.group(0)), text)
+        m = re.search(r"(?:^|\s)to\s", hide)
+        if m:
+            sel, dest = text[:m.start()].strip(), text[m.end():].strip()
+        else:
+            sel, dest = self._lib_split(text, paths=False)
+            if sel.lower() in ("here", ".") and not dest:
+                dest = "here"
+        if not dest:
+            print(T.hint("Say where to:  shelve %s D:\\%s   (from this folder and below)   or   shelve %s 1-20 D:\\%s" % (
+                kind, "Music" if kind == "music" else "Films", kind, "Music" if kind == "music" else "Films")))
+            return
+        dest = self._dest_path(dest)
+        why = self._dest_problem(dest)
+        if why:
+            print("Refusing: %s." % why)
+            return
+        exts = LIB_AUDIO_EXT if kind == "music" else LIB_VIDEO_EXT
+        files = self._lib_files(sel, exts, "shelve")
+        if files is None:
+            return
+        root = self.cur.path() if sel.lower() in ("", "here", ".") else None     # empty folders are looked for below it
+        if root is None and os.path.isdir(lp(self._abs_path(sel))):
+            root = os.path.dirname(self._abs_path(sel))
+        infos = self._lib_read(files)
+        if infos is None:
+            return
+        bad, ok = [], []
+        for i in infos:
+            sysr = system_reason(i.path, is_file=True)
+            if sysr:
+                bad.append((i.path, sysr))
+            else:
+                ok.append(i)
+        moves, more, notes = (self._shelve_music if kind == "music" else self._shelve_films)(ok, by, names)
+        self._shelve_go(kind, dest, copy, moves, bad + more, notes, root)
+
+    def _shelve_music(self, infos, by, names):
+        """-> ([(path, new relative path)], [(path, why it stays)], notes)."""
+        moves, bad, notes = [], [], []
+        groups = collections.OrderedDict()
+        for i in infos:
+            if not i.fields.get("album"):
+                bad.append((i.path, "no album tag (tags set <#> album=\"...\")"))
+                continue
+            home, disc = album_home(i.path)
+            groups.setdefault((os.path.normcase(home), i.fields["album"].lower()), []).append((i, disc))
+        for g in groups.values():
+            f = [i.fields for i, _ in g]
+            album, year = _most([x["album"] for x in f]), _most([x.get("year", "")[:4] for x in f])
+            artists = [x.get("artist", "") for x in f]
+            if any(x.get("albumartist") for x in f):
+                who = _most([x.get("albumartist") for x in f])
+            elif len(set(_first_artist(a) for a in artists if a)) > 1:
+                who = "Various Artists"
+            else:
+                who = min((a for a in artists if a), key=len, default="") or "Unknown Artist"
+            discs = [x.get("disc") or d for x, (_, d) in zip(f, g)]
+            many = len(set(d for d in discs if d)) > 1 or any(int(x.get("disctotal") or 1) > 1 for x in f)
+            wide = 3 if any(int(x.get("track") or 0) > 99 for x in f) else 2
+            for (i, _), x, disc in zip(g, f, discs):
+                base = os.path.basename(i.path)
+                if not names:
+                    stem, ext = os.path.splitext(base)
+                    if x.get("title"):
+                        n = x["track"].zfill(wide) if x.get("track") else ""
+                        if n and many:
+                            n = "%s-%s" % (disc or "1", n)
+                        base = lib_name("%s %s" % (n, x["title"]) if n else x["title"], 150) + ext.lower()
+                    else:
+                        notes.append("%s has no title: it keeps its name." % base)
+                al = "%s (%s)" % (album, year) if year else album
+                if by == "album":
+                    parts = [who, al]
+                elif by == "artist":
+                    parts = [x.get("artist") or who, al]
+                elif by == "albumartist":
+                    parts, base = [who], base if names else "%s - %s" % (lib_name(album, 90), base)
+                else:
+                    parts = [year or "Unknown year", "%s - %s" % (who, album)]
+                if names and many and by != "albumartist":
+                    parts.append("CD %s" % (disc or "1"))      # kept names say nothing about the disc
+                moves.append((i.path, os.path.join(*([lib_name(p) or "_" for p in parts] + [base]))))
+        self._shelve_along(moves, notes)
+        return moves, bad, notes
+
+    def _shelve_along(self, moves, notes):
+        """Covers, .cue/.log and lyrics go with their album; anything else in the folder stays."""
+        to = {}
+        for p, rel in moves:
+            to.setdefault(os.path.dirname(p), []).append((p, rel))
+        homes, extra = {}, []
+        for d, ms in to.items():
+            home, disc = album_home(os.path.join(d, "x"))
+            if disc:
+                homes.setdefault(home, []).extend(ms)
+        lists = False
+        for d, ms in list(to.items()) + [(h, m) for h, m in homes.items() if h not in to]:
+            targets = set(os.path.dirname(rel) for _, rel in ms)
+            if len(targets) > 1 and all(DISC_FOLDER.match(os.path.basename(t)) for t in targets):
+                targets = set(os.path.dirname(t) for t in targets)
+            songs = self._lib_walk(d, LIB_AUDIO_EXT, deep=False)
+            whole = len(targets) == 1 and set(map(os.path.normcase, songs)) <= set(os.path.normcase(p) for p, _ in ms)
+            stems = dict((os.path.splitext(os.path.basename(p))[0].lower(), rel) for p, rel in ms if os.path.dirname(p) == d)
+            try:
+                rest = [n for n in sorted(os.listdir(lp(d)), key=_natural) if os.path.isfile(lp(os.path.join(d, n)))]
+            except OSError:
+                continue
+            for n in rest:
+                stem, ext = os.path.splitext(n)
+                stem, ext = stem.lower(), ext.lower()
+                p = os.path.join(d, n)
+                if ext in LIB_AUDIO_EXT:
+                    continue
+                if ext == ".lrc" and stem in stems:
+                    extra.append((p, os.path.splitext(stems[stem])[0] + ext))
+                    continue
+                if not whole:
+                    continue
+                album = os.path.basename(next(iter(targets))).lower()
+                known = album.split(" (")[0] in stem or re.match(
+                    r"^(cover|folder|front|back|booklet|inlay|inside|cd|disc|disk|albumart|artist|matrix|tray|lyrics)", stem)
+                if ext in (".cue", ".log", ".m3u", ".m3u8", ".accurip") or known and ext in (
+                        ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".pdf", ".txt", ".nfo"):
+                    extra.append((p, os.path.join(next(iter(targets)), n)))
+                    lists = lists or (ext in (".cue", ".m3u", ".m3u8") and any(
+                        os.path.basename(a) != os.path.basename(b) for a, b in ms))
+        moves.extend(extra)
+        if lists:
+            notes.append("A .cue or .m3u goes along, but it still names the old file names (add  names  to keep them).")
+
+    def _shelve_films(self, infos, by, names):
+        moves, bad, notes = [], [], []
+        shows = {}
+        per = collections.Counter(os.path.dirname(i.path) for i in infos)
+        for i in infos:
+            p, f, got = i.path, i.fields, film_name(i.path)
+            stem, ext = os.path.splitext(os.path.basename(p))
+            if re.search(r"(^|[\s._-])sample([\s._-]|$)", stem, re.I) and i.size < 300 << 20:
+                bad.append((p, "a sample"))
+                continue
+            show = f.get("show") or got.get("show")
+            ep = got.get("episode") or f.get("episode")
+            if show and ep:
+                show = shows.setdefault(show.lower(), show)
+                season = int(got.get("season") or f.get("season") or 1)
+                new = "%s S%02dE%02d%s" % (lib_name(show), season, int(ep), "-E%02d" % int(got["episode2"]) if
+                                           got.get("episode2") else "")
+                folder = [show, "Season %02d" % season]
+            elif got.get("episode"):
+                bad.append((p, "an episode, but of which show? (tags set <#> show=\"...\")"))
+                continue
+            else:
+                title, year = (f["title"], f["year"][:4]) if f.get("title") and f.get("year") else (
+                    got.get("title"), got.get("year"))
+                if not title or not year:
+                    bad.append((p, "no year in its name or tags (tags set <#> year=1999, or rename <#> Title (1999))"))
+                    continue
+                full = "%s (%s)" % (title, year)
+                new = lib_name(full) + (" - " + got["part"] if got.get("part") else "")
+                first = re.split(r"\s*[/,;]\s*", f.get("genre", ""))[0]
+                folder = ([year] if by == "year" else [first or "Other"] if by == "genre" else []) + [full]
+            sub = os.path.join(*[lib_name(x) or "_" for x in folder])
+            stem_new = stem if names else new
+            moves.append((p, os.path.join(sub, stem_new + (ext if names else ext.lower()))))
+            d = os.path.dirname(p)
+            try:
+                rest = sorted(n for n in os.listdir(lp(d)) if os.path.isfile(lp(os.path.join(d, n))))
+            except OSError:
+                rest = []
+            alone = per[d] == 1 and len(self._lib_walk(d, LIB_VIDEO_EXT, deep=False)) == 1
+            for n in rest:
+                low, e2 = n.lower(), os.path.splitext(n)[1].lower()
+                if e2 in LIB_VIDEO_EXT or e2 not in SUB_EXT | {".nfo", ".jpg", ".jpeg", ".png"}:
+                    continue
+                if low.startswith(stem.lower()) and low[len(stem):len(stem) + 1] in (".", "-", "_"):
+                    moves.append((os.path.join(d, n), os.path.join(sub, stem_new + n[len(stem):])))
+                elif alone and not show and (os.path.splitext(low)[0] in ("poster", "folder", "cover", "fanart", "backdrop",
+                                                                         "movie", "banner", "logo") or e2 in SUB_EXT):
+                    moves.append((os.path.join(d, n), os.path.join(sub, n)))
+        return moves, bad, notes
+
+    def _shelve_go(self, kind, dest, copy, moves, bad, notes, root):
+        plan, rows, inplace = [], [], 0
+        long_ok = longpaths_enabled()
+        taken = {}
+        for p, rel in moves:
+            target = os.path.join(dest, rel)
+            if os.path.normpath(target) == os.path.normpath(p):
+                inplace += 1
+                continue
+            if not long_ok and len(disp(target)) > LONG_PATH:
+                bad.append((p, "the new path would be %d characters (long paths are off: help longpaths)" % len(disp(target))))
+                continue
+            try:
+                st = os.stat(lp(p))
+            except OSError:
+                continue
+            taken.setdefault(os.path.normcase(target), []).append(p)
+            rows.append(("file", st.st_size, st.st_mtime, p))
+            plan.append((p, target))
+        targets = dict(plan)
+        self.check_notes, self.cloud, self.readonly = [], [], []
+        self.pick_mem = False
+        if copy:
+            ok = rows
+        else:
+            ok, more = self._check(rows)
+            bad = bad + more
+        plan = [(t, sz, mt, p, targets[p]) for t, sz, mt, p in ok]
+        plan.sort(key=lambda x: _natural(x[4]))
+        if inplace:
+            print(T.c("meta", "%d already in the right place." % inplace))
+        dup = [v for v in taken.values() if len(v) > 1]
+        if dup:
+            notes.append("%sSame new name more than once (%d): the later ones arrive as 'name (2)' (an identical one is left"
+                         " where it is).%s" % (C["y"], sum(len(v) - 1 for v in dup), C["x"]))
+        total = sum(x[1] for x in plan)
+        need = sum(x[1] for x in plan if copy or not same_volume(x[3], dest))
+        free = free_space(dest)
+        if plan and free is not None and need * 1.01 > free:
+            print("%s Not enough free space at %s: needs %s, %s free. Nothing was changed." % (
+                T.mark("warn"), dest, hs(need * 1.01), hs(free)))
+            return
+        folders = collections.Counter(os.path.relpath(os.path.dirname(x[4]), dest) for x in plan)
+        if plan:
+            print("%sInto %d folder%s under %s:%s" % (C["b"], len(folders), "" if len(folders) == 1 else "s", dest, C["x"]))
+            for d, n in sorted(folders.items(), key=lambda kv: _natural(kv[0]))[:self._cap(100)]:
+                print("  %s  %s" % (d, T.c("count", "%d file%s" % (n, "" if n == 1 else "s"))))
+            if len(folders) > 100:
+                print(T.c("meta", "  ... and %d more" % (len(folders) - 100)))
+        tags = dict((x[3], T.c("meta", "%s %s" % (T.g("arrow"), os.path.relpath(x[4], dest)))) for x in plan)
+        stamp = new_stamp("collect", "moves")
+        notes = ["Destination: %s%s" % (dest, "" if os.path.isdir(lp(dest)) else "  (new folder)"),
+                 "Nothing there is overwritten."] + notes + self.check_notes
+        shown, src = [x[:4] for x in plan], "shelve %s" % kind
+        if copy:
+            if not self._confirm("Shelve %s (copy):" % kind, shown, bad, None, notes, src, tags=tags,
+                                 question="Copy %d file%s (%s) to %s?" % (len(plan), "" if len(plan) == 1 else "s", hs(total),
+                                                                          dest)):
+                return
+        else:
+            phrase, warnings = "MOVE %d" % len(plan), []
+            ro = self._readonly_warning(len(plan), "moved")
+            if ro:
+                warnings.append(ro)
+                phrase += " READ-ONLY"
+            leaving = [(p, s) for p, s in self.cloud if cloud_service(dest) != s]
+            if leaving:
+                warnings.append("%s in a cloud-synced folder (%s). Moving out removes it from the cloud and from every device"
+                                " that syncs it." % (_n_items(len(leaving), len(plan)),
+                                                     ", ".join(sorted(set(s for _, s in leaving)))))
+                phrase += " OUT OF THE CLOUD"
+            notes.append("Undo later with:  undo   (or restore %s)" % stamp)
+            if not self._confirm("Shelve %s (move):" % kind, shown, bad, phrase, notes, src, warnings, tags=tags):
+                return
+        try:
+            os.makedirs(lp(dest), exist_ok=True)
+        except OSError as ex:
+            print("%s Could not make %s: %s" % (T.mark("error"), dest, ex))
+            return
+        self._collect_run(plan, {}, dest, not copy, False, stamp, total)
+        if not copy:
+            self._shelve_empty(set(os.path.dirname(x[3]) for x in plan), root, dest)
+
+    def _shelve_empty(self, dirs, root, dest):
+        """Folders the files left empty behind: offer to remove them (only truly empty ones)."""
+        def up(d):
+            while d and os.path.dirname(d) != d:
+                yield d
+                d = os.path.dirname(d)
+                if root is None or not inside(d, root) or same_path(d, root):
+                    return
+        cand = set()
+        for d in dirs:
+            for x in up(d):
+                if not (root and same_path(x, root)) and not same_path(x, dest) and not same_path(x, self.top_node.path()) \
+                        and not same_path(x, self.cur.path()) and not protected_reason(x):
+                    cand.add(x)
+        gone = []
+        for d in sorted(cand, key=len, reverse=True):
+            try:
+                left = [n for n in os.listdir(lp(d)) if os.path.join(d, n) not in gone]
+            except OSError:
+                continue
+            if not left:
+                gone.append(d)
+        if not gone:
+            return
+        print("%d folder%s now empty:" % (len(gone), " is" if len(gone) == 1 else "s are"))
+        for d in gone[:20]:
+            print("  %s" % d)
+        try:
+            ans = input("Remove the empty folder%s? [y/N] " % ("" if len(gone) == 1 else "s"))
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip().lower() not in ("y", "yes"):
+            return
+        n = 0
+        for d in gone:
+            try:
+                os.rmdir(lp(d))
+            except OSError as ex:
+                print("  %s stays: %s" % (d, ex.strerror or ex))
+                continue
+            n += 1
+            log_action("rmdir", 0, d, "empty after shelve")
+            hist_add("rmdir", "", d, "folder")
+            node = find_node(self.top_node, d)
+            if node is not None and node.parent is not None:
+                node.parent.children.pop(node.name, None)
+        print("%s %d empty folder%s removed." % (T.mark("done"), n, "" if n == 1 else "s"))
+
+
+TAGS_HELP = r"""tags [here|#s|album 3|mem|path] [music|films]
+                 Library (Labs, experimental): the tags inside your music and films, numbered, album by album: track, title,
+                 artist, cover size, format, and what is missing. tags 3 shows every tag of one file.
+                 Each album has a code, A01, A02 ... that means all its songs in every tags, cover and shelve command:
+                 tags set A01 year=1959 | cover A02 | shelve music A01-A03 to D:\Music. It stays the same until dsize closes.
+tags find <words>                look for words in all tags and file names, from this folder down
+tags find artist="miles" year=1959 | year=1990-1999 | genre= (without a genre) | cover=no      in those tags only
+                 The results are a numbered list, so change them together:  tags set all genre=Jazz
+tags replace <artist|album|title|genre|any> "old words" "new words" [#s|A01]     inside the tags of the list on screen
+tags set <#s|album 3|here> title="..." artist="..." albumartist= album= track=3/12 disc=1/2 year= genre= composer=
+                 comment= description= show= season= episode=
+                 change one file or many at once (a whole album: tags set album 3 year=1999). An empty value (comment=)
+                 takes the tag off. album 3 = the album item 3 belongs to. cover=P03, cover=M01 or cover=auto sets the
+                 cover in the same go
+tags number <#s|album 3> [from 5] [total]      track 1, 2, 3 in list order, starting again in each folder
+tags from name "%n - %t" [#s]    fill tags from the file names; with folders too: "%A/%b (%y)/%n %t"
+                 "02 - Blue.mp3" with "%n - %t" gives track 2, title Blue. The files keep their names.
+tags from name [#s]              the same without a pattern: dsize works it out. Heat.1995.1080p.mkv gives title Heat, year
+                 1995; Lost.S01E02.mkv gives show Lost, season 1, episode 2; songs get only their empty tags filled
+tags from cue <album.cue> [#s]   titles, artists and numbers from a cue sheet (one file per track)
+tags rename "%n %t" [#s] [dry]   rename the files from their tags (typed RENAME n, like rename)
+                 fields: %n track  %d disc  %t title  %a artist  %A album artist  %b album  %y year  %g genre
+                         %s show  %S season  %e episode  %x anything (from name only)
+tags save [#s|here] [file.csv]   the tags as a table for Excel | tags load <file.csv> [#s]   read it back: rows are
+                 matched by file name, empty cells change nothing, a - takes a tag off. Paste in what you looked up
+                 yourself: dsize never goes online.
+   writes        MP3, FLAC, M4A/MP4/MOV, Ogg Vorbis, Opus; MKV with the free MKVToolNix (help mkv). Shown only: WAV, AIFF,
+                 APE, WavPack, WMA, AVI, WebM.
+   safety        you always see old and new values and type TAG n. A checked new copy replaces the file only when its
+                 sound and picture are byte for byte the same (MKV: changed in place by MKVToolNix, read again after).
+                 undo puts back the exact old file (MKV: the old tags and cover)."""
+
+COVER_HELP = r"""cover <#s|A01>                     Library (Labs, experimental): show the covers inside the files on a page, with their size
+cover set <#s|album 3|here> <picture.jpg>    put a JPEG or PNG you downloaded on one song, an album or a film (poster)
+cover images [folder]                        every picture in this folder and below, whatever its name, on a page. Each has
+                 a code:  cover set A01 P03  puts picture P03 on album A01. cover P03 shows one
+cover mem add <P03|A01|#|file> "comment"     keep a cover in memory with a comment, also after dsize closes
+cover mem [words] | cover mem show           list them (or those whose comment fits) | see them.  cover set A01 M02 uses one,
+                 also on another day. cover mem note M02 "new comment" | cover mem remove M02
+cover set <#s|album 3|here> auto             use the cover.jpg / folder.jpg (films: name-poster.jpg, poster.jpg) next to it
+cover save <#s|album 3> [as cover.jpg]       write the cover as folder.jpg next to the songs (never overwrites)
+cover remove <#s|album 3>                    take the front cover off
+cover check [here|#s|path] [films]           albums with no cover, mixed covers, or covers portable players often can't
+                 show (over 1500 pixels or 1 MB, progressive JPEG). Then:  cover set A02 auto
+                 Changes ask for TAG n and undo puts the old cover back. (help tags)"""
+
+MKV_HELP = r"""MKV: what it is and when you need MKVToolNix
+  What it is     .mkv is a kind of film file, like .mp4. Many films, episodes and disc copies are MKV. Songs are MP3,
+                 FLAC and so on, so for music you need nothing extra.
+  Without it     dsize lists MKV files and shows their tags and poster, renames them, sorts them with shelve movies, and
+                 plays them. None of that needs MKVToolNix.
+  You need it    only to change the tags or poster inside an MKV file: tags set, tags from name, cover set.
+  Worth it?      Only if your player shows the title or poster from inside the file. Media programs such as Plex, Kodi and
+                 Jellyfin go mainly by file and folder names, so shelve movies is enough for them.
+  How            apps get mkvtoolnix   (or: psterm run winget install MoritzBunkus.MKVToolNix), then apps test mkvtoolnix"""
+
+SHELVE_HELP = r"""shelve music [#s|mem|here|<folder> to] <folder> [by album|artist|albumartist|year] [names] [copy]
+                 Library (Labs, experimental): sort music into folders by its tags. Default source: this folder and below.
+                   by album        Album Artist\Album (Year)\01 Title.flac     (default; two discs: 1-01 Title)
+                   by artist       Artist\Album (Year)\01 Title.flac
+                   by albumartist  Album Artist\Album - 01 Title.flac
+                   by year         2001\Album Artist - Album\01 Title.flac
+                 No album artist tag: the artist; different artists on one album: Various Artists. Songs without an album
+                 tag stay where they are. Covers, .cue, .log and lyrics go along with their album.
+shelve movies [#s|mem|here|<folder> to] <folder> [by title|year|genre] [names] [copy]
+                   films     Title (Year)\Title (Year).mkv      by year: 1999\Title (1999)\...   by genre: Drama\...
+                   episodes  Show\Season 01\Show S01E02.mkv     (from S01E02 or 1x02 in the name, or the show tags)
+                 Title and year come from the tags when both are there, else from the file or folder name. Films without a
+                 year stay. Subtitles, .nfo and posters with the same name go along.
+   names         keep the file names, only sort into folders (several discs: CD 1, CD 2 inside the album)
+   copy          copy instead of move
+   shelve music here   sorts this folder in place
+                 You see every file and where it goes, then type MOVE n. Nothing is overwritten; undo moves all of it back."""
+
+
+class Browser(TidyMixin, LibraryMixin, LabsMixin, cmd.Cmd):
     intro = None
 
     def __init__(self, root, sc, cache_file=None, min_mb=None):
@@ -16302,6 +20448,30 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
             print("  %-14s %s" % (k, v))
         print(T.hint("  wt test  checks this PC's own Windows Terminal the same way"))
 
+    def do_psterm(self, arg):
+        """psterm                  open a PowerShell window in the folder you are in (dsize stays open)
+psterm run <command>    the same, and run that command there: psterm run winget install MoritzBunkus.MKVToolNix
+                 The window stays open, so you can read the result. dsize runs exactly what you typed and nothing else.
+                 If dsize runs as Administrator, so does the new window."""
+        words = arg.strip().split(None, 1)
+        w = words[0].lower() if words else ""
+        command = words[1].strip() if len(words) > 1 else ""
+        if words and (w != "run" or not command):
+            print(T.hint("Use:  psterm   (a PowerShell window here)   or   psterm run <command>   e.g. psterm run winget list"))
+            return
+        if not IS_WIN:
+            print("psterm opens PowerShell windows, so it works only on Windows.")
+            return
+        if re.search(r"\b(winget|choco|scoop)(\.exe)?\s+(install|upgrade)\b", command, re.I):
+            print(T.c("warn", "  ! " + THIRD_PARTY_NOTE))
+        why = open_psterm(self.cur.path(), command)
+        if why:
+            print("%s Could not open PowerShell: %s" % (T.mark("error"), why))
+            return
+        print("%s PowerShell opened in a new window%s.%s" % (
+            T.mark("done"), " and runs:  %s" % command if command else " in %s" % self.cur.path(),
+            T.c("warn", "  It runs as Administrator, like dsize.") if is_elevated() else ""))
+
     def do_wt(self, arg):
         """wt [on|off|test|now]   the PC's own Windows Terminal for double-click starts (dsize.cmd, dsize-admin.cmd):
                  on = there instead of dsize's own window, off = the classic console window. Remembered.
@@ -16579,7 +20749,8 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
                     "sort", "lookup", "whouses", "whouse", "whousing", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
                     "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames", "import",
-                    "relock", "props", "unzip", "zip", "apps", "zebra", "sift", "labs")
+                    "relock", "props", "unzip", "zip", "apps", "zebra", "sift", "labs", "tags", "tag", "cover", "covers",
+                    "shelve", "psterm")
 
     MORE_STEP = 20
 
@@ -25651,9 +29822,143 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         """welcome      the short welcome shown the first time dsize runs: what it does and what to try first"""
         welcome_text()
 
+    # --- 2.2.1: the assistant window ---
+    asst = None                       # its id while it is on
+
+    ASST_INTRO = """This window follows the main dsize window: type a command there, and its help shows here.
+It only shows help. Nothing you type here reaches dsize.
+PgUp and PgDn move through a long text; Esc closes this window.
+In the main window:
+help asst off    closes the assistant (it also closes when you quit dsize)"""
+
+    def _asst(self, words):
+        on = self.asst is not None and asst_alive(self.asst)
+        if words[:1] in (["off"], ["close"], ["stop"]):
+            if self.asst is not None:
+                asst_forget(self.asst)
+            self.asst = None
+            print("The assistant window is closed." if on else "The assistant window is not open.")
+            return
+        if words[:1] not in (["on"], ["open"], ["start"]):
+            print("The assistant is a second, small window that shows the help of the command you are using here. It is %s."
+                  % ("open" if on else "off"))
+            print(T.hint("Use:  help asst on   |   help asst off"))
+            return
+        if on:
+            print("The assistant window is open already.  (Alt+Tab goes to it; help asst off closes it)")
+            return
+        if not IS_WIN:
+            print("The assistant window works on Windows only.  help <command>  shows the same text here.")
+            return
+        if self.asst is not None:
+            asst_forget(self.asst)
+        asst_tidy()
+        ident = os.urandom(8).hex()
+        if not asst_write(ident, "ready", self.ASST_INTRO):
+            print("%s Could not write in %s, so the assistant can't follow this window." % (T.mark("error"), data_dir()))
+            return
+        back = None
+        try:
+            import ctypes
+            ctypes.windll.user32.GetForegroundWindow.restype = ctypes.c_void_p
+            back = ctypes.windll.user32.GetForegroundWindow()
+        except Exception:
+            pass
+        why = open_asst(ident)
+        if why:
+            asst_forget(ident)
+            print("%s The assistant window did not open: %s" % (T.mark("error"), why))
+            return
+        if self.asst is None:
+            import atexit
+            atexit.register(lambda: self.asst and asst_forget(self.asst))
+        self.asst = ident
+        end = time.monotonic() + 10
+        while time.monotonic() < end and not asst_alive(ident):
+            time.sleep(0.1)
+        if not asst_alive(ident):
+            print("%s The assistant window has not reported back yet. If none appears:  help asst off , then  help asst"
+                  " on  again." % T.mark("warn"))
+            return
+        if back:                                        # typing goes on here; Windows may refuse, then Alt+Tab
+            try:
+                import ctypes
+                ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(back))
+            except Exception:
+                pass
+        print("%s The assistant window is open. It shows the help of each command you use here. (help asst off closes it)"
+              % T.mark("ok"))
+        print(T.hint("  If your typing goes to the other window, Alt+Tab brings you back here."))
+
+    def _asst_follow(self, line):
+        if self.asst is None:
+            return
+        try:
+            got = self._asst_topic(line)
+            if got:
+                asst_write(self.asst, *got)
+        except Exception:                               # help on the side must never disturb the command itself
+            pass
+
+    def _asst_topic(self, line):
+        """(title, help text) for the line typed in the main window, or None: leave what is there."""
+        words = line.strip().lower().split()
+        if not words:
+            return None
+        first = words[0]
+        if line.strip().lower() in VERSION_WORDS:
+            words = ["version"]
+        elif first == "settings" and words[1:2] == ["labs"]:
+            words = words[1:]
+        elif first.startswith("?") or first == "help":
+            words = ([first[1:]] if first[1:] and first != "help" else []) + words[1:]
+            if not words or words[0] in self.HELP_ADV:
+                words = ["help"]
+            elif words[0] in ("asst", "assistant"):
+                return "ready", self.ASST_INTRO
+        elif first.isdigit() or first.startswith(".."):
+            words = ["cd"]
+        elif re.match(r'^"?([a-z]:([\\/]|"?$)|\\\\)', first) or (not IS_WIN and first.startswith("/")):
+            words = ["cd"]
+        name = words[0]
+        labs = {"tag": "tags", "covers": "cover", "darkroom": "sift"}.get(name, LABS_ALIASES.get(name, name))
+        feature = LABS_COMMANDS.get(labs, labs)
+        if name != "labs" and feature in LABS_FEATURES:
+            if not labs_on(feature):
+                return None
+            name = labs
+        elif name != "labs" and not hasattr(self, "do_" + name) and not hasattr(self, "help_" + name):
+            return None
+        text = self._help_capture(self.do_help, name)
+        if not text:
+            return None
+        sub = words[1] if len(words) > 1 and re.match(r"^[a-z]{2,}$", words[1]) else ""
+        part = self._asst_part(text, name, sub) if sub else None
+        if part:
+            return "%s %s" % (name, sub), part + "\n\nEverything about %s:  help %s" % (name, name)
+        return name, text
+
+    @staticmethod
+    def _asst_part(text, name, sub):
+        """Only the entries about 'name sub' from a long help text, or None when it has none of its own."""
+        blocks = []
+        for x in text.splitlines():
+            if blocks and (not x.strip() or len(x) - len(x.lstrip()) >= 8):
+                blocks[-1].append(x)
+            else:
+                blocks.append([x])
+        if len(blocks) < 4:                             # short help: all of it
+            return None
+        own = [b for b in blocks if re.search(r"\b%s %s\b" % (re.escape(name), re.escape(sub)), b[0].lower())]
+        own = own or [b for b in blocks if re.search(r"\b%s\b" % re.escape(sub), b[0].lower())][:1]
+        return "\n".join("\n".join(b) for b in own).rstrip() or None
+
     def do_help(self, arg):
-        """help | help adv | help <command>   the common commands | every command in detail | one command"""
+        """help | help adv | help <command>   the common commands | every command in detail | one command
+                 help asst on|off   a second window that shows the help of the command you are using"""
         adv = arg.strip().lower() in self.HELP_ADV
+        if arg.lower().split()[:1] in (["asst"], ["assistant"]):
+            return self._asst(arg.lower().split()[1:])
         if arg and not adv:
             # 1.13.1: help <command> follows the same colour rule as every hint (T.hint)
             name = arg.strip().split()[0].lower()
@@ -25674,7 +29979,7 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
                "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
                "Meta": "look", "Docs": "look", "Media": "look", "Open": "look", "Hash": "tools", "Disk": "tools",
                "Change": "change", "Gather": "change", "Tidy": "change", "Lock": "change", "Restore": "tools", "Snap": "tools", "Review": "tools", "Hunt": "change", "Seal": "change", "Bin": "change", "Limit": "look", "Sort": "look", "In": "tools", "Go": "look", "Colours": "settings", "Settings": "settings",
-               "Look": "look", "Basket": "change", "Undo": "tools"}
+               "Look": "look", "Basket": "change", "Undo": "tools", "Labs": "settings", "Darkroom": "tools", "Library": "change"}
 
         def print(line):                   # 1.12.2: numbers in the guide have the list-number colour
             if T.families and C["b"] and line.startswith(C["b"]):     # 1.12.8: command-family colours
@@ -25785,16 +30090,34 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         print("          terminal [own|pc|classic|look <name>|size <n>|now|test|reset] (dsize's own window: colours, text size)")
         print("          wt [on|off|test|now] (the PC's own Windows Terminal instead) | admin (reopen as Administrator)")
         print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
+        print("          psterm (a PowerShell window here) | psterm run <command>, e.g. psterm run winget list")
+        print("          help asst on|off (a second window that shows the help of the command you are using)")
         print("          version | quit       (help <command> for details%s)"
               % (", Tab completes commands, folders and drives" if T.tab else ""))
-        if labs_on("darkroom"):            # 2.1: shown only after the user switched this Labs feature on
-            builtins.print(T.c("meta", "-- Labs (experimental, switched on by you: labs) --"))
+        if any(labs_on(f) for f in LABS_FEATURES):     # shown only after the user switched a Labs feature on
+            builtins.print(T.c("meta", "-- Labs (experimental) --"))
+            print("%sLabs    %s  labs (every feature, on or off) | labs on <feature> | labs off <feature>   (help labs)"
+                  % (C["b"], C["x"]))
+        if labs_on("darkroom"):            # 2.1: each feature that is on has its own section
+            builtins.print(T.c("meta", "-- Labs: Darkroom --"))
             print("%sDarkroom%s  sift [here|#s|mem|path] [photos|videos|audio] [unrated] [in mpv] (rate with one key) |"
                   " sift status | sift stop | sift resume" % (C["b"], C["x"]))
             print("          sift split <keepers folder> [rejects <folder>] [min 3] | sift rejects [bin|perma]"
-                  " | sift xmp on|off | sift auto on|off")
+                  " | sift xmp on|off | sift auto on|off | sift raw apart|together")
             print("          sift trueflac [here|#s] [suspect] (really lossless?) | sift spec <#> | sift apps"
                   " (mpv, ExifTool, FFmpeg)   (help sift)")
+        if labs_on("library"):             # 2.2: only after the user switched it on
+            builtins.print(T.c("meta", "-- Labs: Library --"))
+            print("%sLibrary %s  tags [here|#s|album 3] | tags set <#s|album 3> title= artist= album= year= ... | tags number"
+                  " <#s> | tags from name [\"%%n - %%t\"]" % (C["b"], C["x"]))
+            print("          tags find <words> | tags find artist= year= ... (then: tags set all ...) | tags replace <tag> \"old\""
+                  " \"new\"   -   A01 = a whole album")
+            print("          tags from cue <file> | tags rename \"%n %t\" | tags save [file.csv] | tags load <file.csv>")
+            print("          cover <#s> | cover set <A01|#s> <file|P03|M01|auto> | cover save <#> | cover remove <#> | cover check")
+            print("          cover images [folder] (P01 ...: any picture here and below) | cover mem [add <P01|A01> \"comment\"]"
+                  " (M01 ...: kept covers)")
+            print("          shelve music <folder> [by album|artist|albumartist|year] | shelve movies <folder>"
+                  " [by title|year|genre]   (help library, or help lib)")
         print("Other names: big = offenders | colors = colours | ren, renames = rename | whouse, whousing = whouses"
               " | exit, q = quit | welcome (the first-run welcome again)")
         print("Scanning is read-only. delete/move always show the list and need a typed confirmation.")
@@ -25820,11 +30143,17 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
         print("%sGo back %s  prev | next   (like a browser) | goto <code>   (the code on a list's title line)"
               " | more | all  (rest of a long list)" % (b, x))
         print("%sSettings%s  anim on|off | plain on|off | colours | rescan | welcome | quit" % (b, x))
-        if labs_on("darkroom"):            # 2.1: only after the user switched it on
-            print("%sLabs    %s  sift (Darkroom: rate photos, videos, music with one key) | sift trueflac | help sift"
+        if any(labs_on(f) for f in LABS_FEATURES):     # only after the user switched a Labs feature on
+            print("%sLabs    %s  labs (experimental features, on or off) | labs on <feature> | labs off <feature> | help labs"
                   % (b, x))
+        if labs_on("darkroom"):            # each feature that is on: its own line under Labs
+            print("%s  Darkroom%s  sift (rate photos, videos, music with one key) | sift trueflac | help sift" % (b, x))
+        if labs_on("library"):
+            print("%s  Library %s  tags (inside music and films) | tags find <words> | tags set A01 year=... | cover images |"
+                  " shelve | help lib" % (b, x))
         print("Numbers: 3 | 1-5 | 1,4,7 | all.   Nothing is deleted or moved until you see the list and type the phrase.")
         print("More: help adv  (every command: lock, seal, hunt, review, rename rules ...) | help <command>  (e.g.  help dupes)")
+        print("Help beside your work: help asst on  (a second window that follows along with help for each command you use)")
 
 
 def welcome_text(first=False):
@@ -26640,6 +30969,7 @@ def main():
     look.add_argument("--no-tab", dest="tab", action="store_false", help="turn Tab completion off")
     look.add_argument("--no-wt", action="store_true",
                       help="double-click starts stay in this window instead of dsize's own (inside: terminal classic)")
+    ap.add_argument("--asst", metavar="ID", help=argparse.SUPPRESS)          # 2.2.1: this is the assistant window
     ap.add_argument("--own-term", metavar="ID", help=argparse.SUPPRESS)      # 2.1.3: set by dsize's own window
     look.add_argument("--console", choices=tuple(CONSOLE_PRESETS) + ("off",),
                       help="classic cmd window only: font/colour preset while dsize runs (inside: console)")
@@ -26681,6 +31011,9 @@ def main():
         SCAN_THREADS = int(th)
     elif not th and isinstance(saved.get("threads"), int) and 1 <= saved["threads"] <= 64:
         SCAN_THREADS = saved["threads"]
+    if a.asst is not None:                         # 2.2.1: only shows help, scans nothing
+        asst_view(a.asst)
+        return
     if a.theme_test:
         T.test_screen()
         return

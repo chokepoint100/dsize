@@ -113,11 +113,11 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 
 **Settings**
 
-`anim on|off`, `plain on|off`, `glyphs unicode|ascii|auto`, `colours`, `zebra on|light|off` (faint shading on every other row), `apps` (optional helper apps such as 7-Zip), `terminal` (dsize's own window: `terminal look <name>`, `terminal size <n>`, `terminal own|pc|classic`), `wt on|off` (the PC's own Windows Terminal instead), `console` (classic window presets), `admin`, `welcome`, `version`, `quit` (asks first; `quit y` doesn't). dsize remembers these between runs.
+`help asst on|off` (a second window with the help of the command you are using), `anim on|off`, `plain on|off`, `glyphs unicode|ascii|auto`, `colours`, `zebra on|light|off` (faint shading on every other row), `apps` (optional helper apps such as 7-Zip), `psterm` (a PowerShell window in this folder; `psterm run <command>`), `terminal` (dsize's own window: `terminal look <name>`, `terminal size <n>`, `terminal own|pc|classic`), `wt on|off` (the PC's own Windows Terminal instead), `console` (classic window presets), `admin`, `welcome`, `version`, `quit` (asks first; `quit y` doesn't). dsize remembers these between runs.
 
 **Labs (experimental, opt-in)**
 
-`settings labs` lists features that are still being tried out. Each stays off until you switch it on. The first is Darkroom (`sift`): rate photos, RAW files, videos and music with one key, split keepers from rejects, and check whether FLAC files are really lossless. See [docs/labs.md](docs/labs.md).
+`settings labs` lists features that are still being tried out. Each stays off until you switch it on. Darkroom (`sift`): rate photos, RAW files, videos and music with one key, split keepers from rejects, and check whether FLAC files are really lossless. Library (`tags`, `cover`, `shelve`): see and change the tags and covers inside music and films, and sort them into folders by album, film or season. See [docs/labs.md](docs/labs.md).
 
 ## Safety
 

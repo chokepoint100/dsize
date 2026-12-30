@@ -6419,6 +6419,74 @@ class TestLabsDarkroom(Base):
         self.assertIn("3 of 3 done", out)
         self.assertIn("No Darkroom rejects", self.run_cmd(b, "sift rejects"))
 
+    # --- 2.2.1: RAW and JPEG rated separately ---
+    def test_raw_apart_rates_and_sorts_each_file(self):
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift xmp on")
+        out = self.run_cmd(b, "sift raw apart")
+        self.assertIn("rated separately", out)
+        out = self.run_cmd(b, "sift photos")
+        self.assertIn("1 RAW+JPEG pair rated separately", out)
+        s = b.sift
+        names = [os.path.basename(it["show"]) for it in s.items]
+        self.assertEqual(sorted(names), ["IMG_1.JPG", "IMG_1.NEF", "IMG_2.jpg", "IMG_3.CR3"])
+        j, n = names.index("IMG_1.JPG"), names.index("IMG_1.NEF")
+        self.assertEqual(n, j + 1)                                       # side by side, JPEG first
+        st = s.state()["items"]
+        self.assertEqual([x["name"] for x in st if x["raw"]], [x for x in names if not x.lower().endswith(".jpg")])
+        self.assertIn('id="rawb"', dsize.SIFT_PAGE)
+        s.rate(j, "D")
+        s.rate(n, "5")
+        rv = dsize.review_store()
+        self.assertEqual((rv.rating(s.items[j]["show"]), rv.rating(s.items[n]["show"])), ("D", "5"))
+        with open(os.path.join(self.pics, "IMG_1.xmp"), encoding="utf-8") as f:
+            self.assertIn('xmp:Rating="5"', f.read())                    # the RAW's own sidecar
+        with open(os.path.join(self.pics, "IMG_1.JPG.xmp"), encoding="utf-8") as f:
+            self.assertIn('xmp:Rating="-1"', f.read())
+        s.go(n)
+        self.assertIn("now: [RAW] IMG_1.NEF", dsize._ANSI_RE.sub("", self.run_cmd(b, "sift status")))
+        self.run_cmd(b, "sift rejects")                                  # the RAW and its sidecar are no rejects
+        self.assertEqual(sorted(os.path.basename(r[3]) for r in b.last_rows[1]), ["IMG_1.JPG", "IMG_1.JPG.xmp"])
+        best = os.path.join(self.tmp, "best")
+        out = os.path.join(self.tmp, "out")
+        self.run_cmd(b, "sift split %s rejects %s" % (best, out), "MOVE 2", "MOVE 2")
+        self.assertEqual(sorted(os.listdir(best)), ["IMG_1.NEF", "IMG_1.xmp"])
+        self.assertEqual(sorted(os.listdir(out)), ["IMG_1.JPG", "IMG_1.JPG.xmp"])
+        self.assertFalse(os.path.exists(os.path.join(self.pics, "IMG_1.JPG")))
+
+    def test_raw_switch_in_an_open_session(self):
+        b = self.on()
+        self.run_cmd(b, "cd pics")
+        self.run_cmd(b, "sift photos")
+        s = b.sift
+        pair = next(i for i, it in enumerate(s.items) if it["pair"])
+        self.assertFalse(any(x["raw"] for x in s.state()["items"]))      # together: nothing is marked
+        s.go(pair)
+        s.rate(pair, "3")
+        out = self.run_cmd(b, "sift raw apart")
+        self.assertIn("The open session follows", out)
+        self.assertEqual(len(s.items), 4)
+        self.assertEqual(os.path.basename(s.items[s.pos]["show"]), "IMG_1.JPG")
+        ans = self._post(s.url, "rate", {"i": pair + 1, "r": "1", "g": 0})      # a page with the old numbers
+        self.assertTrue(ans["stale"])
+        raw = os.path.join(self.pics, "IMG_1.NEF")
+        self.assertEqual(dsize.review_store().rating(raw), "3")
+        self._post(s.url, "rate", {"i": pair + 1, "r": "1", "g": s.gen})
+        self.assertEqual(dsize.review_store().rating(raw), "1")
+        out = self.run_cmd(b, "sift raw together")
+        self.assertIn("two different ratings stay", out)                 # joining would lose one
+        self.assertEqual(len(s.items), 4)
+        s.undo()
+        s.undo()                                                         # both files as before the first rating
+        self.assertIsNone(dsize.review_store().rating(raw))
+        self.run_cmd(b, "sift stop")
+        self.run_cmd(b, "sift resume")
+        self.assertEqual(len(b.sift.items), 3)
+        self.run_cmd(b, "sift stop")
+        self.run_cmd(b, "sift raw")                                      # as before: only the RAW files
+        self.assertEqual({it["kind"] for it in b.sift.items}, {"raw"})
+
     def test_split_needs_confirmation(self):
         b = self.on()
         self.run_cmd(b, "cd pics")
@@ -6723,3 +6791,554 @@ class TestLabsDarkroom(Base):
                 mock.patch.object(sys, "__stdout__", io.StringIO()) as fake:
             self.assertTrue(b._labs_announce("mpv was closed"))
             self.assertIn("Darkroom: mpv was closed", fake.getvalue())
+
+
+LIBRARY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "library")
+
+
+class LibraryTest(Base):
+    """2.2 Labs: tags, cover and shelve (off until the user switches Library on)."""
+    NO_BIN = True
+
+    def setUp(self):
+        super().setUp()
+        self.lib = os.path.join(self.root, "lib")
+        for i, name in enumerate(("song.flac", "song.mp3", "song.m4a", "song.ogg", "song.opus"), 1):
+            self.put(name, "album", "%02d - Song %d%s" % (i, i, os.path.splitext(name)[1]))
+        self.names = sorted(os.listdir(os.path.join(self.lib, "album")))
+
+    def put(self, name, *to):
+        p = os.path.join(self.lib, *to)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        shutil.copyfile(os.path.join(LIBRARY, name), p)
+        age(p, 7200)
+        return p
+
+    def on(self):
+        b = self.browser()
+        self.run_cmd(b, "labs on library", "ENABLE LIBRARY")
+        self.run_cmd(b, "cd lib")
+        return b
+
+    def song(self, i):
+        return os.path.join(self.lib, "album", self.names[i])
+
+    def tag(self, i):
+        return dsize.tag_info(self.song(i)).fields
+
+    def hashes(self):
+        return dict((os.path.relpath(os.path.join(d, f), self.lib), dsize.full_hash(os.path.join(d, f)))
+                    for d, _, fs in os.walk(self.lib) for f in fs)
+
+    @staticmethod
+    def make(folder, name, data=b"x"):
+        with open(os.path.join(folder, name), "wb") as f:
+            f.write(data)
+
+    def test_off_until_switched_on(self):
+        b = self.browser()
+        for line in ("tags", "cover 1", "shelve music here"):
+            self.assertIn("Unknown command", self.run_cmd(b, line))
+        self.assertNotIn("shelve", self.run_cmd(b, "help adv"))
+        self.assertNotIn("tags ", b.completenames("ta"))
+        self.run_cmd(b, "labs on library", "yes")
+        self.assertFalse(dsize.labs_on("library"))
+        self.run_cmd(b, "labs on library", "ENABLE LIBRARY")
+        self.assertTrue(dsize.labs_on("library"))
+        self.assertFalse(dsize.labs_on("darkroom"))
+        self.assertIn("Unknown command", self.run_cmd(b, "sift"))
+        self.assertIn("shelve", self.run_cmd(b, "help adv"))
+        self.assertIn("tags ", b.completenames("ta"))
+        self.assertIn("TAG n", self.run_cmd(b, "help tags"))
+        self.assertIn("MKVToolNix", self.run_cmd(b, "apps"))
+        self.run_cmd(b, "labs off library")
+        self.assertIn("Unknown command", self.run_cmd(b, "tags"))
+
+    def test_help_has_labs_and_each_feature_apart(self):
+        b = self.browser()
+        text = lambda line, *a: dsize._ANSI_RE.sub("", self.run_cmd(b, line, *a))      # noqa: E731
+        self.assertNotIn("Labs", text("help"))
+        self.assertIn("Unknown command", text("lib"))
+        self.assertIn("ENABLE LIBRARY", text("labs on lib", "ENABLE LIBRARY"))
+        self.assertTrue(dsize.labs_on("library"))
+        self.assertNotIn("Darkroom", text("help"))
+        self.assertNotIn("Labs: Darkroom", text("help adv"))
+        text("labs on darkroom", "ENABLE DARKROOM")
+        lines = text("help").splitlines()
+        at = [i for i, x in enumerate(lines) if x.startswith("Labs")][0]
+        self.assertNotIn("sift", lines[at])
+        self.assertNotIn("tags", lines[at])
+        self.assertTrue(lines[at + 1].startswith("  Darkroom  sift"))
+        self.assertTrue(lines[at + 2].startswith("  Library   tags"))
+        self.assertTrue(all(len(x) <= 122 for x in lines[at:at + 3]))      # one line each in dsize's own window
+        adv = text("help adv")
+        heads = [adv.index(h) for h in ("-- Labs (experimental) --", "-- Labs: Darkroom --", "-- Labs: Library --")]
+        self.assertEqual(heads, sorted(heads))
+        self.assertNotIn("sift", adv[heads[0]:heads[1]])
+        self.assertNotIn("sift", text("help labs"))
+        self.assertEqual(text("help lib"), text("help library"))
+        self.assertEqual(text("lib"), text("help library"))
+        self.assertIn("sift split", text("help darkroom"))
+        text("labs off lib")
+        self.assertFalse(dsize.labs_on("library"))
+        self.assertIn("Unknown command", text("lib"))
+
+    def test_every_format_set_and_undo_gives_the_exact_file_back(self):
+        b = self.on()
+        before = self.hashes()
+        sound = [dsize.tag_info(self.song(i)) for i in range(5)]
+        self.assertEqual([i.why for i in sound], [None] * 5)
+        out = self.run_cmd(b, 'tags set here artist="Bj\u00f6rk" album=Post year=1995 track=3/11 genre=Pop', "TAG 5")
+        self.assertIn("5 of 5 changed", out)
+        for i in range(5):
+            f = self.tag(i)
+            self.assertEqual((f["artist"], f["album"], f["year"], f["track"], f["tracktotal"], f["genre"]),
+                             ("Bj\u00f6rk", "Post", "1995", "3", "11", "Pop"), self.names[i])
+        self.assertEqual(len(os.listdir(os.path.join(self.lib, "album"))), 5)      # no temporary file left
+        # the scan follows the new sizes
+        node = dsize.find_node(b.top_node, os.path.join(self.lib, "album"))
+        self.assertEqual(node.size, sum(os.path.getsize(self.song(i)) for i in range(5)))
+        out = self.run_cmd(b, "undo", "UNDO 5")
+        self.assertIn("5 of 5", out)
+        self.assertEqual(self.hashes(), before)
+
+    def test_nothing_changes_without_the_phrase(self):
+        b = self.on()
+        before = self.hashes()
+        for ans in ("", "y", "TAG 4", "tag 5"):
+            self.assertIn("Cancelled", self.run_cmd(b, "tags set here artist=X", ans))
+        self.assertEqual(self.hashes(), before)
+        self.run_cmd(b, "tags set here artist=X", "TAG 5")
+        self.assertIn("5 already have", self.run_cmd(b, "tags set here artist=X", "TAG 5"))
+
+    def test_damaged_copy_never_replaces_the_file(self):
+        b = self.on()
+        before = self.hashes()
+        with mock.patch.object(dsize, "_swap_in", side_effect=OSError("disk error")):
+            out = self.run_cmd(b, "tags set here artist=X", "TAG 5")
+        self.assertIn("FAILED", out)
+        self.assertIn("0 of 5 changed", out)
+        self.assertEqual(self.hashes(), before)
+
+    def test_bad_input_is_explained(self):
+        b = self.on()
+        self.run_cmd(b, "tags")
+        self.assertIn("not a tag dsize knows", self.run_cmd(b, "tags set 1 colour=red"))
+        self.assertIn("Year must look like", self.run_cmd(b, "tags set 1 year=soon"))
+        self.assertIn("outside 1-5", self.run_cmd(b, "tags set 9 title=x"))
+        self.assertIn("no show tag", self.run_cmd(b, "tags set 1 show=Lost"))
+        self.assertIn("Say which files", self.run_cmd(b, "tags set title=x"))
+
+    def test_read_only_files_are_left_out(self):
+        b = self.on()
+        os.chmod(self.song(0), stat.S_IREAD)
+        out = self.run_cmd(b, "tags set here artist=X", "TAG 4")
+        self.assertIn("read-only", out)
+        self.assertIn("4 of 4 changed", out)
+        self.assertNotIn("artist", self.tag(0))
+
+    def test_number_from_name_and_rename(self):
+        b = self.on()
+        self.run_cmd(b, "tags")
+        self.run_cmd(b, 'tags from name "%n - %t"', "TAG 5")
+        self.assertEqual((self.tag(1)["track"], self.tag(1)["title"]), ("2", "Song 2"))
+        self.run_cmd(b, "tags number all from 5 total", "TAG 5")
+        self.assertEqual((self.tag(0)["track"], self.tag(4)["track"], self.tag(4)["tracktotal"]), ("5", "9", "9"))
+        out = self.run_cmd(b, 'tags rename "%t (%n)"', "RENAME 5")
+        self.assertTrue(os.path.isfile(os.path.join(self.lib, "album", "Song 1 (05).flac")), out)
+        self.run_cmd(b, "undo", "UNDO 5")
+        self.assertTrue(os.path.isfile(self.song(0)))
+        self.assertIn("no artist tag", self.run_cmd(b, 'tags rename "%a - %t" here dry'))
+
+    def test_cue(self):
+        b = self.on()
+        self.make(os.path.join(self.lib, "album"), "a.cue", (
+            'REM GENRE Jazz\nREM DATE 1959\nPERFORMER "Miles"\nTITLE "Blue"\nFILE "x.wav" WAVE\n' + "".join(
+                '  TRACK %02d AUDIO\n    TITLE "Cue %d"\n    INDEX 01 00:00:00\n' % (i, i) for i in range(1, 6))).encode())
+        self.run_cmd(b, "tags from cue album/a.cue", "TAG 5")
+        f = self.tag(4)
+        self.assertEqual((f["title"], f["artist"], f["albumartist"], f["album"], f["year"], f["track"], f["tracktotal"]),
+                         ("Cue 5", "Miles", "Miles", "Blue", "1959", "5", "5"))
+
+    def test_save_and_load(self):
+        b = self.on()
+        self.run_cmd(b, "tags set here artist=X comment=old", "TAG 5")
+        self.assertIn("5 files listed", self.run_cmd(b, "tags save here list.csv"))
+        fn = os.path.join(self.lib, "list.csv")
+        with open(fn, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+        t, c = rows[0].index("title"), rows[0].index("comment")
+        for r in rows[1:]:
+            r[t], r[c] = "New; " + r[0], "-"
+        rows.append(["missing.mp3"] + [""] * (len(rows[0]) - 1))
+        with open(fn, "w", encoding="cp1252", newline="") as f:      # how Excel saves it in much of Europe
+            csv.writer(f, delimiter=";").writerows(rows)
+        out = self.run_cmd(b, "tags load list.csv", "TAG 5")
+        self.assertIn("missing.mp3", out)
+        self.assertEqual(self.tag(2)["title"], "New; " + self.names[2])
+        self.assertEqual(self.tag(2)["artist"], "X")                 # an unchanged cell
+        self.assertNotIn("comment", self.tag(2))
+
+    def test_covers(self):
+        b = self.on()
+        folder = os.path.join(self.lib, "album")
+        shutil.copyfile(os.path.join(LIBRARY, "cover.jpg"), os.path.join(folder, "cover.jpg"))
+        before = self.hashes()
+        out = self.run_cmd(b, "cover check")
+        self.assertIn("no cover", out)
+        self.assertIn("cover set A01 auto", out)
+        self.assertIn("5 of 5 changed", self.run_cmd(b, "cover set album 1 auto", "TAG 5"))
+        for i in range(5):
+            pic = dsize.tag_info(self.song(i), keep=True).pics[0]
+            self.assertEqual((pic["w"], pic["h"], pic["mime"]), (40, 30, "image/jpeg"), self.names[i])
+        with open(os.path.join(folder, "cover.jpg"), "rb") as f:
+            self.assertEqual(pic["data"], f.read())
+        self.assertIn("every one has a cover", self.run_cmd(b, "cover check"))
+        self.run_cmd(b, "tags")
+        with mock.patch.object(dsize, "open_report", lambda p: ""):
+            out = self.run_cmd(b, "cover 1")
+        self.assertIn("40 x 30", out)
+        with open(re.search(r"Cover page: (.*\.html)", out).group(1), encoding="utf-8") as f:
+            self.assertIn("data:image/jpeg;base64,", f.read())
+        self.run_cmd(b, "cover save 1")
+        self.assertTrue(os.path.isfile(os.path.join(folder, "folder.jpg")))
+        self.make(folder, "folder.jpg", b"mine")
+        self.assertIn("nothing is overwritten", self.run_cmd(b, "cover save 1"))
+        os.remove(os.path.join(folder, "folder.jpg"))
+        self.run_cmd(b, "cover remove 1", "TAG 1")
+        self.assertIn("1 of 5 songs have no cover", self.run_cmd(b, "cover check"))
+        self.run_cmd(b, "undo", "UNDO 1")
+        self.assertTrue(dsize.tag_info(self.song(0)).pics)
+        self.make(folder, "bad.jpg", b"not a picture")
+        self.assertIn("not a JPEG or PNG", self.run_cmd(b, "cover set 1 album/bad.jpg", "TAG 1"))
+        os.remove(os.path.join(folder, "bad.jpg"))
+        out = self.run_cmd(b, "history")
+        self.assertIn("tags changed", out)
+        self.assertEqual(set(self.hashes()), set(before))
+
+    def test_album_codes(self):
+        self.put("song.mp3", "other", "1.mp3")
+        b = self.on()
+        self.run_cmd(b, "tags set other album=Second", "TAG 1")
+        self.run_cmd(b, "tags")
+        self.run_cmd(b, "tags set 1-5 album=First", "TAG 5")
+        text = dsize._ANSI_RE.sub("", self.run_cmd(b, "tags"))
+        self.assertRegex(text, "A01  .*First")
+        self.assertRegex(text, "A02  .*Second")
+        self.run_cmd(b, "ls")                                   # the codes don't depend on the list on screen
+        self.assertIn("5 of 5 changed", self.run_cmd(b, "tags set A01 album=Renamed year=1959", "TAG 5"))
+        text = dsize._ANSI_RE.sub("", self.run_cmd(b, "tags"))
+        self.assertRegex(text, "A01  .*Renamed")                # a renamed album keeps its code
+        self.assertRegex(text, "A02  .*Second")
+        self.assertIn("Tags of 6 files", self.run_cmd(b, "tags set a01-a02 genre=X"))
+        self.assertIn("Tags of 6 files", self.run_cmd(b, "tags set A01 A02 genre=X"))
+        self.assertIn("no album A07", self.run_cmd(b, "tags set A07 genre=X", "TAG 1"))
+        self.assertIn("MOVE 1 ", self.run_cmd(b, "shelve music A02 to %s" % os.path.join(self.root, "M")))
+        self.assertRegex(dsize._ANSI_RE.sub("", self.run_cmd(b, "cover check")), "A02  .*Second")
+
+    def test_find_and_change_the_results(self):
+        b = self.on()
+        self.run_cmd(b, "tags")
+        self.run_cmd(b, "tags set 1-3 artist=\"Bj\u00f6rk\" year=1995", "TAG 3")
+        self.run_cmd(b, "tags set 4 artist=Moby year=1999 genre=Pop", "TAG 1")
+        for query, n in (("bjork", 3), ("artist=bjork year=1990-1995", 3), ("year=1999", 1), ("genre=", 4), ("moby pop", 1),
+                         ("cover=no", 5), ('"Song 2"', 1), ("year=1995 song.2", 0)):
+            out = self.run_cmd(b, "tags find %s" % query)
+            self.assertIn("%d of 5 files fit" % n if n else "Nothing fits", out, query)
+        self.run_cmd(b, "tags find artist=bjork")
+        self.assertIn("3 of 3 changed", self.run_cmd(b, "tags set all genre=Electronic", "TAG 3"))
+        self.assertIn("3 of 3 changed", self.run_cmd(b, 'tags replace artist "bj\u00f6rk" "B."', "TAG 3"))
+        self.assertEqual((self.tag(0)["artist"], self.tag(3)["artist"]), ("B.", "Moby"))
+        self.assertIn("Use:", self.run_cmd(b, "tags replace artist B. C."))
+        self.assertIn("not a tag dsize knows", self.run_cmd(b, "tags find colour=red"))
+
+    def test_any_picture_as_cover_and_cover_memory(self):
+        shutil.copyfile(os.path.join(LIBRARY, "cover.jpg"), self.put("cover.jpg", "scans", "IMG 77.jpg"))
+        self.make(os.path.join(self.lib, "scans"), "web.webp", b"RIFF1234WEBPVP8 ")
+        b = self.on()
+        self.run_cmd(b, "tags")
+        out = self.run_cmd(b, "cover images")
+        self.assertIn("2 pictures", out)
+        self.assertIn("can't be a cover", out)
+        with open(re.search(r"Cover page: (.*?\.html)", out).group(1), encoding="utf-8") as f:
+            self.assertIn("IMG%2077.jpg", f.read())
+        self.assertIn("no picture P09", self.run_cmd(b, "cover set A01 P09", "TAG 5"))
+        self.assertIn("not a JPEG or PNG", self.run_cmd(b, "cover set A01 P02", "TAG 5"))
+        self.assertIn("1 of 1 changed", self.run_cmd(b, "cover set 1 p01", "TAG 1"))         # the song numbers still work
+        self.assertIn("M01", self.run_cmd(b, 'cover mem add P01 "red one"'))
+        self.assertIn("already", self.run_cmd(b, "cover mem add 1"))                         # same picture: kept once
+        self.assertIn("red one", self.run_cmd(b, "cover mem"))
+        os.remove(os.path.join(self.lib, "scans", "IMG 77.jpg"))                             # memory has its own copy
+        b = self.browser()                                                                  # and outlives the session
+        self.run_cmd(b, "cd lib")
+        self.run_cmd(b, "tags")
+        self.assertIn("5 of 5 changed", self.run_cmd(b, "tags set A01 year=1959 cover=M01", "TAG 5"))
+        info = dsize.tag_info(self.song(4))
+        self.assertEqual((info.fields["year"], info.pics[0]["w"]), ("1959", 40))
+        self.run_cmd(b, "tags set A01 cover=", "TAG 5")
+        self.assertFalse(dsize.tag_info(self.song(4)).pics)
+        self.run_cmd(b, "cover mem note M01 blue sleeve")
+        self.assertIn("1 cover", self.run_cmd(b, "cover mem sleeve"))
+        self.assertIn("No cover in memory fits", self.run_cmd(b, "cover mem red"))
+        self.assertIn("Nothing was changed", self.run_cmd(b, "cover mem remove M01", "n"))
+        self.run_cmd(b, "cover mem remove M01", "y")
+        self.assertIn("No covers in memory", self.run_cmd(b, "cover mem"))
+        self.assertIn("no cover M01", self.run_cmd(b, "cover set A01 M01", "TAG 5"))
+
+    def test_mkv_is_explained(self):
+        b = self.on()
+        self.assertIn("You need it", self.run_cmd(b, "help mkv"))
+
+    def test_film_names(self):
+        n = dsize.film_name
+        d = os.path.join("x", "Films")
+        self.assertEqual(n(os.path.join(d, "The.Matrix.1999.1080p.BluRay.mkv")), {"title": "The Matrix", "year": "1999"})
+        self.assertEqual(n(os.path.join(d, "Blade Runner 2049 (2017).mkv")), {"title": "Blade Runner 2049", "year": "2017"})
+        self.assertEqual(n(os.path.join(d, "2012.2009.mkv")), {"title": "2012", "year": "2009"})
+        self.assertEqual(n(os.path.join("x", "Heat (1995)", "movie.mkv")), {"title": "Heat", "year": "1995"})
+        self.assertNotIn("year", n(os.path.join(d, "Holiday.avi")))
+        self.assertEqual(n(os.path.join(d, "Lost.S01E02E03.Pilot.720p.mkv")),
+                         {"show": "Lost", "season": "1", "episode": "2", "episode2": "3", "title": "Pilot"})
+        self.assertEqual(n(os.path.join("x", "Lost", "Season 2", "2x05 Found.mkv")),
+                         {"show": "Lost", "season": "2", "episode": "5", "title": "Found"})
+
+    def test_names_windows_accepts(self):
+        self.assertEqual(dsize.lib_name("AC/DC: Live?"), "AC-DC - Live")
+        self.assertEqual(dsize.lib_name("CON"), "_CON")
+        self.assertEqual(dsize.lib_name("The End..."), "The End")
+
+    def test_shelve_music_and_undo(self):
+        b = self.on()
+        folder = os.path.join(self.lib, "album")
+        self.run_cmd(b, "tags set here album=Post: Live? albumartist=AC/DC year=1995", "TAG 5")
+        self.run_cmd(b, 'tags from name "%n - %t" here', "TAG 5")
+        self.put("song.mp3", "loose.mp3")
+        self.make(folder, "cover.jpg")
+        self.make(folder, "notes.docx")
+        before = self.hashes()
+        dest = os.path.join(self.root, "My Music")
+        out = self.run_cmd(b, "shelve music %s" % dest, "MOVE 5")
+        self.assertIn("Cancelled", out)
+        self.assertIn("no album tag", out)
+        self.assertEqual(self.hashes(), before)
+        out = self.run_cmd(b, "shelve music %s" % dest, "MOVE 6")
+        new = os.path.join(dest, "AC-DC", "Post - Live (1995)")
+        self.assertEqual(sorted(os.listdir(new)), ["01 Song 1.flac", "02 Song 2.mp3", "03 Song 3.m4a", "04 Song 4.ogg",
+                                                   "05 Song 5.opus", "cover.jpg"], out)
+        self.assertTrue(os.path.isfile(os.path.join(folder, "notes.docx")))        # not music: stays
+        self.assertTrue(os.path.isfile(os.path.join(self.lib, "loose.mp3")))
+        self.run_cmd(b, "cd ..")
+        self.assertIn("6 already in the right place", self.run_cmd(b, "shelve music \"My Music\" to \"My Music\""))
+        self.run_cmd(b, "undo", "UNDO 6")
+        self.assertEqual(self.hashes(), before)
+
+    def test_shelve_various_artists_discs_and_other_orders(self):
+        for d in (1, 2):
+            for i in (1, 2):
+                self.put("song.mp3", "box", "CD %d" % d, "%d.mp3" % i)
+        self.put("cover.jpg", "box", "cover.jpg")
+        b = self.on()
+        self.run_cmd(b, "tags box")
+        self.run_cmd(b, "tags set all album=Box title=T", "TAG 4")
+        self.run_cmd(b, "tags number all", "TAG 4")
+        self.run_cmd(b, "tags set 1 artist=One", "TAG 1")
+        self.run_cmd(b, "tags set 2-4 artist=Two", "TAG 3")
+        dest = os.path.join(self.root, "M")
+        out = self.run_cmd(b, "shelve music box to %s copy" % dest, "y")
+        self.assertEqual(sorted(os.listdir(os.path.join(dest, "Various Artists", "Box"))),
+                         ["1-01 T.mp3", "1-02 T.mp3", "2-01 T.mp3", "2-02 T.mp3", "cover.jpg"], out)
+        self.assertEqual(len(os.listdir(os.path.join(self.lib, "box", "CD 1"))), 2)       # copy leaves them
+        self.assertIn(os.path.join("One", "Box"), self.run_cmd(b, "shelve music box to %s by artist" % dest))
+        self.assertIn("Unknown year", self.run_cmd(b, "shelve music box to %s by year" % dest))
+        self.assertIn("shelve music sorts", self.run_cmd(b, "shelve music box to %s by mood" % dest))
+        out = self.run_cmd(b, "shelve music box to %s names" % os.path.join(self.root, "N"), "MOVE 5", "y")
+        self.assertFalse(os.path.exists(os.path.join(self.lib, "box")), out)
+        box = os.path.join(self.root, "N", "Various Artists", "Box")
+        self.assertEqual(sorted(os.listdir(box)), ["CD 1", "CD 2", "cover.jpg"])
+        self.assertEqual(sorted(os.listdir(os.path.join(box, "CD 2"))), ["1.mp3", "2.mp3"])
+
+    def test_shelve_movies(self):
+        self.put("film.mp4", "in", "Heat.1995.1080p.mp4")
+        self.make(os.path.join(self.lib, "in"), "Heat.1995.1080p.en.srt")
+        self.put("film.mp4", "in", "holiday.mp4")
+        self.put("film.mkv", "in", "Lost", "Season 1", "Lost.S01E02.mkv")
+        b = self.on()
+        dest = os.path.join(self.root, "Films")
+        out = self.run_cmd(b, "shelve movies %s" % dest, "MOVE 3", "y")
+        self.assertIn("no year", out)
+        for p in (("Heat (1995)", "Heat (1995).mp4"), ("Heat (1995)", "Heat (1995).en.srt"),
+                  ("Lost", "Season 01", "Lost S01E02.mkv")):
+            self.assertTrue(os.path.isfile(os.path.join(dest, *p)), out)
+        self.assertTrue(os.path.isfile(os.path.join(self.lib, "in", "holiday.mp4")))
+        self.assertFalse(os.path.exists(os.path.join(self.lib, "in", "Lost")))
+
+    def test_mp4_film_tags(self):
+        p = self.put("film.mp4", "in", "Heat.1995.1080p.mp4")
+        sha = dsize.full_hash(p)
+        b = self.on()
+        self.run_cmd(b, "tags from name in", "TAG 1")
+        f = dsize.tag_info(p).fields
+        self.assertEqual((f["title"], f["year"]), ("Heat", "1995"))
+        self.run_cmd(b, "undo", "UNDO 1")
+        self.assertEqual(dsize.full_hash(p), sha)
+
+    def test_mkv_needs_mkvtoolnix(self):
+        self.put("film.mkv", "in", "Heat (1995).mkv")
+        b = self.on()
+        with mock.patch.object(dsize, "app_ready", lambda n, quiet=True: None):
+            self.assertIn("free MKVToolNix", self.run_cmd(b, "tags from name in", "TAG 1"))
+
+    @unittest.skipUnless(shutil.which("mkvpropedit"), "MKVToolNix is not installed")
+    def test_mkv_tags(self):
+        p = self.put("film.mkv", "in", "Heat (1995).mkv")
+        b = self.on()
+        self.run_cmd(b, "apps test mkvtoolnix")
+        self.assertIn("1 of 1 changed", self.run_cmd(b, "tags from name in", "TAG 1"))
+        f = dsize.tag_info(p).fields
+        self.assertEqual((f["title"], f["year"]), ("Heat", "1995"))
+        self.run_cmd(b, "undo", "UNDO 1")
+        self.assertNotIn("title", dsize.tag_info(p).fields)
+
+    def test_ratings_and_mem_follow_a_changed_file(self):
+        b = self.on()
+        self.run_cmd(b, "tags")
+        self.run_cmd(b, "rate 1 4")
+        self.run_cmd(b, "mem add 1")
+        self.run_cmd(b, "tags set 1 artist=X", "TAG 1")
+        self.assertEqual(dsize.review_store().get(self.song(0))["size"], os.path.getsize(self.song(0)))
+        self.assertEqual(b._mem_load()[0]["size"], os.path.getsize(self.song(0)))
+        self.assertIn("artist", dsize.tag_info(self.song(0)).fields)
+
+
+class PstermTest(Base):
+    """2.2.1: a PowerShell window from dsize."""
+
+    def test_opens_here_and_runs_what_was_typed(self):
+        b = self.browser()
+        with mock.patch("subprocess.Popen") as popen, mock.patch.object(dsize, "IS_WIN", True), \
+                mock.patch.object(dsize, "is_elevated", lambda: False):
+            self.run_cmd(b, "psterm")
+            self.assertEqual(popen.call_args[0][0][-1], "-NoExit")
+            self.assertEqual(os.path.normcase(popen.call_args[1]["cwd"]), os.path.normcase(self.root))
+            out = self.run_cmd(b, 'psterm run winget install "Some App"')
+            self.assertEqual(popen.call_args[0][0][-2:], ["-Command", 'winget install "Some App"'])
+            self.assertIn("no control over", out)
+            self.assertIn("powershell.exe", popen.call_args[0][0][0])
+            popen.reset_mock()
+            self.assertIn("Use:", self.run_cmd(b, "psterm winget list"))
+            self.assertFalse(popen.called)
+
+    @unittest.skipUnless(dsize.IS_WIN, "Windows only")
+    def test_quotes_reach_powershell(self):
+        import subprocess
+        got = subprocess.run(dsize.psterm_args("Write-Output \"a b\" 'c  d'; exit"), stdout=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL, timeout=120)
+        self.assertEqual(got.stdout.decode().split("\n")[0].strip(), "a b")
+        self.assertIn(b"c  d", got.stdout)
+
+
+class AssistantTest(Base):
+    """2.2.1: help asst on - a second window with the help of the command in use."""
+
+    def tearDown(self):
+        for p in __import__("glob").glob(dsize.asst_file("*", "*")):
+            os.remove(p)
+        Base.tearDown(self)
+
+    def test_topic_follows_the_command(self):
+        b = self.browser()
+        t = b._asst_topic
+        self.assertEqual(t("dupes keep new")[0], "dupes keep")
+        self.assertIn("dupes", t("dupes")[1])
+        for line in ("3", "..", "cd x", "C:\\Users" if dsize.IS_WIN else "/tmp"):
+            self.assertEqual(t(line)[0], "cd", line)
+        self.assertEqual(t("help move")[0], "move")
+        self.assertEqual(t("help asst on")[0], "ready")
+        for line in ("", "nonsense", "sift", "tags find x"):              # unknown or switched off: leave the view alone
+            self.assertIsNone(t(line), line)
+        dsize.labs_set("library", True)
+        dsize.labs_set("darkroom", True)
+        title, text = t("tags find miles")
+        self.assertEqual(title, "tags find")
+        self.assertIn("tags find", text)
+        self.assertNotIn("tags number", text)
+        self.assertEqual(t("sift raw apart")[0], "sift raw")
+        self.assertIn("yellow badge", t("sift raw apart")[1])
+        self.assertGreater(len(t("tags")[1]), len(text))
+
+    def test_on_off_and_follow(self):
+        b = self.browser()
+        self.assertIn("It is off", self.run_cmd(b, "help asst"))
+        opened = []
+        with mock.patch.object(dsize, "IS_WIN", False):
+            self.assertIn("Windows only", self.run_cmd(b, "help asst on"))
+
+        def fake(ident):
+            opened.append(ident)
+        with mock.patch.object(dsize, "open_asst", fake), mock.patch.object(dsize, "asst_tidy", lambda: None), \
+                mock.patch.object(dsize, "_proc_exe", lambda p: ("", 1, False)):
+            real = dsize.IS_WIN
+            dsize.IS_WIN = True
+            try:
+                with mock.patch.object(dsize, "asst_alive", lambda i: bool(opened)):
+                    self.assertIn("window is open", self.run_cmd(b, "help asst on"))
+                    self.assertIn("open already", self.run_cmd(b, "help asst on"))
+            finally:
+                dsize.IS_WIN = real
+        self.assertEqual(len(opened), 1)
+        path = dsize.asst_file(opened[0])
+        b.precmd("top 5")
+        self.assertEqual(dsize.asst_read(path)["title"], "top")
+        b.precmd("nonsense")
+        self.assertEqual(dsize.asst_read(path)["title"], "top")
+        with mock.patch.object(dsize, "asst_alive", lambda i: True):
+            self.assertIn("is closed", self.run_cmd(b, "help asst off"))
+        self.assertFalse(os.path.exists(path))
+        b.precmd("ls")                                                     # off: nothing is written any more
+        self.assertFalse(os.path.exists(path))
+
+    def test_wraps_for_a_narrow_window(self):
+        text = "one [a|b]        first words that go on for quite a while\n                 second line\ntwo   other"
+        self.assertEqual(dsize.asst_lines(text, 200), text.splitlines())
+        out = dsize.asst_lines(text, 40)
+        self.assertTrue(all(len(x) < 40 for x in out))
+        self.assertIn("    second line", out)
+
+    def _viewer(self, ident):
+        import subprocess
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        return subprocess.Popen([sys.executable, os.path.abspath(dsize.__file__), "--asst", ident, "--no-wt"],
+                                stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, env=env)
+
+    def _wait(self, what, seconds=20):
+        end = time.time() + seconds
+        while time.time() < end and not what():
+            time.sleep(0.05)
+        self.assertTrue(what())
+
+    def test_viewer_shows_and_ends_with_the_main_window(self):
+        ident = "0123456789abcdef"
+        self.assertTrue(dsize.asst_write(ident, "first", "help one"))
+        p = self._viewer(ident)
+        try:
+            self._wait(lambda: dsize.asst_alive(ident))
+            time.sleep(1)
+            dsize.asst_write(ident, "second", "help two")
+            time.sleep(1.5)
+            dsize.asst_forget(ident)
+            out = p.communicate(timeout=20)[0].decode("utf-8")
+        finally:
+            p.kill()
+        self.assertEqual(out.count("help one"), 1)                         # drawn once per command
+        self.assertEqual(out.count("help two"), 1)
+        self.assertEqual(p.returncode, 0)
+        self.assertFalse(dsize.asst_alive(ident))
+
+    @unittest.skipUnless(dsize.IS_WIN, "Windows only")
+    def test_a_real_window_opens_and_closes(self):
+        ident = "fedcba9876543210"
+        self.assertTrue(dsize.asst_write(ident, "first", "help one"))
+        self.assertIsNone(dsize.open_asst(ident))
+        self._wait(lambda: dsize.asst_alive(ident), 40)
+        dsize.asst_forget(ident)
+        self._wait(lambda: not dsize.asst_alive(ident))

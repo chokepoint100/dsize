@@ -4,6 +4,58 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.2.1] - 2026-12-29
+
+The Windows test of 2.2 passed, apart from one step whose instructions weren't clear. This release takes in the notes from that test. Everything under Library is still experimental and off until you switch it on.
+
+### Added
+- **Album codes.** `tags` gives every album a code, A01, A02 and so on, that means all its songs in every `tags`, `cover` and `shelve` command: `tags set A01 year=1959`, `cover set A02 auto`, `shelve music A01-A03 to D:\Music`. An album keeps its code until dsize closes, also after its name was changed. Two disc folders of one album share a code.
+- **`tags find`** searches all tags and file names from the current folder down (`tags find miles blue`), or only certain tags (`tags find artist="miles" year=1950-1959`, `genre=` for the ones without a genre, `cover=no`). Capitals and accents don't matter. The results are a numbered list, so `tags set all ...` changes them together. **`tags replace artist "old" "new"`** changes words inside a tag.
+- **`cover images`** finds every picture in the folder and below, whatever its name, shows them on a page and gives each a code: `cover set A01 P03`.
+- **`cover mem`** keeps covers with a comment, also after dsize closes: `cover mem add P03 "comment"`, then `cover set A01 M01` or `tags set A01 year=1959 cover=M01`. dsize keeps its own copy in its data folder.
+- **`psterm`** opens a PowerShell window in the current folder, and `psterm run <command>` runs a command in it, for example `psterm run winget install MoritzBunkus.MKVToolNix`. dsize runs only what was typed, and repeats the note about other people's downloads before an install. This is a normal command, not a Labs one.
+- **`help asst on`** opens the assistant: a second, small window that shows only the help of the command in use in the main window, down to the part that fits (`tags find` shows the entry about `tags find`). It changes when another command is entered. It only shows help and can't control dsize. `help asst off` closes it, and so does quitting dsize. This is a normal feature, not a Labs one. Windows only.
+- **`sift raw apart`** (Darkroom) rates a RAW file and its JPEG separately: two items, the JPEG first, then the RAW. RAW files are then marked: a yellow RAW badge and frame on the page (a screen reader hears "RAW file"), `[RAW]` in mpv and at the dsize prompt. `sift split` sorts each file by its own rating. `sift raw together`, the default, makes them one item again; pairs with two different ratings stay two items, so no rating is lost. It also works while a session is open.
+- **`help mkv`** explains what MKV files are and when MKVToolNix is worth installing.
+
+### Changed
+- `tags from name` says what it does before the preview, and its help has examples.
+- `cover mem` now means the cover memory. The covers of the files in the mem basket: `cover show mem`.
+
+- `.xmp` sidecars when RAW and JPEG are rated separately: `IMG_1.xmp` belongs to the RAW file, and the JPEG gets `IMG_1.JPG.xmp`. `sift rejects` and `sift split` leave the RAW's sidecar with the RAW.
+
+### Tested
+- 13 new tests (472 in all). GitHub's Windows machine also opens the real assistant window, checks that it follows two commands, and that it closes with dsize. Windows retest: windows-retest-2.2.1.md.
+
+## [2.2] - 2026-12-27
+
+Library: the second Labs feature. It shows and changes the tags and covers inside music and films, and sorts the files into folders by them. **It is experimental and off until you switch it on** (`labs on library`, then type `ENABLE LIBRARY`); while it is off, its commands don't exist and nothing about dsize changes.
+
+### Added
+- **`tags`**: a numbered list of the music and films in a folder, album by album, with track, title, artist, cover size and format, and what is missing. `tags 3` shows every tag of one file.
+  - `tags set 1-12 album="..." year=2001` changes one file or many; `tags set album 3 ...` a whole album. An empty value takes a tag off.
+  - `tags number`, `tags from name "%n - %t"` (without a pattern: films get title and year, episodes show, season and episode, songs only what is empty), `tags from cue album.cue`, and `tags rename "%n %t"` (the existing rename, with its preview and `RENAME n`).
+  - `tags save` writes a table for Excel; `tags load` reads it back, matched by file name. This is how tags you looked up yourself get in: dsize never goes online.
+- **`cover`**: shows the covers inside files on a page. `cover set <#s|album 3> <picture>` puts in a JPEG or PNG you downloaded, `auto` uses the `cover.jpg` or `folder.jpg` next to the songs. `cover save`, `cover remove`, and `cover check` (albums without a cover, mixed covers, and pictures many portable players can't show).
+- **`shelve music <folder>`** sorts by tags into `Album Artist\Album (Year)\01 Title.flac`, or `by artist`, `by albumartist`, `by year`. Covers, cue sheets, logs and lyrics go along. **`shelve movies <folder>`** sorts into `Title (Year)\Title (Year).mkv` and `Show\Season 01\Show S01E02.mkv`; subtitles and posters go along. `names` keeps the file names, `copy` copies.
+- Tags are written in MP3, FLAC, M4A/MP4/MOV, Ogg Vorbis and Opus by dsize itself. MKV needs the free MKVToolNix, a new optional helper app (`apps get mkvtoolnix`: dsize says which download fits the PC and opens the official page, you install it). WAV, AIFF, APE, WavPack, WMA, AVI and WebM are shown only.
+
+### Safety
+- Every change shows old and new values first and needs a typed `TAG n`; moves need the usual `MOVE n`. `undo` takes both back.
+- dsize writes the new tags into a copy, reads it back, checks that the sound and picture are byte for byte the same, and only then lets it take the old file's place. `undo` rebuilds the exact old file and checks it by SHA-256. MKV files are changed in place by MKVToolNix and read again; there `undo` puts the old tags and cover back.
+- Read-only, online-only and protected files and links are left out, with the reason.
+- Ratings, the mem basket and the FLAC verdicts still recognise a file after its tags changed.
+
+### Changed
+- `labs`, `apps` and `help` now handle more than one Labs feature; each shows only what is switched on.
+- In `help` and `help adv`, Labs has a section with only its own commands (`labs`, `labs on`, `labs off`), and Darkroom and Library each have their own section under it.
+- `lib` is short for `library`: `labs on lib`, `help lib`. `lib` or `library` on its own shows the Library help, `darkroom` the Darkroom help.
+
+### Tested
+- 20 new tests (459 in all) with small generated sound and film files: every format there and back, damaged copies, covers, cue sheets, Excel tables, shelving and undo.
+- During development each format was also compared with FFmpeg (the decoded sound and picture stay the same) and read back with another tag library.
+- Not tested yet: Windows with real players and a real collection. Windows retest: windows-retest-2.2.md.
+
 ## [2.1.4] - 2026-12-26
 
 The Windows retest of 2.1.3 was all OK, screen reader included. This release takes in its two notes, both about Dee.
