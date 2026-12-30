@@ -11,7 +11,8 @@ Start dsize and scan a whole drive.
 - [ ] Go to a folder with a few files of several GB, `ls files`, then `copy 1-3 D:\tiptest`. After 10 seconds the bubble shows the same line with `fast` at the end.
 - [ ] Type the line from the bubble with another folder, for example `copy 1-3 D:\tiptest2 fast`. It is quicker, and there is no bubble. Note both times: ____
 - [ ] `dupes all` on a big folder or drive: if a bubble comes, it names `min 10mb` or `min 100mb` and how many files that leaves.
-- [ ] No bubble comes twice in one command, and none comes for quick commands.
+- [ ] Do the same slow copy once more, with another folder: the bubble comes again. It comes every time until `tips off`.
+- [ ] Quick commands get no bubble.
 - [ ] The bubble's frame is closed and straight, also in a narrow window.
 - [ ] `anim off`, then a slow copy again: the tip comes as plain text lines, starting with "Tip from Dee". Then `anim on`.
 - [ ] `tips off`, then a slow copy: no tip. `tips on` turns them on again.

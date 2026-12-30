@@ -7,7 +7,7 @@ Each entry lists what changed, why, and how it was tested.
 ## [2.2.6] - 2026-12-30
 
 ### Added
-- **Dee's speed tips.** When something takes longer than 10 seconds and dsize knows a faster way, Dee says so in a speech bubble above the progress line: what to type, and what it costs. Once per command, and nothing changes by itself. With `anim off` or in plain mode it is ordinary text. `tips off` stops them, and dsize remembers that.
+- **Dee's speed tips.** When something takes longer than 10 seconds and dsize knows a faster way, Dee says so in a speech bubble above the progress line: what to type, and what it costs. This happens every time it applies, until `tips off`, which dsize remembers. Nothing changes by itself. With `anim off` or in plain mode it is ordinary text.
 - Only ways that were measured to be faster get a tip:
   - `delete` and `perma`: the same line with `fast`. For the Recycle Bin only when the checks take a good part of the time.
   - `copy`, `collect` and moves to another drive, with files of 1 MB or more on average: `fast` at the end.
@@ -17,7 +17,7 @@ Each entry lists what changed, why, and how it was tested.
   - A scan of an NVMe SSD: `threads 4`.
 
 ### Tested
-- 11 new tests (548 in all). Windows retest: windows-retest-2.2.6.md.
+- 13 new tests (550 in all). Windows retest: windows-retest-2.2.6.md.
 
 ## [2.2.5] - 2026-12-30
 

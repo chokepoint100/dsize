@@ -8282,7 +8282,7 @@ class SpeedTips(Base):
                 mock.patch("builtins.input", lambda p="": next(it, "")), contextlib.redirect_stdout(out):
             b.onecmd(line)
         self.assertIsNone(dsize.SlowTip.now)
-        self.assertFalse(dsize.SlowTip.said)
+        self.assertEqual(dsize.SlowTip.said, ())
         return out.getvalue()
 
     def _slow(self, name, sec=0.4):
@@ -8302,6 +8302,21 @@ class SpeedTips(Base):
         self.assertIn("But: files that changed", out)
         self.assertEqual(out.count("faster way"), 1)
         self.assertIn("2 of 2 done", out)
+
+    def test_the_tip_comes_every_time_until_tips_off(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        with self._slow("disk_mark"):
+            for _ in range(3):
+                self.assertEqual(self._tty(b, "perma 1", "").count("faster way"), 1)
+            self.run_cmd(b, "tips off")
+            self.assertNotIn("faster way", self._tty(b, "perma 1", ""))
+
+    def test_two_different_tips_in_one_command(self):
+        with mock.patch.object(dsize.T, "tty", True), mock.patch.object(dsize.SlowTip, "AFTER", 0):
+            for how, comes in (("one", True), ("one", False), ("two", True)):
+                dsize.SlowTip.arm(how, "g.", "c.")
+                self.assertEqual(bool(dsize.SlowTip.take()), comes)
 
     def test_quick_work_fast_way_and_tips_off_say_nothing(self):
         b = self.browser()

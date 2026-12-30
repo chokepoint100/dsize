@@ -1393,17 +1393,18 @@ def whois_dee():
 
 class SlowTip(object):
     """2.2.6 (Chokepoint Labs): when a job takes longer than AFTER seconds and dsize knows a faster way, Dee says so
-    once, in a speech bubble above the progress line: what to type, and what it costs.
+    in a speech bubble above the progress line: what to type, and what it costs. Every time it applies, until
+    tips off; only the same tip isn't repeated while one command runs.
     A job calls SlowTip.arm() when its work (not its question) begins. Only ways that were measured to be faster get a
     tip; `when` is a last check at the moment the tip is due. Live and Waiting ask take() while they draw.
     Without faces or animation it is plain text, for screen readers. tips off: never."""
     AFTER = 10.0
     now = None                            # (due time, how, gain, caveat, when)
-    said = False                          # one tip per command
+    said = ()                             # what this command's tips named so far
 
     @classmethod
     def arm(cls, how, gain, caveat, when=None):
-        if not cls.said and T.tty and load_settings().get("tips") != "off":
+        if how not in cls.said and T.tty and load_settings().get("tips") != "off":
             cls.now = (time.time() + cls.AFTER, how, gain, caveat, when)
 
     @classmethod
@@ -1413,7 +1414,7 @@ class SlowTip(object):
 
     @classmethod
     def reset(cls):
-        cls.now, cls.said = None, False
+        cls.now, cls.said = None, ()
 
     @classmethod
     def take(cls):
@@ -1428,7 +1429,7 @@ class SlowTip(object):
             text = cls.text(*tip[1:4])
         except Exception:                 # a tip never disturbs the job
             return None
-        cls.said = True
+        cls.said += (tip[1],)
         return text
 
     @staticmethod
@@ -21134,7 +21135,8 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
 
     def do_tips(self, arg):
         """tips [on|off]   Dee's speed tips: when something takes longer than 10 seconds and dsize knows a faster
-                 way, Dee says what to type and what it costs. Nothing changes by itself. Remembered."""
+                 way, Dee says what to type and what it costs, every time, until  tips off . Nothing changes
+                 by itself. Remembered."""
         a = arg.strip().lower()
         if a not in ("on", "off"):
             print(T.hint("Now: %s.  Use:  tips on  |  tips off" % (load_settings().get("tips") or "on")))
