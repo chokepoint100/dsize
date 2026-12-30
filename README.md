@@ -62,7 +62,7 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 | Go back | `prev` / `next` (like a browser), `goto <code>` (every list has a short code on its title line) |
 | Sort and filter | `sort <size\|date\|name\|ext\|type\|rating> [asc\|desc]`, `lookup <words>`, `limit [t\|b] [s\|a\|d\|n\|f] [n]` on any list, `more [n]` / `all` for the rest of a long list |
 | Open | `open <#\|path>` (default app, or Explorer for a folder), `show <#\|path>` (Explorer with the item selected) |
-| Analyse | `top [n]`, `old [6m\|2y]`, `find <pattern>`, `ext`, `age`, `hogs`, `offenders`, `info`, `diff` |
+| Analyse | `top [n]`, `old [6m\|2y]`, `find <pattern> [exc <folders>]`, `ext`, `age`, `hogs`, `offenders`, `info`, `diff` |
 
 **Find clutter**
 

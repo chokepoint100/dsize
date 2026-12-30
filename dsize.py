@@ -41,7 +41,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.2.2"
+VERSION = "2.2.3"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -22773,22 +22773,128 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         for i, (sz, mt, p) in enumerate(rows, 1):
             print("%s  %s %s  %s" % (self._rn(i, p), T.size(hs(sz)), T.date(fd(mt)), p))
 
+    EXC_RE = re.compile(r'"[^"]*"?|(?<!\S)(?:exc|except|exclude|excluding)(?=\s+\S)', re.I)
+
+    def _split_exc(self, arg):
+        """2.2.3: '.mp4 exc "old one" exc D:\\x' -> ('.mp4', ['"old one"', 'D:\\x']). The words inside quotes never
+        count as the exc word, so  find "my exc file"  still looks for that name."""
+        cuts = [m for m in self.EXC_RE.finditer(arg) if not m.group().startswith('"')]
+        if not cuts:
+            return arg.strip(), []
+        ends = [m.start() for m in cuts[1:]] + [len(arg)]
+        return arg[:cuts[0].start()].strip(), [arg[m.end():e].strip() for m, e in zip(cuts, ends)]
+
+    def _exc_node(self, text):
+        """The scanned folder a name (from the current folder) or a path means, or None."""
+        for t in (text, text.lstrip("\\/")):        # \old  is also taken as the folder old in here
+            if t:
+                node = find_node(self.top_node, os.path.join(self.cur.path(), t))
+                if node is not None:
+                    return node
+        return None
+
+    def _exc_folders(self, text):
+        """The folders in the text after exc -> ([paths], None) or (None, the part that is no folder). Several are
+        separated by spaces or commas. Names with spaces need no quotes: the longest text that is a folder wins."""
+        out = []
+        for m in re.finditer(r'"([^"]*)"?|[^"]+', text):
+            part = (m.group(1) if m.group().startswith('"') else m.group()).strip(" \t,")
+            quoted = m.group().startswith('"')
+            while part:
+                ends = [len(part)] if quoted else [len(part)] + [x.start() for x in re.finditer(r"[\s,]+", part)][::-1]
+                hit = None
+                for e in ends:
+                    node = self._exc_node(part[:e])
+                    if node is not None:
+                        hit = e, node.path()
+                        break
+                if hit is None:                     # a real folder outside this scan is no mistake, only needless
+                    for e in ends:
+                        if os.path.isabs(part[:e]) and os.path.isdir(lp(part[:e])):
+                            hit = e, os.path.normpath(part[:e])
+                            break
+                if hit is None:
+                    return None, part if quoted else part.split(",")[0].strip()
+                out.append(hit[1])
+                part = part[hit[0]:].strip(" \t,")
+        return out, None
+
     def do_find(self, arg):
         """find <pattern>   search big files by wildcard, e.g. find *.iso or find *setup*
                  In this folder and below; * is any text, ? one character. Without * it finds the word anywhere in the
                  name: find setup. Only files the scan lists (10 MB and more). The first 50 are shown, biggest first;
-                 print saves all of them. For folders by name use scour, for every file here ls files deep."""
-        pat = arg.strip().lower() or "*"
+                 print saves all of them. For folders by name use scour, for every file here ls files deep.
+find <pattern> exc <folder> [folder ...]   the same, but leave out these folders and everything in them
+                 A folder is a name in the folder you are in, or a full path:  find .mp4 exc old_videos
+                 Several, with spaces or commas between them:  find .mp4 exc old_videos, D:\\Backup\\Phone
+                 If two names could be read as one, put each in quotes:  find .mp4 exc "old videos" "phone"
+                 When a folder can't be found, nothing is listed, so a typing mistake never goes unnoticed.
+                 except and exclude work too. To look for the word exc itself:  find "my exc file" """
+        pat, parts = self._split_exc(arg)
+        out, names = [], []                 # 2.2.3: folders to leave out, as normcased "path\" and as shown
+        base = os.path.normcase(self.cur.path()).rstrip("\\/") + os.sep
+        for part in parts:
+            paths, bad = self._exc_folders(part)
+            if paths is None:
+                print(T.hint("No folder '%s' in this scan, so nothing was searched. Give a folder name from here (see ls)"
+                             " or a full path." % bad))
+                return
+            for p in paths:
+                low = os.path.normcase(p).rstrip("\\/") + os.sep
+                if base.startswith(low):
+                    print(T.hint("%s is the folder you are in, or one above it: leaving it out would leave nothing to"
+                                 " search." % p))
+                    return
+                if low in out:
+                    continue
+                if not low.startswith(base):
+                    print(T.c("meta", "%s is not below this folder, so there is nothing to leave out there." % p))
+                    continue
+                out.append(low)
+                names.append(p)
+        if len(pat) > 1 and pat[0] == pat[-1] == '"':
+            pat = pat[1:-1]
+        pat = pat.strip().lower() or "*"
         if not any(ch in pat for ch in "*?"):
             pat = "*" + pat + "*"
         rows = [b for b in self._big_here() if fnmatch.fnmatch(os.path.basename(b[2]).lower(), pat)]
+        left = []
+        if out:
+            keep = []
+            for r in rows:
+                (left if os.path.normcase(r[2]).startswith(tuple(out)) else keep).append(r)
+            rows = keep
         rows.sort(reverse=True)
-        self.remember('find %s in %s' % (pat, self.cur.path()), [('file', a, b, c) for a, b, c in rows])
+        self.remember('find %s in %s%s' % (pat, self.cur.path(), " exc " + ", ".join(names) if names else ""),
+                      [('file', a, b, c) for a, b, c in rows])
         print("%s%d matches, %s total%s" % (C["b"], len(rows), hs(sum(r[0] for r in rows)), C["x"]))
+        if names:
+            print(T.c("meta", "  (left out %d more, %s, in: %s)" % (len(left), hs(sum(r[0] for r in left)),
+                                                                   ", ".join(names))))
         if len(rows) > 50:
             print('  (showing 50 - use print to save all %d, or move/delete work on all of them)' % len(rows))
         for i, (sz, mt, p) in enumerate(rows[:50], 1):
             print("%s  %s %s  %s" % (self._rn(i, p), T.size(hs(sz)), T.date(fd(mt)), p))
+
+    def complete_find(self, text, line, begidx, endidx):
+        """Tab after exc: folders here, or a path (names with spaces too)."""
+        try:
+            m = None
+            for m in re.finditer(r"\s(?:exc|except|exclude|excluding)\s+", line[:endidx], re.I):
+                pass
+            if m is None:
+                return []
+            tail = re.split(r'"\s+|,\s*', line[m.end():endidx])[-1].lstrip().lstrip('"')
+            for d in (tail, text.lstrip('"')):      # the whole name so far, else a new folder after a space
+                cands = self._path_cands(d) if any(ch in d for ch in "\\/:") else [k + os.sep for k in self.cur.children]
+                off = len(d) - len(text.lstrip('"'))
+                got = [c[off:] for c in cands if c.lower().startswith(d.lower())]
+                if got:
+                    q = '"' if text.startswith('"') else ""
+                    return sorted((q + g for g in got), key=str.lower)[:200]
+            return []
+        except Exception:
+            return []
 
     def do_ext(self, arg):
         """ext [n]      space by file type across the whole scan (default 25)
@@ -30712,7 +30818,7 @@ help asst off   (in the main window) closes the assistant; it also closes when y
               " (help limit) | more [n] (the next 20 rows of the list on screen) | all (every row)" % (C["b"], C["x"]))
         print("%sOpen    %s  open <#|path> (default app / folder) | show <#|path> (Explorer, item selected)"
               "   - from any numbered list" % (C["b"], C["x"]))
-        print("%sAnalyse %s  top [n] | old [6m|2y] [n] | find <pattern> | ext | age | hogs | offenders | info | diff [n]"
+        print("%sAnalyse %s  top [n] | old [6m|2y] [n] | find <pattern> [exc <folders>] | ext | age | hogs | offenders | info | diff [n]"
               % (C["b"], C["x"]))
         builtins.print(T.c("meta", "-- Find clutter --"))
         print("%sFind    %s  scour <name words> [exact] [in here|#|folder] (folders by name) | inactive <12m|2y> [all]"

@@ -4,6 +4,18 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.2.3] - 2026-12-30
+
+### Added
+- **`find` can leave folders out**: `find .mp4 exc old_videos` lists every match except the ones in that folder and below it. Several folders go one after another, with spaces or commas between them: `find .mp4 exc old_videos, D:\Backup\Phone`. A folder is a name in the current folder or a full path; names with spaces need no quotes. `except` and `exclude` work too, and Tab completes the folders. A line below the total says how many matches were left out, and where.
+- If one of the folders can't be found, nothing is listed and dsize names it, so a typing mistake can't bring files into a list that is then moved or deleted.
+
+### Changed
+- A pattern in quotes is now searched without the quotes: `find "my exc file"`. Before, the quotes counted as part of the name and nothing was found.
+
+### Tested
+- 7 new tests (506 in all). Windows retest: windows-retest-2.2.3.md.
+
 ## [2.2.2] - 2026-12-30
 
 The Windows retest of 2.2.1 was all OK. This release takes in its three notes, all about the assistant window (`help asst on`). An independent test of 2.2.1 then found ways to lose files when something changes while dsize is working; the most serious ones are fixed here. No confirmation changed.
