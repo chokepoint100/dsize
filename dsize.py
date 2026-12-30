@@ -31672,7 +31672,7 @@ help asst off   (in the main window) closes the assistant; it also closes when y
               % (C["b"], C["x"]))
         print("%sSettings%s  anim [on|off] | glyphs [unicode|ascii|auto] | plain [on|off] | theme   (remembered between sessions)"
               % (C["b"], C["x"]))
-        print("          zebra [on|light|off] (faint shade behind every second row of a numbered list) | tips [on|off] (Dee's speed tips) | apps (helper apps)")
+        print("          zebra [on|light|off] (faint shade behind every second row of a numbered list) | tips [on|off] (names a faster way for slow jobs) | apps (helper apps)")
         print("          terminal [own|pc|classic|look <name>|size <n>|now|test|reset] (dsize's own window: colours, text size)")
         print("          wt [on|off|test|now] (the PC's own Windows Terminal instead) | admin (reopen as Administrator)")
         print("          console [dark|reader|campbell|large|off|reset|fonttest] (classic cmd window font + colours)")
