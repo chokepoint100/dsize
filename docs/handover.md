@@ -1,9 +1,13 @@
-# dsize – project handover (v2.2.1, 2026-12-29)
+# dsize – project handover (v2.2.2, 2026-12-30)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
 **Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 2.2.2 (2.2.1 retest)
+- Assistant window: `asst_rows(text, names)` splits help text into forms ("cmd"), explanations ("text"), options ("sub") and titles ("head"); it relies on the 2+ spaces between a form and its explanation, so keep that in help texts. `asst_lines` wraps, `asst_paint` colours (`ASST_INK`), `asst_page` sets the page colour. `_asst_topic` returns (title, text, rest, names).
+- `term_settings()` has the extra colour scheme `ASST_SCHEME`, used through `--colorScheme`.
 
 ## New in 2.2.1 (2.2 Windows test)
 - Album codes: `_album_codes(infos)` keeps `_lib_codes` (code -> key, files) for the session; `_is_code` / `_album_code_files` turn A01 into the songs on disk, independent of the list on screen.

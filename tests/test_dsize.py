@@ -2289,7 +2289,7 @@ class TestOwnTerminal213(Base):
         self.assertEqual(d["defaultProfile"], prof["guid"])
         self.assertIn("--own-term tab", prof["commandline"])
         names = [x["name"] for x in d["schemes"]]
-        self.assertEqual(names, [x["name"] for x in d["themes"]])
+        self.assertEqual(names, [x["name"] for x in d["themes"]] + [dsize.ASST_SCHEME])      # its page only, no theme
         self.assertIn(prof["colorScheme"], names)
         self.assertIn(d["theme"], names)
         for sch in d["schemes"]:
@@ -7258,10 +7258,14 @@ class AssistantTest(Base):
             self.assertIsNone(t(line), line)
         dsize.labs_set("library", True)
         dsize.labs_set("darkroom", True)
-        title, text = t("tags find miles")
+        title, text, rest, names = t("tags find miles")
         self.assertEqual(title, "tags find")
         self.assertIn("tags find", text)
         self.assertNotIn("tags number", text)
+        self.assertIn("tags number", rest)                                # 2.2.2: the whole help stands below it
+        self.assertEqual(names[0], "tags")
+        self.assertEqual(t("big")[3], ["offenders", "big"])
+        self.assertIn("Other names: big", t("big")[1])
         self.assertEqual(t("sift raw apart")[0], "sift raw")
         self.assertIn("yellow badge", t("sift raw apart")[1])
         self.assertGreater(len(t("tags")[1]), len(text))
@@ -7297,12 +7301,42 @@ class AssistantTest(Base):
         b.precmd("ls")                                                     # off: nothing is written any more
         self.assertFalse(os.path.exists(path))
 
-    def test_wraps_for_a_narrow_window(self):
-        text = "one [a|b]        first words that go on for quite a while\n                 second line\ntwo   other"
-        self.assertEqual(dsize.asst_lines(text, 200), text.splitlines())
-        out = dsize.asst_lines(text, 40)
-        self.assertTrue(all(len(x) < 40 for x in out))
-        self.assertIn("    second line", out)
+    def test_forms_and_explanations_are_told_apart(self):
+        text = ("tags find <words> [here]        look for words\n" + " " * 17 + "Second sentence here.\n" + " " * 17
+                + "size       minimum size\ntags stop      ends it    tags go    starts it\nsafety     nothing changes")
+        self.assertEqual(dsize.asst_rows(text, ["tags"]), [
+            ("cmd", "tags find <words> [here]"), ("text", "look for words"), ("text", "Second sentence here."),
+            ("sub", "size\tminimum size"), ("cmd", "tags stop"), ("text", "ends it"), ("cmd", "tags go"),
+            ("text", "starts it"), ("head", "safety"), ("text", "nothing changes")])
+        d = {"title": "tags find", "text": text, "rest": "tags x   more", "names": ["tags"]}
+        out = dsize.asst_lines(d, 40)
+        self.assertEqual(out[0], [("cmd", "tags"), ("cmd", " "), ("cmd", "find"), ("cmd", " "), ("arg", "<"), ("arg", "words"),
+                                  ("arg", ">"), ("cmd", " "), ("arg", "["), ("arg", "here"), ("arg", "]")])
+        self.assertIn([("title", "Everything about tags")], out)
+        self.assertTrue(all(len("".join(t for _, t in x)) < 40 for x in out))
+
+    def test_every_command_keeps_its_whole_help(self):
+        dsize.labs_set("library", True)
+        dsize.labs_set("darkroom", True)
+        b = self.browser()
+        squash = lambda x: "".join(x.split())
+        for name in sorted(n[3:] for n in dir(b) if n.startswith("do_") and n != "do_EOF") + ["sift", "tags", "cover", "shelve"]:
+            title, text, rest, names = b._asst_topic(name)
+            shown = dsize.asst_lines({"title": title, "text": text, "rest": rest, "names": names}, 84)
+            self.assertEqual(squash("".join(t for x in shown for _, t in x)), squash(text), name)
+            self.assertIn("cmd", {k for x in shown for k, _ in x}, name)
+
+    def test_own_page_colour(self):
+        def light(h):
+            c = [int(h[k:k + 2], 16) / 255.0 for k in (1, 3, 5)] if isinstance(h, str) else [x / 255.0 for x in h]
+            c = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+            return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+        self.assertNotIn(dsize.ASST_BG, [v["bg"] for v in dsize.TERM_LOOKS.values()])
+        for kind, ink in dsize.ASST_INK.items():
+            self.assertGreater((light(ink[0]) + 0.05) / (light(dsize.ASST_BG) + 0.05), 6, kind)
+        names = [x["name"] for x in dsize.term_settings()["schemes"]]
+        self.assertEqual(names.count(dsize.ASST_SCHEME), 1)
+        self.assertEqual(len(names), len(dsize.TERM_LOOKS) + 1)
 
     def _viewer(self, ident):
         import subprocess

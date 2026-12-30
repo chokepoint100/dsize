@@ -4,6 +4,19 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.2.2] - 2026-12-30
+
+The Windows retest of 2.2.1 was all OK. This release takes in its three notes, all about the assistant window (`help asst on`).
+
+### Changed
+- **Its own page colour**: dark green, unlike any of the looks of the main window, so the two are easy to tell apart.
+- **The complete help of a command.** For `tags find`, the entries about `tags find` still come first, and everything else about `tags` now follows below them. Other names of a command are listed too.
+- **Command forms stand out from the explanations.** Each form is on a line of its own in bold yellow, with the parts to fill in or leave out in blue. What it does follows below, indented, in one calm colour. In plain mode the layout is the same, without colours.
+- `help` for `top`, `find`, `ext`, `age`, `hogs`, `info`, `diff`, `drives` and `up` was one line each. It now says what the list covers and what to do next.
+
+### Tested
+- 3 new tests (475 in all): every command's whole help arrives in the assistant, forms and explanations are told apart, and every colour has enough contrast. GitHub's Windows machine checks the colour of the real window. Windows retest: windows-retest-2.2.2.md.
+
 ## [2.2.1] - 2026-12-29
 
 The Windows test of 2.2 passed, apart from one step whose instructions weren't clear. This release takes in the notes from that test. Everything under Library is still experimental and off until you switch it on.

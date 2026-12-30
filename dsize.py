@@ -40,7 +40,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -1953,6 +1953,8 @@ def _start_wt(wt, argv, cwd=None):
 TERM_PROFILE = "{5d51ce00-d5e2-4c0e-9a1b-d512e0000213}"
 TERM_WINDOW_CLASS = "CASCADIA_HOSTING_WINDOW_CLASS"
 TERM_TITLE = "DSIZE - disk space auditor"
+ASST_SCHEME = "DSIZE Assistant"          # 2.2.2: dark green, unlike any of the looks below
+ASST_BG, ASST_FG, ASST_TAB = "#0B3B2A", "#D6E9DE", "#15803D"
 TERM_MIN_BUILD = 19041                   # Windows 10 2004: the oldest Windows its portable mode runs on
 TERM_WAIT = 15.0                         # seconds dsize may take to report from the new window (first start: slow)
 # name: title, page background, text, header strip, window frame, cursor, zebra shade (24-bit, 256)
@@ -2027,6 +2029,9 @@ def term_settings(look="deepsea", size=12):
                                        ("cursorColor", v["cursor"]), ("selectionBackground", "#2A9DE8")))
         sch.update(TERM_ANSI)
         schemes.append(sch)
+        if len(schemes) == len(TERM_LOOKS):         # 2.2.2: the assistant window has its own page colour
+            schemes.append(collections.OrderedDict(sch, name=ASST_SCHEME, background=ASST_BG, foreground=ASST_FG,
+                                                   cursorColor=ASST_BG))
         themes.append({"name": v["title"],
                        "tab": {"background": "terminalBackground", "unfocusedBackground": v["header"],
                                "showCloseButton": "hover", "iconStyle": "default"},
@@ -2860,11 +2865,12 @@ def asst_file(ident, kind="json"):
     return os.path.join(data_dir(), "asst-%s.%s" % (ident, kind))
 
 
-def asst_write(ident, title, text):
+def asst_write(ident, title, text, rest="", names=()):
     """Main window -> file. The assistant may be reading it right now (Windows refuses the replace): try again."""
     p = asst_file(ident)
     me = os.getpid()
-    data = {"pid": me, "start": _proc_exe(me)[1], "title": title, "text": text}
+    data = {"pid": me, "start": _proc_exe(me)[1], "title": title, "text": text,
+            "rest": rest, "names": list(names)}
     try:
         with open(p + ".tmp", "w", encoding="utf-8") as f:
             json.dump(data, f)
@@ -2938,8 +2944,13 @@ def open_asst(ident):
                 at = ["--pos", "%d,%d" % (max(area[0], area[2] - int(cols * 9.4 * size / 12.0) - 40), area[1])]
         except Exception:
             pass
+        try:                                        # settings from an older zip don't have this colour scheme
+            with open(term_settings_file(), encoding="utf-8-sig") as f:
+                look = ["--colorScheme", ASST_SCHEME, "--tabColor", ASST_TAB] if ASST_SCHEME in f.read() else []
+        except (OSError, ValueError):
+            look = []
         line = subprocess.list2cmdline([exe, "-w", "new", "--size", "%d,%d" % (cols, rows)] + at +
-                                       ["new-tab", "-p", TERM_PROFILE, "--title", "DSIZE assistant"]) + " " + \
+                                       ["new-tab", "-p", TERM_PROFILE, "--title", "DSIZE assistant"] + look) + " " + \
             subprocess.list2cmdline(inner + ["--own-term", "asst"]).replace(";", "\\;")
         try:
             subprocess.Popen(line, env=env, close_fds=True)
@@ -2953,32 +2964,129 @@ def open_asst(ident):
     return None
 
 
-def asst_lines(text, width):
-    """The help text for a narrow window: lines as they are when they all fit, else wrapped with a small indent."""
-    import textwrap
+ASST_INK = {                             # kind: (24-bit, 256 colours, 16 colours, bold) on ASST_BG
+    "title": ((255, 255, 255), 231, "97", True), "head": ((134, 239, 172), 120, "92", True),
+    "cmd": ((253, 224, 71), 227, "93", True), "arg": ((125, 211, 252), 117, "96", False),
+    "text": ((214, 233, 222), 253, "37", False), "meta": ((158, 197, 176), 151, "37", False)}
+
+
+def asst_paint(kind, text):
+    """text in the assistant's colours. Never a full reset: that would also reset the page colour."""
+    if T.color == "none" or not text:
+        return text
+    rgb, n256, s16, bold = ASST_INK[kind]
+    return ("\033[1m" if bold else "") + T._sgr(rgb, n256, s16) + text + ("\033[22m" if bold else "")
+
+
+def asst_page():
+    """Escape codes that give the window its page colour and clear it."""
+    if T.color not in ("true", "256"):
+        return "\033[2J\033[3J\033[H"
+    rgb = tuple(int(ASST_BG[k:k + 2], 16) for k in (1, 3, 5))
+    back = "48;2;%d;%d;%d" % rgb if T.color == "true" else "48;5;22"
+    osc = "\033]11;rgb:%02x/%02x/%02x\033\\" % rgb if T.color == "true" else ""      # the margin round the text too
+    return osc + "\033[" + back + "m\033[2J\033[3J\033[H"
+
+
+def asst_rows(text, names):
+    """Help text -> [(kind, text)]: "cmd" the forms of a command, "text" what each does, "head" other titles,
+    "sub" an option, a tab and what it does.
+    In the source a form and its explanation stand on one line, a wide gap between them; long explanations go on
+    in indented lines."""
+    names = {n.lower() for n in names}
+    rows, room, formed = [], False, False           # room: the source line before was full, so a sentence goes on
+
+    def is_form(seg, more=()):
+        return seg.split()[0].lower() in names or seg.split()[0].lower() in more
+
     lines = text.splitlines()
-    if all(len(x) < width for x in lines):
-        return lines
-    joined = []                                     # a sentence that ran over two long lines is one again
-    for x in lines:
-        pad = len(x) - len(x.lstrip())
-        if joined and x.strip() and pad >= 8 and full >= 90 and "  " not in x.strip() and (
-                pad == was or was == 0 and "  " in joined[-1].strip()):
-            joined[-1] += " " + x.strip()
-        else:
-            joined.append(x)
-        full, was = len(x), pad
-    out = []
-    for x in joined:
-        body = x.strip()
+    if sys.version_info >= (3, 13) and len(lines) > 1 and not any(x[:8].isspace() for x in lines[1:]):
+        lines[1:] = [" " * 17 + x if x.strip() and not (is_form(x) and "  " in x) and not x.startswith("Other names:")
+                     else x for x in lines[1:]]     # this Python takes the indent off docstrings
+    for line in lines:
+        body = line.strip()
         if not body:
-            out.append("")
+            room = False
             continue
-        pre = "    " if len(x) - len(x.lstrip()) >= 8 else ""
-        if not pre and out and out[-1]:
-            out.append("")                          # a new command: a blank line before it
-        out += textwrap.wrap(body, max(20, width - 1), initial_indent=pre, subsequent_indent="    ",
-                             break_long_words=False, break_on_hyphens=False) or [""]
+        deep = len(line) - len(line.lstrip()) >= 8
+        segs = re.split(r"\s{3,}", body)
+        if len(segs) == 1:
+            segs = re.split(r"\s{2,}", body, maxsplit=1)
+            wide = False
+        else:
+            wide = len(segs) == 2
+        was, room = room, len(line) >= 96 and body[-1] not in ".:"
+        if deep and not (len(segs) > 1 and is_form(segs[0])):
+            if wide and len(segs[0]) <= 26 and segs[0][-1] not in ".,;:" and segs[0].count(" ") < 4:
+                rows.append(("sub", segs[0] + "\t" + segs[1]))              # an option and what it does
+            elif was and rows and rows[-1][0] in ("text", "sub") and not (formed and re.match(r"[A-Z][a-z]", body)):
+                rows[-1] = (rows[-1][0], rows[-1][1] + " " + body)
+            else:
+                rows.append(("text", body))
+            formed = False
+            continue
+        formed = True                               # the next line may start a sentence of its own
+        if len(segs) == 1 and not is_form(body):
+            rows.append(("text", body))
+            continue
+        for k, seg in enumerate(segs):
+            form = is_form(seg, ("labs", "next")) if k == 0 else k > 1 and is_form(seg)
+            if form:
+                seg, _, tail = (re.sub(r"\s{2,}", "\n", seg, count=1)).partition("\n")
+                rows.append(("cmd", seg))
+                if tail:
+                    rows.append(("text", tail))
+            elif k == 0:
+                rows.append(("head", seg))
+            elif rows[-1][0] == "text":
+                rows[-1] = ("text", rows[-1][1] + "  " + seg)
+            else:
+                rows.append(("text", seg))
+    return rows
+
+
+def asst_lines(d, width):
+    """What the window shows for one command: [[(kind, text), ...], ...], one list per screen line."""
+    import textwrap
+    out = []
+
+    def add(kind, text, first="", more="    "):
+        for x in textwrap.wrap(re.sub(r"\s{2,}", " ", text), max(20, width - 1), initial_indent=first,
+                               subsequent_indent=more, break_long_words=False, break_on_hyphens=False):
+            if kind != "cmd":
+                out.append([(kind, x)])
+                continue
+            line, depth = [], 0                     # command words, and what you fill in or may leave out
+            for piece in re.split(r'(\s+|"[^"]*"|[<>\[\]|()])', x):
+                if not piece:
+                    continue
+                if piece in ("<", "[", "("):
+                    depth += 1
+                line.append(("arg" if depth or piece == "|" or "=" in piece or piece[:1] in "#\"" else "cmd", piece))
+                if piece in (">", "]", ")"):
+                    depth = max(0, depth - 1)
+            out.append(line)
+
+    for text in (d.get("text"), d.get("rest")):
+        if not text:
+            continue
+        if out:
+            out.append([])
+            add("title", "Everything about %s" % ((d.get("names") or [""])[0]))
+            out.append([])
+        last = None
+        for kind, x in asst_rows(text, d.get("names") or ()):
+            if kind in ("cmd", "head") and last is not None:
+                out.append([])
+            if kind == "sub":
+                word, _, what = x.partition("\t")
+                at = len(out)
+                add("text", word + " " + what, "    ", "        ")
+                if out[at][0][1].startswith("    " + word):
+                    out[at] = [("arg", "    " + word), ("text", out[at][0][1][4 + len(word):])]
+            else:
+                add(kind, x, "    " if kind == "text" else "")
+            last = kind
     return out
 
 
@@ -3012,6 +3120,7 @@ def asst_view(ident):
     except OSError:
         pass
     shown, cur, top, checked = None, None, 0, time.monotonic()
+    keys = ("title", "text", "rest")
     try:
         while True:
             if not os.path.exists(path):
@@ -3020,7 +3129,7 @@ def asst_view(ident):
             if new is None:
                 time.sleep(ASST_POLL)
                 continue
-            if cur is None or (new.get("title"), new.get("text")) != (cur.get("title"), cur.get("text")):
+            if cur is None or [new.get(k) for k in keys] != [cur.get(k) for k in keys]:
                 top = 0
             cur = new
             if time.monotonic() - checked > 2:                # the main window was closed with its X, or crashed
@@ -3029,7 +3138,7 @@ def asst_view(ident):
                     asst_forget(ident)
                     break
             cols, rows = shutil.get_terminal_size((ASST_COLS, ASST_ROWS))
-            lines = asst_lines(cur.get("text") or "", cols)
+            lines = asst_lines(cur, cols)
             room = max(3, rows - 4)
             last = max(0, len(lines) - room)
             key = asst_key()
@@ -3037,25 +3146,27 @@ def asst_view(ident):
                 break
             top += {"up": -1, "down": 1, "pgup": 1 - room, "pgdn": room - 1, "home": -last, "end": last}.get(key, 0)
             top = max(0, min(last, top))
-            want = (cur.get("title"), cur.get("text"), cols, rows, top)
+            want = [cur.get(k) for k in keys] + [cols, rows, top]
             if want != shown:
                 shown = want
                 if T.vt:
-                    sys.stdout.write("\033[2J\033[3J\033[H")
+                    sys.stdout.write(asst_page())
                 elif T.tty and IS_WIN:
                     os.system("cls")
-                print("%s  %s" % (T.c("brand.3", "dsize assistant"), T.c("eyes", cur.get("title") or "")))
+                print("%s  %s" % (asst_paint("meta", "dsize assistant"), asst_paint("title", cur.get("title") or "")))
                 print()
                 part = lines[top:top + room] if T.tty else lines
                 for x in part:
-                    print(T.hint(x))
+                    print("".join(asst_paint(kind, t) for kind, t in x))
                 if T.tty and last:
-                    sys.stdout.write(T.c("meta", "lines %d-%d of %d   (PgUp / PgDn)" % (top + 1, top + len(part), len(lines))))
+                    sys.stdout.write(asst_paint("meta", "lines %d-%d of %d   (PgUp / PgDn)" % (top + 1, top + len(part), len(lines))))
                 sys.stdout.flush()
             time.sleep(0.05 if key else ASST_POLL)
     except KeyboardInterrupt:
         pass
     finally:
+        if T.vt:
+            sys.stdout.write("\033[0m\033]111\033\\")
         try:
             os.remove(mine)
         except OSError:
@@ -16153,7 +16264,7 @@ sift raw apart   rate a RAW file and its JPEG separately: two items, the JPEG fi
                  RAW on the page (yellow badge and frame, also read out), in mpv and here. sift split sorts each by
                  its own rating | sift raw together   one item again (the default). Remembered.
                  (sift raw on its own opens only the RAW files)
-sift auto on|off show the next item after each rating (on by default)
+sift auto on|off  show the next item after each rating (on by default)
 labs off darkroom   switch Darkroom off again (ratings, the saved session and your verdicts stay for later)"""
 
 
@@ -19883,7 +19994,8 @@ class Browser(TidyMixin, LibraryMixin, LabsMixin, cmd.Cmd):
 
     # --- drives ---
     def do_drives(self, arg):
-        """drives       list connected drives with size, free space and saved scans"""
+        """drives       list connected drives with size, free space and saved scans
+                 Go to one with  drive 2  or  drive D  ; add --rescan for a new scan."""
         self.drive_list = list_drives()
         show_drives(self.drive_list, self.sc.root)
         print(T.hint("Switch with:  drive <#|letter|path>   e.g.  drive 2   drive D   drive E:\\Photos   (add --rescan to"
@@ -21761,7 +21873,8 @@ ls files deep [n] [name|new|old] [system]   1.14.3: every file in this folder AN
         self.do_cd("home")
 
     def do_up(self, arg):
-        """up [n]       go up one level (or n levels), e.g. up 2"""
+        """up [n]       go up one level (or n levels), e.g. up 2
+                 The same as .. on its own. home goes all the way up."""
         n = int(arg) if arg.strip().isdigit() else 1
         for _ in range(max(n, 1)):
             if self.cur.parent:
@@ -22218,7 +22331,11 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
         return [b for b in sc.big if os.path.normcase(b[2]).startswith(base)]
 
     def do_top(self, arg):
-        """top [n]      largest files under current folder (default 30)"""
+        r"""top [n]      largest files under current folder (default 30)
+                 In this folder and every folder below it, biggest first; top 50 shows 50.
+                 The scan lists files of 10 MB and more (start dsize with --min 1 for files from 1 MB).
+                 The numbers work in other commands: open 2, show 2, delete 3, move 1-5 D:\Old, mem add 1-3.
+                 more shows the next 20, all every one, sort date sorts the list again."""
         n = self._cap(int(arg) if arg.strip().isdigit() else 30)
         rows = heapq.nlargest(n, self._big_here())
         self.remember('top %d in %s' % (n, self.cur.path()), [('file', a, b, c) for a, b, c in rows])
@@ -22257,7 +22374,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("%s  %s %s  %s" % (self._rn(i, p), T.size(hs(sz)), T.date(fd(mt)), p))
 
     def do_find(self, arg):
-        """find <pattern>   search big files by wildcard, e.g. find *.iso   find *setup*"""
+        """find <pattern>   search big files by wildcard, e.g. find *.iso or find *setup*
+                 In this folder and below; * is any text, ? one character. Without * it finds the word anywhere in the
+                 name: find setup. Only files the scan lists (10 MB and more). The first 50 are shown, biggest first;
+                 print saves all of them. For folders by name use scour, for every file here ls files deep."""
         pat = arg.strip().lower() or "*"
         if not any(ch in pat for ch in "*?"):
             pat = "*" + pat + "*"
@@ -22271,14 +22391,18 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("%s  %s %s  %s" % (self._rn(i, p), T.size(hs(sz)), T.date(fd(mt)), p))
 
     def do_ext(self, arg):
-        """ext [n]      space by file type across the whole scan (default 25)"""
+        """ext [n]      space by file type across the whole scan (default 25)
+                 One line per type (.mp4, .iso ...) with size, share, a bar and the number of files, biggest first.
+                 It covers the whole scan, not only this folder. To see the files themselves:  find *.iso"""
         n = int(arg) if arg.strip().isdigit() else 25
         tot = float(self.sc.scanned_bytes or 1)
         for x, (b, c) in sorted(self.sc.ext.items(), key=lambda kv: kv[1][0], reverse=True)[:n]:
             print("  %-12s %-10s %5.1f%%  %s %10s files" % (x, hs(b), b * 100 / tot, bar(b / tot, 15), "{:,}".format(c)))
 
     def do_age(self, arg):
-        """age          space by last-modified age across the whole scan"""
+        """age          space by last-modified age across the whole scan
+                 One line per age group with size, share, a bar and the number of files. It covers the whole scan,
+                 not only this folder. To see the files themselves:  old 2y"""
         tot = float(self.sc.scanned_bytes or 1)
         for _, label in AGE_BUCKETS:
             b, c = self.sc.age[label]
@@ -22325,7 +22449,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         return found
 
     def do_hogs(self, arg):
-        """hogs         check well-known space hogs (temp, caches, installers, updates)"""
+        """hogs         check well-known space hogs (temp, caches, installers, updates)
+                 A numbered list of the usual places that hold more than 50 MB, each with advice on how to clear it.
+                 Scan a whole drive first. Nothing is deleted; show <#> opens the place in Explorer."""
         found = self._hogs_found()
         rows = []
         for i, (sz, rel, why, n) in enumerate(found, 1):
@@ -22339,7 +22465,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                                                                    " (scan a whole drive for this check)"))
 
     def do_info(self, arg):
-        """info         scan summary"""
+        """info         scan summary
+                 The drive (total, used, free), what was scanned and how long it took, what dsize couldn't read or
+                 account for, online-only cloud files, and what dsize changed since the scan."""
         sc = self.sc
         if sc.disk:
             print("  Drive: %s total, %s used, %s free (%.0f%% full)" % (hs(sc.disk.total), hs(sc.disk.used), hs(sc.disk.free),
@@ -22372,7 +22500,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("  %sChanged since the scan by dsize: %d items, %s%s" % (C["y"], len(ch), hs(sum(c[1] for c in ch)), C["x"]))
 
     def do_diff(self, arg):
-        """diff [n]     compare with the previous scan of this drive: what grew or shrank here"""
+        """diff [n]     compare with the previous scan of this drive: what grew or shrank here
+                 The biggest changes in this folder first (20, or n), + grew, - shrank, new or gone. The previous scan is
+                 kept each time you rescan. For a scan you named and saved yourself:  snap save, compare"""
         n = self._cap(int(arg) if arg.strip().isdigit() else 20)
         if self.prev is None:
             pp = prev_path(self.cache_file) if self.cache_file else None
@@ -29825,11 +29955,10 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
     # --- 2.2.1: the assistant window ---
     asst = None                       # its id while it is on
 
-    ASST_INTRO = """This window follows the main dsize window: type a command there, and its help shows here.
+    ASST_INTRO = """This window follows the main dsize window: type a command there, and its full help shows here.
 It only shows help. Nothing you type here reaches dsize.
-PgUp and PgDn move through a long text; Esc closes this window.
-In the main window:
-help asst off    closes the assistant (it also closes when you quit dsize)"""
+PgUp and PgDn   move through a long text; Esc closes this window
+help asst off   (in the main window) closes the assistant; it also closes when you quit dsize"""
 
     def _asst(self, words):
         on = self.asst is not None and asst_alive(self.asst)
@@ -29854,7 +29983,7 @@ help asst off    closes the assistant (it also closes when you quit dsize)"""
             asst_forget(self.asst)
         asst_tidy()
         ident = os.urandom(8).hex()
-        if not asst_write(ident, "ready", self.ASST_INTRO):
+        if not asst_write(ident, "ready", self.ASST_INTRO, "", ("help",)):
             print("%s Could not write in %s, so the assistant can't follow this window." % (T.mark("error"), data_dir()))
             return
         back = None
@@ -29901,7 +30030,8 @@ help asst off    closes the assistant (it also closes when you quit dsize)"""
             pass
 
     def _asst_topic(self, line):
-        """(title, help text) for the line typed in the main window, or None: leave what is there."""
+        """(title, help text, rest, names) for the line typed in the main window, or None: leave what is there.
+        With a sub-command, its own entries come first and rest is everything else about the command."""
         words = line.strip().lower().split()
         if not words:
             return None
@@ -29915,7 +30045,7 @@ help asst off    closes the assistant (it also closes when you quit dsize)"""
             if not words or words[0] in self.HELP_ADV:
                 words = ["help"]
             elif words[0] in ("asst", "assistant"):
-                return "ready", self.ASST_INTRO
+                return "ready", self.ASST_INTRO, "", ("help",)
         elif first.isdigit() or first.startswith(".."):
             words = ["cd"]
         elif re.match(r'^"?([a-z]:([\\/]|"?$)|\\\\)', first) or (not IS_WIN and first.startswith("/")):
@@ -29932,15 +30062,23 @@ help asst off    closes the assistant (it also closes when you quit dsize)"""
         text = self._help_capture(self.do_help, name)
         if not text:
             return None
+        fn = getattr(type(self), "do_" + name, None)
+        names = [name] + ([] if fn is None else sorted(n[3:] for n in dir(type(self)) if n.startswith("do_") and n[3:] not in
+                                                       (name, "EOF") and getattr(type(self), n) is fn))
+        first = text.split(None, 1)[0].lower()
+        if fn is not None and first in names:           # the name its help uses comes first (big -> offenders)
+            names = [first] + [n for n in names if n != first]
+        if len(names) > 1:
+            text += "\nOther names: " + ", ".join(names[1:])
         sub = words[1] if len(words) > 1 and re.match(r"^[a-z]{2,}$", words[1]) else ""
-        part = self._asst_part(text, name, sub) if sub else None
-        if part:
-            return "%s %s" % (name, sub), part + "\n\nEverything about %s:  help %s" % (name, name)
-        return name, text
+        own, rest = self._asst_part(text, name, sub) if sub else (None, "")
+        if own:
+            return "%s %s" % (name, sub), own, rest, names
+        return name, text, "", names
 
     @staticmethod
     def _asst_part(text, name, sub):
-        """Only the entries about 'name sub' from a long help text, or None when it has none of its own."""
+        """(the entries about 'name sub', all the others) of a long help text, or (None, "") when it has none."""
         blocks = []
         for x in text.splitlines():
             if blocks and (not x.strip() or len(x) - len(x.lstrip()) >= 8):
@@ -29948,10 +30086,12 @@ help asst off    closes the assistant (it also closes when you quit dsize)"""
             else:
                 blocks.append([x])
         if len(blocks) < 4:                             # short help: all of it
-            return None
+            return None, ""
         own = [b for b in blocks if re.search(r"\b%s %s\b" % (re.escape(name), re.escape(sub)), b[0].lower())]
         own = own or [b for b in blocks if re.search(r"\b%s\b" % re.escape(sub), b[0].lower())][:1]
-        return "\n".join("\n".join(b) for b in own).rstrip() or None
+        if not own:
+            return None, ""
+        return tuple("\n".join("\n".join(b) for b in part) for part in (own, [b for b in blocks if b not in own]))
 
     def do_help(self, arg):
         """help | help adv | help <command>   the common commands | every command in detail | one command
