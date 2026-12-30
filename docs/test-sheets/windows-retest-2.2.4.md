@@ -1,6 +1,6 @@
 # dsize 2.2.4 Windows test (fast delete)
 
-Unzip `dsize-portable-2.2.4.zip` into a NEW folder. About 10 minutes. It also holds everything from 2.2.2 and 2.2.3; their sheets are separate.
+Unzip `dsize-portable-2.2.4.zip` into a NEW folder. About 15 minutes. It also holds everything from 2.2.2 and 2.2.3; their sheets are separate.
 These steps delete files, so use copies: copy a folder with a few hundred small files twice, to `D:\fasttest\one` and `D:\fasttest\two` (or another drive with a Recycle Bin). Put one folder with files in it inside each. Mark OK or X, and for X note what you saw.
 
 Start dsize and scan the whole drive.
@@ -15,6 +15,10 @@ Start dsize and scan the whole drive.
 - [ ] Open one of the files in Word or another program that locks it, then `rescan`, `ls files all`, `delete fast all`. The open file is named as FAILED, and all others are gone.
 - [ ] A folder: go to `D:\fasttest`, `ls`, then `delete fast` and the number of `one`. The whole folder goes to the Recycle Bin.
 - [ ] `perma fast` and the number of `two` asks for PERMANENTLY DELETE 1, and the folder is gone, also from the Recycle Bin list.
+- [ ] `bin` lists the Recycle Bin. With many items a line says it is reading.
+- [ ] `bin flush`, only if nothing in the Recycle Bin is still needed: a line counts the items while it works, and the last line says how long it took. Note the time: ____
+- [ ] A command that takes longer than a second without printing anything shows a line with "working" and the elapsed time, and the line goes away afterwards. Seen in: ____
+- [ ] No leftover pieces of a "working" line in any list or question during the whole test.
 - [ ] `help delete` explains the fast way clearly.
 
 Notes:

@@ -1390,6 +1390,86 @@ def whois_dee():
     print("  " + T.c("meta", "- from the Chokepoint Labs archive"))
 
 
+class Waiting(object):
+    """2.2.4: a command that prints nothing for a second gets a "working" line with the elapsed time, whatever the
+    command is, so a slow disk never looks like a hang. It goes away with the next output. _Capture.write calls
+    clear() first; nothing is drawn during a question, a Live line, or in the middle of a line.
+    Animation off: one still line. Not a console: nothing."""
+    DELAY = 1.0
+    lives = 0                             # Live areas on screen now
+    now = None                            # the one of the running command
+
+    def __init__(self, out):
+        self.out = out
+        self.lock = threading.RLock()
+        self.last = self.t0 = time.time()
+        self.shown, self.mid, self.hold, self.tick = False, False, 0, 0
+        self._stop = threading.Event()
+        self.th = None
+
+    def start(self):
+        if T.tty:
+            self.th = threading.Thread(target=self._run, name="dsize-waiting")
+            self.th.daemon = True
+            self.th.start()
+        return self
+
+    def _run(self):
+        while not self._stop.wait(0.1 if self.shown and T.animate else 0.25):
+            with self.lock:
+                if self._stop.is_set() or self.hold or Waiting.lives or self.mid:
+                    continue
+                if self.shown and not T.animate or not self.shown and time.time() - self.last < self.DELAY:
+                    continue
+                self._draw()
+
+    def _draw(self):
+        self.tick += 1
+        text = "  working ..."
+        if T.animate:
+            text = "  %s %s" % (T.face("thinking", None, self.tick // 2),
+                                T.c("meta", "working %s %s" % (T.g("dot"), clock(self.t0))))
+        try:
+            self.out.write("\r" + fit(text, term_cols() - 1) + ("\033[K" if T.animate else ""))
+            self.out.flush()
+            self.shown = True
+        except Exception:
+            pass
+
+    def clear(self):
+        if self.shown:
+            self.shown = False
+            try:
+                self.out.write("\r\033[K" if T.animate else "\r" + " " * (term_cols() - 1) + "\r")
+                self.out.flush()
+            except Exception:
+                pass
+
+    def wrote(self, text):
+        """Called with the lock held, right after text went out."""
+        self.last = time.time()
+        if text and text[-1] not in "\r\n":
+            text = re.sub(r"\033\[[0-9;?]*[A-Za-z]", "", text)
+        if text:
+            self.mid = text[-1] not in "\r\n"
+
+    def pause(self):
+        """Before a question."""
+        with self.lock:
+            self.hold += 1
+            self.clear()
+
+    def resume(self):
+        with self.lock:
+            self.hold -= 1
+            self.last, self.mid = time.time(), False      # Enter ended the line
+
+    def stop(self):
+        self._stop.set()
+        with self.lock:
+            self.clear()
+
+
 class Live(object):
     """A live status area for a long job.
     Animated consoles: a daemon thread redraws it up to 10 times a second, so the work itself never waits on the
@@ -1403,6 +1483,7 @@ class Live(object):
         self.last = 0.0
         self._stop = threading.Event()
         self.th = None
+        self.counted = 0
         self.t0 = time.time()             # 1.12.1: elapsed time on the progress line
 
     def __enter__(self):
@@ -1414,6 +1495,7 @@ class Live(object):
 
     def start(self):
         self.t0 = time.time()
+        self._count(1)
         if self.mode == "anim":
             sys.stdout.write("\033[?25l")
             with self.lock:
@@ -1422,6 +1504,12 @@ class Live(object):
             self.th.daemon = True
             self.th.start()
         return self
+
+    def _count(self, n):
+        """2.2.4: tell Waiting that a live area is on (1) or off (0)."""
+        if self.counted != n:
+            self.counted = n
+            Waiting.lives += 1 if n else -1
 
     def _run(self):
         while not self._stop.wait(0.1):
@@ -1510,6 +1598,7 @@ class Live(object):
             if self.mode == "anim":
                 sys.stdout.write("\033[?25h")
                 sys.stdout.flush()
+        self._count(0)
 
 
 class Busy(Live):
@@ -1524,10 +1613,12 @@ class Busy(Live):
 
     def _render(self, tick):
         dots = "." * ((tick // 3 + 1) % 4) if self.mode == "anim" else "..."
-        return ["  %s %s" % (T.c("meta", self.label), T.c("dee", dots.ljust(3)))]
+        took = T.c("meta", " " + clock(self.t0)) if self.mode == "anim" and time.time() - self.t0 >= 2 else ""
+        return ["  %s %s%s" % (T.c("meta", self.label), T.c("dee", dots.ljust(3)), took)]
 
     def start(self):
         self.t0 = time.time()
+        self._count(1)
         if self.mode == "off":
             return self
         self.th = threading.Thread(target=self._wait_run, name="dsize-busy")
@@ -1560,6 +1651,7 @@ class Busy(Live):
             if self.mode == "anim" and was:
                 sys.stdout.write("\033[?25h")
                 sys.stdout.flush()
+        self._count(0)
 
 
 class Job(Live):
@@ -4541,6 +4633,19 @@ def is_under(np, roots):
     return False
 
 
+def drop_gone(sc):
+    """2.2.4: take deleted and moved items out of the scan's file lists, once for all items of a command. Going
+    through the lists again for every single item made long deletes, moves and bin flush slow."""
+    gone = getattr(sc, "gone_paths", None)
+    if not gone:
+        return
+    sc.gone_paths = set()
+    for name in ("big", "media", "docs"):
+        rows = getattr(sc, name, None)
+        if rows:
+            setattr(sc, name, [b for b in rows if not is_under(os.path.normcase(b[2]), gone)])
+
+
 def recycle_bin_size(path):
     """(bytes, items) in the Recycle Bin of the drive holding path (Windows), or None."""
     if not IS_WIN:
@@ -4667,21 +4772,23 @@ def read_bin(folders=None):
             entries = list(os.scandir(lp(folder)))
         except OSError:
             continue
+        there = dict((e.name.upper(), e) for e in entries)       # 2.2.4: no extra look on disk for every item
         for e in entries:
             if not e.name.upper().startswith("$I"):
                 continue
             data = os.path.join(folder, "$R" + e.name[2:])
+            de = there.get("$R" + e.name[2:].upper())
             try:
                 with open(e.path, "rb") as f:
                     rec = parse_bin_info(f.read(4096))
             except OSError:
                 rec = None
-            if rec is None or not os.path.lexists(lp(data)):
+            if rec is None or de is None:
                 odd += 1
                 continue
             orig, size, deleted = rec
             items.append(BinItem(root, os.path.join(folder, e.name), data, orig, size, deleted,
-                                 os.path.isdir(lp(data)) and not is_link(data)))
+                                 de.is_dir(follow_symlinks=False) and not is_link(data)))
     items.sort(key=lambda it: it.deleted or 0, reverse=True)
     return items, odd
 
@@ -6978,7 +7085,14 @@ def dee_register(on=True):
 def ask_secret(prompt):
     """Hidden passphrase prompt (nothing is shown while typing). Tests replace this."""
     import getpass
-    return getpass.getpass(prompt)
+    w = Waiting.now
+    if w:
+        w.pause()
+    try:
+        return getpass.getpass(prompt)
+    finally:
+        if w:
+            w.resume()
 
 
 def pass_problem(pw):
@@ -11762,6 +11876,7 @@ class _Capture(object):
         self.size = 0
         self.cut = False
         self.asked = False            # a question went to the console (not copied): line counts are off
+        self.wait = None              # 2.2.4: the Waiting line of this command
 
     def write(self, text):
         sp = T.shade_pending
@@ -11775,7 +11890,14 @@ class _Capture(object):
                 self.size += len(text)
             else:
                 self.cut = True
-        return self.real.write(text)
+        w = self.wait
+        if w is None:
+            return self.real.write(text)
+        with w.lock:
+            w.clear()
+            n = self.real.write(text)
+            w.wrote(text)
+            return n
 
     def __getattr__(self, name):
         return getattr(self.real, name)
@@ -11891,10 +12013,17 @@ class TidyMixin(object):
             except Exception:
                 items = []
             self._bin_cache = items
-        for it in items:
-            if same_path(it.orig, path) and (it.deleted or 0) >= after - 120:
+            self._bin_index = {}               # 2.2.4: by path, so undoing many files doesn't search the bin each time
+            for it in items:
+                self._bin_index.setdefault(self._bin_key(it.orig), []).append(it)
+        for it in self._bin_index.get(self._bin_key(path), ()):
+            if (it.deleted or 0) >= after - 120:
                 return it
         return None
+
+    @staticmethod
+    def _bin_key(p):
+        return os.path.normcase(os.path.normpath(disp(p))).rstrip("\\/")
 
     def _undo_plan(self, b):
         """[(op, label, problem or None)] in the order they run (newest step first)."""
@@ -12075,8 +12204,10 @@ class TidyMixin(object):
                 if inside(dst, self.top_node.path()):
                     self._forget(dst, "undo", sz)
             elif k == "recycle":
-                self._bin_cache = None
                 it = self._bin_find(src, o.get("t") or 0)
+                if it is None or not os.path.lexists(lp(it.data)):      # the bin changed meanwhile: read it again
+                    self._bin_cache = None
+                    it = self._bin_find(src, o.get("t") or 0)
                 if it is None:
                     return "not in the Recycle Bin any more"
                 os.makedirs(lp(os.path.dirname(src.rstrip("\\/"))), exist_ok=True)
@@ -21265,8 +21396,15 @@ psterm run <command>    the same, and run that command there: psterm run winget 
         if not (T.animate and T.faces and T.motion_ok and sys.stdout.isatty() and sys.stdin.isatty()):
             print("%s Dee is safe and dry. (He only falls in when things are moving.)" % (T.mark("done") or "Dee:"))
             return
-        with _GameKeys():
-            dee_rescue()
+        w = Waiting.now
+        if w:
+            w.pause()
+        try:
+            with _GameKeys():
+                dee_rescue()
+        finally:
+            if w:
+                w.resume()
 
     def default(self, line):
         if self._labs_route(line):         # 2.1: Labs commands (opt-in experimental; see LabsMixin)
@@ -21295,15 +21433,22 @@ psterm run <command>    the same, and run that command there: psterm run winget 
         hist_begin(line)                  # 1.17: every file operation of this line is one history batch
         real, real_input = sys.stdout, builtins.input
         cap = _Capture(real)
+        outer = Waiting.now
+        if outer is None:                 # 2.2.4: not for a command run by another command
+            cap.wait = Waiting.now = Waiting(real).start()
 
         def plain_input(prompt=""):       # questions (confirmations...) talk to the real console, not the copy
             prev = sys.stdout
             cap.asked = True
             sys.stdout = real
+            if cap.wait:
+                cap.wait.pause()
             try:
                 return real_input(prompt)
             finally:
                 sys.stdout = prev
+                if cap.wait:
+                    cap.wait.resume()
         sys.stdout, builtins.input = cap, plain_input
         orig = line
         try:
@@ -21324,7 +21469,11 @@ psterm run <command>    the same, and run that command there: psterm run winget 
         except Exception as ex:
             print("%sError: %s%s" % (C["r"], ex, C["x"]))
         finally:
+            if cap.wait:
+                cap.wait.stop()
+                Waiting.now = None
             sys.stdout, builtins.input = real, real_input
+            drop_gone(getattr(self, "sc", None))
             try:
                 self._after_cmd(orig, before, cap)
             except Exception:
@@ -24645,9 +24794,9 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
             return False
         return self._safepoint_before(items)      # 1.17: safepoint auto (off unless you turned it on)
 
-    def _forget(self, path, action, size, lists=True):
-        """Update the in-memory tree after an item is moved/deleted. lists=False: the caller does _forget_lists once
-        for all its items."""
+    def _forget(self, path, action, size):
+        """Update the in-memory tree after an item is moved/deleted. The scan's file lists follow at the end of the
+        command, for all its items at once (drop_gone)."""
         node = find_node(self.top_node, path)
         if node is not None and node is not self.top_node:
             parent, sz, nf = node.parent, node.size, node.files
@@ -24663,24 +24812,14 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
             n.size -= sz
             n.files -= nf
             n = n.parent
-        if lists:
-            self._forget_lists([path])
+        if not hasattr(self.sc, "gone_paths"):
+            self.sc.gone_paths = set()
+        self.sc.gone_paths.add(os.path.normcase(path).rstrip("\\/"))
         self.sc.scanned_bytes -= sz
         self.sc.scanned_files -= nf
         if not hasattr(self.sc, "changes"):
             self.sc.changes = []
         self.sc.changes.append((action, sz, path))
-
-    def _forget_lists(self, paths):
-        """Take deleted/moved items out of the scan's file lists. 2.2.4: once for all of them; going through the
-        lists again for every single item made long deletes slow."""
-        gone = set(os.path.normcase(p).rstrip("\\/") for p in paths)
-        if not gone:
-            return
-        for name in ("big", "media", "docs"):
-            rows = getattr(self.sc, name, None)
-            if rows:
-                setattr(self.sc, name, [b for b in rows if not is_under(os.path.normcase(b[2]), gone)])
 
     def _after(self):
         self.gen += 1
@@ -24776,7 +24915,6 @@ delete fast <#s|all>   the quick way for long lists (also  perma fast <#s>  or  
         except KeyboardInterrupt:
             print("\n  %s stopped - the rest was not deleted. A folder it was busy with may be partly gone: rescan"
                   " to see." % T.mark("warn"))
-        self._forget_lists(gone)
         rv = self._rv_drop(gone)
         if rv:
             print("  %d review rating%s removed with %s." % (rv, "" if rv == 1 else "s", "it" if len(gone) == 1 else "them"))
@@ -24790,6 +24928,7 @@ delete fast <#s|all>   the quick way for long lists (also  perma fast <#s>  or  
     FAST_HINT = 100        # from this many items on, delete mentions  delete fast
     FAST_SHOW = 20         # delete fast names this many in its confirmation
     FAST_BATCH = 100       # items per Windows call, and per write of the log and the history
+    CHECK_BATCH = 25       # files per Windows call in the normal delete
     FAST_ALONE = 1 << 30   # an item this big goes in a call of its own: Windows may ask about it (too big for the Bin)
 
     def _delete_fast(self, items, permanent, no_bin, gone):
@@ -24844,14 +24983,29 @@ delete fast <#s|all>   the quick way for long lists (also  perma fast <#s>  or  
             hist_write([hist_rec("perma" if perm else "recycle", p, "", t, sz) for t, sz, mt, p in went])
         for t, sz, mt, p in went:
             gone.append(p)
-            self._forget(p, action, sz, lists=False)
+            self._forget(p, action, sz)
         if stop:
             raise KeyboardInterrupt
         failed.extend((p, err) for p, err in errs.items() if err)
 
     def _delete_checked(self, items, permanent, no_bin, marks, keepers, gone):
-        """The normal delete: one by one, each looked at again right before. Adds what went to gone."""
-        stayed = 0
+        """The normal delete: each item is looked at again right before. Adds what went to gone.
+        2.2.4: files for the Recycle Bin go CHECK_BATCH at a time, because every Windows call costs about 15 ms;
+        a batch is small, so only a moment passes between the look and the delete. Everything else goes one by one."""
+        stayed, batch = 0, []
+
+        def send():
+            rows, batch[:] = list(batch), []
+            if not rows:
+                return
+            failed, before = [], len(gone)
+            try:
+                self._fast_batch(rows, False, gone, failed)
+            finally:
+                for p in gone[before:]:
+                    print("  %sdone%s   %s" % (C["g"], C["x"], p))
+                for p, err in failed:
+                    print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, str(err) + busy_note(err, p)))
         for t, sz, mt, p in items:
             perm = permanent or p in no_bin
             action = "delete-permanent" if perm else "recycle"
@@ -24866,6 +25020,12 @@ delete fast <#s|all>   the quick way for long lists (also  perma fast <#s>  or  
                 log_action(action, sz, p, "left alone: %s" % why)
                 print("  %s %s - %s" % (T.c("warn", "LEFT ALONE"), p, why))
                 continue
+            if not perm and t == "file" and sz < self.FAST_ALONE:
+                batch.append((t, sz, mt, p))
+                if len(batch) == self.CHECK_BATCH:
+                    send()
+                continue
+            send()
             err = remove_path(p) if perm else recycle(p)
             log_action(action, sz, p, err or "ok")
             if not err:
@@ -24875,7 +25035,8 @@ delete fast <#s|all>   the quick way for long lists (also  perma fast <#s>  or  
             else:
                 gone.append(p)
                 print("  %sdone%s   %s" % (C["g"], C["x"], p))
-                self._forget(p, action, sz, lists=False)
+                self._forget(p, action, sz)
+        send()
         if stayed:
             print(T.hint("  Nothing happened to %s left alone. Look at %s, then  rescan  and list again."
                          % (("the item", "it") if stayed == 1 else ("the %d items" % stayed, "them"))))
@@ -27036,6 +27197,9 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         node = self._tree_node_for(os.path.dirname(path.rstrip("\\/")))
         if node is None:
             return False
+        gone = getattr(self.sc, "gone_paths", None)
+        if gone and is_under(os.path.normcase(path).rstrip("\\/"), gone):
+            drop_gone(self.sc)             # it comes back where something just went: old rows out first
         node.own += size
         n = node
         while n is not None:
@@ -27834,7 +27998,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         return self._bin_list(words)
 
     def _bin_items(self, drive=None):
-        items, odd = read_bin(self._bin_folders())
+        with Busy("reading the Recycle Bin"):
+            items, odd = read_bin(self._bin_folders())
         if drive:
             items = [it for it in items if os.path.normcase(it.drive).startswith(os.path.normcase(drive))]
         return items, odd
@@ -28009,23 +28174,55 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         self._bin_changed()
 
     def _bin_remove(self, items):
-        done = 0
-        for it in items:
-            err = remove_path(it.data)
-            if not err:
+        done, failed = 0, []
+        with Job("deleting for good", len(items)) as job:
+            for at in range(0, len(items), self.FAST_BATCH):
+                logs, recs = [], []
                 try:
-                    os.remove(lp(it.info))
-                except OSError:
-                    pass
-            log_action("bin-delete", it.size, it.orig, err or "ok")
-            if not err:
-                hist_add("binperma", it.orig, "", "folder" if it.is_dir else "file", it.size)
-            if err:
-                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], it.orig, err))
-            else:
-                done += 1
-                self._bin_forget(it)
+                    for it in items[at:at + self.FAST_BATCH]:
+                        err = remove_path(it.data)
+                        logs.append(("bin-delete", it.size, it.orig, err or "ok"))
+                        if err:
+                            failed.append((it, err))
+                        else:
+                            recs.append(hist_rec("binperma", it.orig, "", "folder" if it.is_dir else "file", it.size))
+                            try:
+                                os.remove(lp(it.info))
+                            except OSError:
+                                pass
+                            done += 1
+                            self._bin_forget(it)
+                        job.set(done + len(failed))
+                finally:                               # Ctrl+C: what went is still written down
+                    log_actions(logs)
+                    if recs:
+                        hist_write(recs)
+        for it, err in failed:
+            print("  %sFAILED%s %s - %s" % (C["r"], C["x"], it.orig, err))
         return done
+
+    def _bin_empty_drive(self, d, items):
+        """Windows' own call for one drive, with a count of what is gone while it runs (it can take minutes)."""
+        job = Job("emptying the Recycle Bin on %s" % d, len(items))
+        folders = [f for root, f in self._bin_folders() if os.path.normcase(root) == os.path.normcase(d)]
+        stop = threading.Event()
+
+        def count():
+            while not stop.wait(0.5):
+                try:
+                    left = sum(1 for f in folders for e in os.scandir(lp(f)) if e.name[:2].upper() == "$R")
+                except OSError:
+                    continue
+                job.set(max(0, min(len(items) - left, len(items))))
+        th = threading.Thread(target=count, name="dsize-bin")
+        th.daemon = True
+        with job:
+            th.start()
+            try:
+                return empty_bin_drive(d)
+            finally:
+                stop.set()
+                th.join(2.0)
 
     def _bin_delete(self, text):
         items = self._bin_pick(text, "delete")
@@ -28069,21 +28266,23 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         if ans.strip() != phrase:
             print("Cancelled - nothing was changed.")
             return
-        done = 0
+        t0, still = time.time(), []
         for d in per:
-            err = empty_bin_drive(d) if IS_WIN else "not Windows"
-            left = [it for it in items if it.drive == d and os.path.lexists(lp(it.data))]
-            if err or left:                    # Windows' own call failed or left items: remove them one by one
-                done += self._bin_remove(left)
-            for it in items:
-                if it.drive == d and not os.path.lexists(lp(it.data)):
+            mine = [it for it in items if it.drive == d]
+            err = self._bin_empty_drive(d, mine) if IS_WIN else "not Windows"
+            left = [it for it in mine if os.path.lexists(lp(it.data))]
+            here = set(id(it) for it in left)
+            for it in mine:
+                if id(it) not in here:
                     self._bin_forget(it)
+            if left:                           # Windows' own call failed or left items: remove them one by one
+                self._bin_remove(left)
+                still += [it for it in left if os.path.lexists(lp(it.data))]
             log_action("bin-flush", sum(it.size for it in items if it.drive == d), d, err or "ok")
             hist_add("binperma", d, "", "", sum(it.size for it in items if it.drive == d), what="Recycle Bin emptied")
-        still = [it for it in items if os.path.lexists(lp(it.data))]
-        print("%s Recycle Bin emptied: %s items, %s freed.%s" % (
+        print("%s Recycle Bin emptied: %s items, %s freed in %.1f s.%s" % (
             T.mark("warn" if still else "done"), "{:,}".format(len(items) - len(still)),
-            hs(sum(it.size for it in items if it not in still)),
+            hs(total - sum(it.size for it in still)), time.time() - t0,
             "  %d could not be removed (in use?)." % len(still) if still else ""))
         self._bin_changed()
 
@@ -31195,6 +31394,7 @@ def prev_path(cp):
 
 
 def save_cache(cp, root, sc, rotate=True):
+    drop_gone(sc)
     with Busy("saving the scan"):          # 1.16.2: a big drive takes a few seconds here; show it isn't stuck
         saved = False
         try:

@@ -8013,9 +8013,149 @@ class FastDeleteBin(Base):
         out = self.run_cmd(b, "undo", "UNDO 5")
         self.assertEqual([f for f in fs if not os.path.exists(f)], [], out)
 
+    def test_normal_delete_in_batches_leaves_a_changed_file(self):
+        fs = [write(os.path.join(self.root, "many", "f%d.txt" % i), text="x") for i in range(7)]
+        for f in fs:
+            age(f, 3600)
+        b = self.browser()
+        self.run_cmd(b, "cd many")
+        self.run_cmd(b, "ls files all")
+        real, calls = dsize._shell_recycle, []
+
+        def shell(paths):
+            calls.append(len(paths))
+            return real(paths)
+
+        def change(prompt=""):
+            write(fs[3], text="y")
+            return "DELETE 7"
+        out = io.StringIO()
+        with mock.patch.object(dsize, "_shell_recycle", shell), mock.patch.object(dsize.Browser, "CHECK_BATCH", 4), \
+                mock.patch("builtins.input", change), contextlib.redirect_stdout(out):
+            b.onecmd("delete all")
+        self.assertEqual(calls, [4, 2])
+        self.assertIn("LEFT ALONE", out.getvalue())
+        self.assertIn("6 of 7 done", out.getvalue())
+        self.assertEqual([f for f in fs if os.path.exists(f)], [fs[3]])
+
     def test_a_locked_file_stays_and_the_others_go(self):
         fs = [write(os.path.join(self.root, "many", "f%d.txt" % i), text="x") for i in range(4)]
         with open(fs[1], "rb"):
             errs = dsize.recycle_many(fs)
         self.assertEqual(list(errs), [fs[1]])
         self.assertEqual([os.path.exists(f) for f in fs], [False, True, False, False])
+
+    @unittest.skipUnless(os.environ.get("GITHUB_ACTIONS"), "empties the real Recycle Bin: only on GitHub's machine")
+    def test_flush_is_quick(self):
+        n = 1500
+        fs = [write(os.path.join(self.root, "many", "g%04d.txt" % i), text="x") for i in range(n)]
+        t0 = time.time()
+        self.assertEqual(dsize.recycle_many(fs), {})
+        t1 = time.time()
+        b = self.browser()
+        b.sc.docs = [(1, 0, os.path.join(self.root, "o", "%d.txt" % i)) for i in range(50000)]
+        items = dsize.read_bin()[0]
+        t2 = time.time()
+        self.assertGreaterEqual(len(items), n)
+        out = self.run_cmd(b, "bin flush", "EMPTY BIN %d" % len(items))
+        t3 = time.time()
+        sys.stderr.write("\nto the bin %.1f s, read %.1f s, flush %.1f s\n" % (t1 - t0, t2 - t1, t3 - t2))
+        self.assertIn("Recycle Bin emptied", out)
+        self.assertEqual(dsize.read_bin()[0], [])
+        # the same number deleted file by file, for comparison
+        fs = [write(os.path.join(self.root, "many", "h%04d.txt" % i), text="x") for i in range(n)]
+        t4 = time.time()
+        for f in fs:
+            dsize.remove_quick("file", f)
+        sys.stderr.write("deleted one by one, no bin: %.1f s\n" % (time.time() - t4))
+
+
+# ---------- 2.2.4: nothing is silent for long ----------
+class Tty(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class WaitingLine(Base):
+    def _run(self, work, animate=True, answer=None):
+        b = self.browser()
+        out = Tty()
+        type(b).do_zzslow = lambda self, arg: work()
+        try:
+            with mock.patch.object(dsize.Waiting, "DELAY", 0.05), mock.patch.object(dsize.T, "tty", True), \
+                    mock.patch.object(dsize.T, "animate", animate), \
+                    mock.patch("builtins.input", answer or (lambda p="": "")), contextlib.redirect_stdout(out):
+                b.onecmd("zzslow")
+        finally:
+            del type(b).do_zzslow
+        self.assertIsNone(dsize.Waiting.now)
+        self.assertEqual(dsize.Waiting.lives, 0)
+        return out.getvalue()
+
+    def test_silent_work_shows_a_line_that_goes_away(self):
+        def work():
+            time.sleep(0.8)
+            print("finished")
+        out = self._run(work)
+        self.assertIn("working", out)
+        self.assertIn("\r\033[Kfinished\n", out)
+
+    def test_still_line_without_animation(self):
+        out = self._run(lambda: time.sleep(1.0), animate=False)
+        self.assertEqual(out.count("working ..."), 1)
+
+    def test_not_while_a_question_waits_or_in_a_line(self):
+        def slow(prompt=""):
+            time.sleep(0.8)
+            return "y"
+        self.assertNotIn("working", self._run(lambda: input("Sure? "), answer=slow))
+
+        def half():
+            sys.stdout.write("half a line")
+            time.sleep(0.8)
+            print()
+        self.assertNotIn("working", self._run(half))
+
+    def test_not_over_a_progress_line_but_after_it(self):
+        def work():
+            with dsize.Job("counting", 10):
+                time.sleep(0.5)
+        self.assertNotIn("working", self._run(work))
+
+        def then():
+            work()
+            time.sleep(0.8)
+        self.assertIn("working", self._run(then))
+
+    def test_error_and_ctrl_c_clean_up(self):
+        def bad():
+            time.sleep(0.6)
+            raise ValueError("oops")
+        self.assertIn("\r\033[K", self._run(bad))
+
+        def stop():
+            raise KeyboardInterrupt
+        self.assertIn("(cancelled)", self._run(stop))
+
+
+class ListsAfterChanges(Base):
+    def test_lists_are_filtered_once_per_command(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        real, n = dsize.drop_gone, []
+
+        def count(sc):
+            if getattr(sc, "gone_paths", None):
+                n.append(len(sc.gone_paths))
+            return real(sc)
+        with mock.patch.object(dsize, "drop_gone", count), mock.patch.object(dsize, "no_recycle_bin", lambda p: "test"):
+            self.run_cmd(b, "perma all", "PERMANENTLY DELETE 2")
+        self.assertEqual(n, [2])
+        self.assertEqual(b.sc.big, [])
+
+    def test_item_that_comes_back_in_the_same_command_stays_listed(self):
+        b = self.browser()
+        b._forget(self.big1, "x", 12 * MB)
+        b._tree_add_file(self.big1, 12 * MB, 1)
+        dsize.drop_gone(b.sc)
+        self.assertEqual([x[2] for x in b.sc.big].count(self.big1), 1)

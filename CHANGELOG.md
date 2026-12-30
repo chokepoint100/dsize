@@ -10,13 +10,16 @@ Each entry lists what changed, why, and how it was tested.
 - **`delete fast <#s>` and `perma fast <#s>`** for long lists. dsize doesn't look at the items before or after: whatever changed since the list was made is deleted too, folders aren't measured again, and read-only files get no warning. Files go to the Recycle Bin 100 at a time instead of one by one. The confirmation names the first 20 items and the total, a progress line replaces the line per file, and failures are named at the end.
 - What stays in a fast delete: the typed phrase, the refusal of system and user profile folders, the warnings for cloud folders and drives without a Recycle Bin, at least one copy of every `dupes` group, the log, and `undo` from the Recycle Bin.
 - From 100 items on, `delete` mentions the fast way.
+- **No command is silent for long.** When any command prints nothing for a second, dsize shows a "working" line with the elapsed time. It goes away with the next output. With `anim off` it is one still line, and nothing is drawn during a question or when the output goes to a file.
+- `bin flush` shows how many items are gone while Windows empties the Recycle Bin, and how long it took. `bin`, `bin delete` and `bin flush` also say that they are reading the bin.
 
 ### Fixed
-- **Deleting a long list was slow, and slower the bigger the scan.** After every single item, dsize went through all file lists of the scan again. It now does that once at the end. The check for items inside another selected folder no longer slows down with the length of the list either. The normal `delete` keeps all its checks.
+- **Deleting a long list was slow, and slower the bigger the scan.** After every single item, dsize went through all file lists of the scan again. It now does that once at the end of the command; `move`, `keep`, `undo`, `bin restore`, `bin delete` and `bin flush` had the same problem. The check for items inside another selected folder no longer slows down with the length of the list either. The normal `delete` keeps all its checks, and sends files to the Recycle Bin 25 at a time, each still looked at right before.
+- `undo` of a delete read the whole Recycle Bin again for every file. It now reads it once. Listing the Recycle Bin needs fewer looks at the disk.
 - Ctrl+C during a delete now says what was deleted, and the lists and ratings are updated for it.
 
 ### Tested
-- 16 new tests (522 in all). `tools/bench_delete.py` times the normal and the fast delete on its own test files. Windows retest: windows-retest-2.2.4.md.
+- 26 new tests (532 in all). `tools/bench_delete.py` times the normal and the fast delete on its own test files. Windows retest: windows-retest-2.2.4.md.
 
 ## [2.2.3] - 2026-12-30
 
