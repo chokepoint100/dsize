@@ -7840,3 +7840,182 @@ class OnlyWhatWasDealtWithTest(Base):
         out = self.run_cmd(b, "undo", "UNDO 1")
         self.assertTrue(os.path.exists(os.path.join(self.folder_b, "x.bin")), out)
         self.assertTrue(os.path.exists(os.path.join(self.folder_b, "deep", "y.bin")), out)
+
+
+# ---------- 2.2.4: delete fast ----------
+class FastDelete(Base):
+    NO_BIN = True
+
+    def _many(self, n=30):
+        for i in range(n):
+            age(write(os.path.join(self.root, "many", "f%02d.txt" % i), text="x"), 3600)
+        b = self.browser()
+        self.run_cmd(b, "cd many")
+        self.run_cmd(b, "ls files all")
+        return b
+
+    def _files(self):
+        d = os.path.join(self.root, "many")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_switch(self):
+        self.assertEqual(dsize.fast_switch("fast 1-3"), (True, "1-3"))
+        self.assertEqual(dsize.fast_switch("1-3 FAST"), (True, "1-3"))
+        self.assertEqual(dsize.fast_switch("review *D fast x"), (False, "review *D fast x"))
+        self.assertEqual(dsize.fast_switch(""), (False, ""))
+
+    def test_is_under(self):
+        a = os.path.join(self.root, "a")
+        self.assertTrue(dsize.is_under(a, {a}))
+        self.assertTrue(dsize.is_under(os.path.join(a, "x", "y"), {a}))
+        self.assertFalse(dsize.is_under(a + "b", {a}))
+        self.assertFalse(dsize.is_under(a, set()))
+
+    def test_deletes_all_in_batches_and_writes_it_down(self):
+        b = self._many()
+        with mock.patch.object(dsize.Browser, "FAST_BATCH", 7):
+            out = self.run_cmd(b, "perma fast all", "PERMANENTLY DELETE 30")
+        self.assertEqual(self._files(), [])
+        self.assertIn("30 of 30 done", out)
+        self.assertIn("... and 10 more from the list", out)
+        self.assertIn("nothing is checked first", out)
+        with open(os.path.join(self.data, "dsize", "actions.log"), encoding="utf-8") as f:
+            self.assertEqual(f.read().count("delete-permanent"), 30)
+        self.assertEqual(len(dsize.hist_load()[-1]["ops"]), 30)
+        self.assertEqual(dsize.find_node(b.top_node, os.path.join(self.root, "many")).files, 0)
+
+    def test_needs_the_phrase(self):
+        b = self._many(3)
+        self.assertIn("Cancelled", self.run_cmd(b, "perma all fast", "DELETE 3"))
+        self.assertEqual(len(self._files()), 3)
+
+    def test_changed_file_goes_too_and_nothing_is_measured(self):
+        b = self._many(3)
+        write(os.path.join(self.root, "many", "f00.txt"), text="changed")
+        with mock.patch.object(dsize, "disk_mark", side_effect=AssertionError("looked")), \
+                mock.patch.object(dsize, "folder_now", side_effect=AssertionError("looked")):
+            self.run_cmd(b, "perma fast all", "PERMANENTLY DELETE 3")
+        self.assertEqual(self._files(), [])
+
+    def test_protected_places_are_still_refused(self):
+        b = self._many(3)
+        keep = os.path.join(self.root, "many", "f01.txt")
+        real = dsize.protected_reason
+        with mock.patch.object(dsize, "protected_reason", lambda p: "system" if p.endswith("f01.txt") else real(p)):
+            out = self.run_cmd(b, "perma fast all", "PERMANENTLY DELETE 2")
+        self.assertIn("Left out for safety (1)", out)
+        self.assertEqual(self._files(), [os.path.basename(keep)])
+
+    def test_failure_is_named_and_the_rest_goes(self):
+        b = self._many(5)
+        os.remove(os.path.join(self.root, "many", "f02.txt"))
+        out = self.run_cmd(b, "perma fast all", "PERMANENTLY DELETE 5")
+        self.assertIn("f02.txt - no longer exists", out)
+        self.assertIn("4 of 5 done", out)
+        self.assertEqual(self._files(), [])
+
+    def test_file_that_became_a_folder_stays(self):
+        b = self._many(3)
+        p = os.path.join(self.root, "many", "f01.txt")
+        os.remove(p)
+        write(os.path.join(p, "inside.txt"), text="x")
+        out = self.run_cmd(b, "perma fast all", "PERMANENTLY DELETE 3")
+        self.assertIn("it is a folder now", out)
+        self.assertEqual(slurp(os.path.join(p, "inside.txt")), "x")
+
+    def test_read_only_file_and_folder_go(self):
+        b = self.browser()
+        f = os.path.join(self.folder_b, "deep", "y.bin")
+        os.chmod(f, stat.S_IREAD)
+        os.chmod(self.big1, stat.S_IREAD)
+        self.run_cmd(b, "ls")
+        self.run_cmd(b, "perma fast %d" % self.ls_index(b, "b"), "PERMANENTLY DELETE 1")
+        self.assertFalse(os.path.exists(self.folder_b))
+        self.run_cmd(b, "top")
+        self.run_cmd(b, "perma fast %d" % self.top_index(b, self.big1), "PERMANENTLY DELETE 1")
+        self.assertFalse(os.path.exists(self.big1))
+        self.assertNotIn(self.big1, [x[2] for x in b.sc.big])
+
+    def test_ctrl_c_keeps_the_rest_and_records_what_went(self):
+        b = self._many(10)
+        real, n = dsize.remove_quick, []
+
+        def quick(t, p):
+            if len(n) == 4:
+                raise KeyboardInterrupt
+            n.append(p)
+            return real(t, p)
+        with mock.patch.object(dsize, "remove_quick", quick):
+            out = self.run_cmd(b, "perma fast all", "PERMANENTLY DELETE 10")
+        self.assertIn("stopped", out)
+        self.assertIn("4 of 10 done", out)
+        self.assertEqual(len(self._files()), 6)
+        self.assertEqual(len(dsize.hist_load()[-1]["ops"]), 4)
+
+    def test_normal_delete_stopped_with_ctrl_c(self):
+        b = self._many(6)
+        real, n = dsize.remove_path, []
+
+        def slow(p):
+            if len(n) == 2:
+                raise KeyboardInterrupt
+            n.append(p)
+            return real(p)
+        with mock.patch.object(dsize, "remove_path", slow):
+            out = self.run_cmd(b, "perma all", "PERMANENTLY DELETE 6")
+        self.assertIn("2 of 6 done", out)
+        self.assertEqual(len(self._files()), 4)
+
+    def test_batch_that_fails_is_sent_one_by_one(self):
+        """One bad item: Windows stops the whole call. The others still go, the bad one gets its own error."""
+        paths = [write(os.path.join(self.root, "m", "%d.txt" % i), text="x") for i in range(4)]
+        calls = []
+
+        def shell(ps):
+            calls.append(list(ps))
+            for p in ps:
+                if p == paths[2]:
+                    return "Windows error 0x20"
+                os.remove(p)
+            return None
+        with mock.patch.object(dsize, "_shell_recycle", shell):
+            errs = dsize.recycle_many(paths)
+        self.assertEqual(errs, {paths[2]: "Windows error 0x20"})
+        self.assertEqual(calls, [paths, [paths[2]], [paths[3]]])
+
+    def test_dupes_never_lose_every_copy(self):
+        for name in ("one.bin", "one (1).bin"):
+            age(write(os.path.join(self.root, "d", name), 2 * MB), 3600)
+        b = self.browser(os.path.join(self.root, "d"))
+        self.run_cmd(b, "dupes")
+        self.run_cmd(b, "perma fast all", "PERMANENTLY DELETE 1")
+        self.assertEqual(len(os.listdir(os.path.join(self.root, "d"))), 1)
+
+    def test_hint_on_long_lists_only(self):
+        b = self._many(5)
+        with mock.patch.object(dsize.Browser, "FAST_HINT", 5):
+            self.assertIn("perma fast", self.run_cmd(b, "perma all", ""))
+        self.assertNotIn("perma fast", self.run_cmd(b, "perma all", ""))
+
+
+@unittest.skipUnless(dsize.IS_WIN, "Windows only")
+class FastDeleteBin(Base):
+    def test_goes_to_the_bin_and_undo_brings_it_back(self):
+        fs = [write(os.path.join(self.root, "many", "f%d \u00e4.txt" % i), text="n%d" % i) for i in range(5)]
+        for f in fs:
+            age(f, 3600)
+        b = self.browser()
+        self.run_cmd(b, "cd many")
+        self.run_cmd(b, "ls files all")
+        out = self.run_cmd(b, "delete fast all", "DELETE 5")
+        self.assertIn("5 of 5 done", out)
+        self.assertEqual([f for f in fs if os.path.exists(f)], [])
+        out = self.run_cmd(b, "undo", "UNDO 5")
+        self.assertEqual([f for f in fs if not os.path.exists(f)], [], out)
+
+    def test_a_locked_file_stays_and_the_others_go(self):
+        fs = [write(os.path.join(self.root, "many", "f%d.txt" % i), text="x") for i in range(4)]
+        with open(fs[1], "rb"):
+            errs = dsize.recycle_many(fs)
+        self.assertEqual(list(errs), [fs[1]])
+        self.assertEqual([os.path.exists(f) for f in fs], [False, True, False, False])

@@ -41,7 +41,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.2.3"
+VERSION = "2.2.4"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -3247,9 +3247,15 @@ def _mbs(v):
 
 
 def log_action(action, size, path, result):
+    log_actions([(action, size, path, result)])
+
+
+def log_actions(rows):
+    """Lines for actions.log, [(action, size, path, result)], in one write (2.2.4: a fast delete writes per batch)."""
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
         with open(os.path.join(data_dir(), "actions.log"), "a", encoding="utf-8") as f:
-            f.write("%s\t%s\t%d\t%s\t%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), action, size, path, result))
+            f.write("".join("%s\t%s\t%d\t%s\t%s\n" % ((now,) + tuple(row)) for row in rows))
     except OSError:
         pass
 
@@ -4459,6 +4465,12 @@ def parse_sel(arg, n):
 # ---------- Recycle Bin (Windows shell) ----------
 def recycle(path):
     """Send one file/folder to the Recycle Bin. Returns None on success, or an error text."""
+    return _shell_recycle([path])
+
+
+def _shell_recycle(paths):
+    """Send files/folders to the Recycle Bin in one Windows call. Returns None, or an error text: then some of them
+    may still be there."""
     import ctypes
     from ctypes import wintypes
 
@@ -4473,7 +4485,7 @@ def recycle(path):
     # ALLOWUNDO=Recycle Bin, NOCONFIRMATION+SILENT (we already confirmed), NOERRORUI,
     # WANTNUKEWARNING = Windows asks before deleting anything too big for the Recycle Bin.
     flags = 0x40 | 0x10 | 0x4 | 0x400 | 0x4000
-    buf = ctypes.create_unicode_buffer(disp(path) + "\0")   # list must end with two NULs
+    buf = ctypes.create_unicode_buffer("\0".join(disp(p) for p in paths) + "\0")   # list must end with two NULs
     op = SHFILEOPSTRUCTW()
     op.wFunc = FO_DELETE
     op.pFrom = ctypes.cast(buf, ctypes.c_void_p)
@@ -4484,6 +4496,49 @@ def recycle(path):
     if op.fAnyOperationsAborted:
         return "cancelled"
     return None
+
+
+def recycle_many(paths):
+    """2.2.4: send many items to the Recycle Bin in one Windows call, which is much quicker than one call each.
+    Returns {path: error text} for the ones that didn't go. When the call reports a problem, whatever is still there
+    is sent again one by one, so each error belongs to its own item."""
+    if len(paths) > 1 and _shell_recycle(paths) is None:
+        return {}
+    errs = {}
+    for p in paths:
+        if len(paths) > 1 and not os.path.lexists(lp(p)):
+            continue                                # it went with the first call
+        err = recycle(p)
+        if err:
+            errs[p] = err
+    return errs
+
+
+def remove_quick(t, p):
+    """2.2.4: remove_path without looking at the item first. Returns None or an error text. A path listed as a file
+    is never deleted as a folder."""
+    if t == "file":
+        try:
+            os.remove(lp(p))
+            return None
+        except FileNotFoundError:
+            return "no longer exists"
+        except OSError:
+            if os.path.isdir(lp(p)) and not is_link(p):
+                return "it is a folder now"
+    return remove_path(p)
+
+
+def is_under(np, roots):
+    """Is np (normcased, no slash at the end) one of roots or inside one? roots: a set of paths in the same form."""
+    while np:
+        if np in roots:
+            return True
+        up = os.path.dirname(np)
+        if up == np:
+            return False
+        np = up
+    return False
 
 
 def recycle_bin_size(path):
@@ -4915,6 +4970,16 @@ def prune_holding(paths):
 
 
 PERMA_WORDS = ("perma", "--perma", "permanent", "--permanent", "-p")
+
+
+def fast_switch(arg):
+    """2.2.4: 'fast' as the first or last word of a delete line -> (True, the rest)."""
+    words = arg.split()
+    for i in (0, -1):
+        if words and words[i].lower() in ("fast", "--fast"):
+            del words[i]
+            return True, " ".join(words)
+    return False, arg
 
 
 def perma_switch(arg):
@@ -8009,6 +8074,11 @@ def hist_add(op, src="", dst="", t="", size=0, known=None, **extra):
     """1.17: one step of a file operation, written at once (a crash or Ctrl+C keeps what was done)."""
     if t == "folder" and op in ("copy", "make", "binrestore"):
         extra["list"] = hist_list_save(dst, known)
+    hist_write([hist_rec(op, src, dst, t, size, **extra)])
+
+
+def hist_rec(op, src="", dst="", t="", size=0, **extra):
+    """One history record of the running command (see hist_add), not written yet."""
     if HIST_STATE["batch"] is None:
         HIST_STATE["batch"] = "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"),
                                          base64.b32encode(os.urandom(5)).decode().lower()[:4])
@@ -8017,10 +8087,15 @@ def hist_add(op, src="", dst="", t="", size=0, known=None, **extra):
     if HIST_STATE.get("undo_of"):
         rec["undo_of"] = HIST_STATE["undo_of"]
     rec.update(dict((k, v) for k, v in extra.items() if v is not None))
+    return rec
+
+
+def hist_write(recs):
+    """Add records to the history file, all in one write."""
     try:
         fn = hist_file()
         with open(fn, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.write("".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in recs))
         if os.path.getsize(fn) > HIST_MAX:
             hist_trim(fn)
     except (OSError, TypeError, ValueError):
@@ -11621,8 +11696,8 @@ class ReviewStore(object):
 
     def drop(self, paths):
         """Items deleted through dsize: their ratings (and any under a deleted folder) go. Returns how many."""
-        keys = [_rv_key(p) for p in paths]
-        gone = [k for k in self.items if any(k == d or k.startswith(d + os.sep) for d in keys)]
+        keys = set(_rv_key(p) for p in paths)
+        gone = [k for k in self.items if is_under(k, keys)]
         for k in gone:
             del self.items[k]
         return len(gone)
@@ -24400,7 +24475,7 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
     def _check(self, items, marks=None):
         """Safety + freshness checks. Returns (ok_items, problems). Also fills self.cloud ([(path, service)])
         and self.check_notes (extra lines for the confirmation). marks (a dict) gets {path: disk_mark}."""
-        ok, bad, seen = [], [], []
+        ok, bad, seen = [], [], set()
         self.cloud, self.check_notes, self.readonly = [], [], []    # readonly: [(path, read-only files)]
         nfolders = sum(1 for r in items if r[0] == "folder")
         if nfolders:
@@ -24428,13 +24503,13 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
                     why = "no longer exists"
             if why is None:
                 np = os.path.normcase(p).rstrip("\\/")
-                if any(np == s or np.startswith(s + os.sep) for s in seen):
+                if is_under(np, seen):
                     why = "already included in a selected folder"
             if why:
                 bad.append((p, why))
                 continue
             ok.append((t, sz, mt, p))
-            seen.append(os.path.normcase(p).rstrip("\\/"))
+            seen.add(np)
             svc = cloud_service(p) or ("a cloud sync service" if online else None)
             if svc:
                 self.cloud.append((p, svc))
@@ -24447,6 +24522,25 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
             bad = [(p, why.replace("changed since the scan", "changed since it was added to mem")
                     .replace("- rescan first", "- mem remove it and mem add it again")
                     .replace("no longer exists", "no longer there - mem trace looks for it")) for p, why in bad]
+        return ok, bad
+
+    def _check_fast(self, items):
+        """2.2.4, delete fast: only what needs no look inside the items: protected places, items inside a selected
+        folder, and cloud folders. No comparing with the scan, no measuring of folders, no search for read-only
+        files. Fills the same fields as _check."""
+        ok, bad, seen = [], [], set()
+        self.cloud, self.check_notes, self.readonly = [], [], []
+        for t, sz, mt, p in sorted(items, key=lambda r: len(r[3])):   # folders before their contents
+            np = os.path.normcase(p).rstrip("\\/")
+            why = protected_reason(p) or ("already included in a selected folder" if is_under(np, seen) else None)
+            if why:
+                bad.append((p, why))
+                continue
+            ok.append((t, sz, mt, p))
+            seen.add(np)
+            svc = cloud_service(p)
+            if svc:
+                self.cloud.append((p, svc))
         return ok, bad
 
     def _system_warning(self, items, verb):
@@ -24498,12 +24592,14 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
             self.check_notes.append("%s: %d items inside could not be read, so the size may be higher." % (p, fsc.errors))
         return None, now.size, ((fsc.cloud_files, fsc.cloud_bytes) if fsc.cloud_files else 0)
 
-    def _confirm(self, title, items, bad, phrase, notes=(), source=None, warnings=(), question=None, tags=None):
+    def _confirm(self, title, items, bad, phrase, notes=(), source=None, warnings=(), question=None, tags=None,
+                 most=None):
+        """most: name only the first ones of a longer list (delete fast)."""
         if source:
             print("%sFrom the list: %s%s" % (C["d"], source, C["x"]))
         print("%s%s%s" % (C["danger"] if title.startswith("PERMANENTLY") else C["b"], title, C["x"]))
         ro = dict(getattr(self, "readonly", None) or [])
-        for i, (t, sz, mt, p) in enumerate(items, 1):
+        for i, (t, sz, mt, p) in enumerate(items[:most], 1):
             tag = ""
             if p in ro:
                 tag = "  %s[READ-ONLY%s]%s" % (C["danger"], "" if t == "file" else ": %s file%s" % (
@@ -24516,6 +24612,8 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
             if t == "folder" and sz == 0:
                 size = "empty"            # 1.12.1: an empty folder says so (it was "0 B")
             print("  %s  %s %-6s %s%s" % (self._rn(i, p), T.size(size), t, p, tag))
+        if most and len(items) > most:
+            print(T.c("meta", "       ... and %s more from the list" % "{:,}".format(len(items) - most)))
         if bad:
             print("%sLeft out for safety (%d):%s" % (C["y"], len(bad), C["x"]))
             for p, why in bad:
@@ -24547,9 +24645,9 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
             return False
         return self._safepoint_before(items)      # 1.17: safepoint auto (off unless you turned it on)
 
-    def _forget(self, path, action, size):
-        """Update the in-memory tree after an item is moved/deleted."""
-        np = os.path.normcase(path).rstrip("\\/")
+    def _forget(self, path, action, size, lists=True):
+        """Update the in-memory tree after an item is moved/deleted. lists=False: the caller does _forget_lists once
+        for all its items."""
         node = find_node(self.top_node, path)
         if node is not None and node is not self.top_node:
             parent, sz, nf = node.parent, node.size, node.files
@@ -24565,17 +24663,24 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
             n.size -= sz
             n.files -= nf
             n = n.parent
-        keep = lambda b: os.path.normcase(b[2]) != np and not os.path.normcase(b[2]).startswith(np + os.sep)
-        self.sc.big = [b for b in self.sc.big if keep(b)]
-        if getattr(self.sc, "media", None):
-            self.sc.media = [b for b in self.sc.media if keep(b)]
-        if getattr(self.sc, "docs", None):
-            self.sc.docs = [b for b in self.sc.docs if keep(b)]
+        if lists:
+            self._forget_lists([path])
         self.sc.scanned_bytes -= sz
         self.sc.scanned_files -= nf
         if not hasattr(self.sc, "changes"):
             self.sc.changes = []
         self.sc.changes.append((action, sz, path))
+
+    def _forget_lists(self, paths):
+        """Take deleted/moved items out of the scan's file lists. 2.2.4: once for all of them; going through the
+        lists again for every single item made long deletes slow."""
+        gone = set(os.path.normcase(p).rstrip("\\/") for p in paths)
+        if not gone:
+            return
+        for name in ("big", "media", "docs"):
+            rows = getattr(self.sc, name, None)
+            if rows:
+                setattr(self.sc, name, [b for b in rows if not is_under(os.path.normcase(b[2]), gone)])
 
     def _after(self):
         self.gen += 1
@@ -24588,16 +24693,17 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
         print("%sList cleared so numbers can't point at the wrong items - run ls/top/find again.%s" % (C["d"], C["x"]))
 
     def do_perma(self, arg):
-        """perma <#s|all|mem>   delete PERMANENTLY, skipping the Recycle Bin (cannot be undone), e.g.  perma 1-3
+        """perma [fast] <#s|all|mem>   delete PERMANENTLY, skipping the Recycle Bin (cannot be undone), e.g.  perma 1-3
                  The same list, checks and red  PERMANENTLY DELETE n  phrase (plus READ-ONLY / EVERYWHERE
-                 where needed) as before. Same as  delete <#s> perma  (or the old  delete <#s> --permanent)."""
+                 where needed) as before. Same as  delete <#s> perma  (or the old  delete <#s> --permanent).
+                 perma fast <#s>   without the checks, for long lists: see  help delete."""
         if not arg.strip():
             print(T.hint("Say which items:  perma 1-3   (numbers from the last list; skips the Recycle Bin)"))
             return
         return self.do_delete(arg + " perma")
 
     def do_delete(self, arg):
-        """delete <#s|all> [perma]   delete items from the last list (e.g. delete 1 3 5-7)
+        """delete [fast] <#s|all> [perma]   delete items from the last list (e.g. delete 1 3 5-7)
                  Default: to the Recycle Bin (restore from there).  perma <#s>  (or  delete <#s> perma)
                  skips the Bin; the old  --permanent  still works.
                  You see the full list and must type the confirmation shown. System
@@ -24607,8 +24713,15 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
                  PERMANENTLY DELETE phrase. In OneDrive/Dropbox/Google Drive folders the
                  phrase ends in EVERYWHERE, because the cloud copy is deleted too.
                  Read-only files (or folders holding them) get a red warning and the
-                 phrase includes READ-ONLY, e.g.  DELETE 1 READ-ONLY."""
+                 phrase includes READ-ONLY, e.g.  DELETE 1 READ-ONLY.
+delete fast <#s|all>   the quick way for long lists (also  perma fast <#s>  or  delete <#s> fast)
+                 Skips the checks before and after: items that changed since the scan are deleted too, folders
+                 are not measured again, and read-only files are deleted without a warning. The list on screen
+                 is what counts, so list again first if it is old.
+                 Still there: the typed phrase, the refusal of system and user profile folders, the warnings for
+                 cloud folders and drives without a Recycle Bin, the log, and  undo  from the Recycle Bin."""
         permanent, arg = perma_switch(arg)
+        fast, arg = fast_switch(arg)
         if not permanent and not IS_WIN:
             print(T.hint("The Recycle Bin is only available on Windows. Use  perma <#s>  here."))
             return
@@ -24617,8 +24730,8 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
             return
         items = self._dupes_guard(items)
         marks = {}
-        items, bad = self._check(items, marks)
-        keepers = self._dupes_keepers(items)
+        items, bad = self._check_fast(items) if fast else self._check(items, marks)
+        keepers = {} if fast else self._dupes_keepers(items)
         warnings = []
         no_bin = set()
         if not permanent:
@@ -24645,9 +24758,100 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
             warnings.append("%s in a cloud-synced folder (%s). Deleting here also deletes it in the cloud and on every"
                             " device that syncs it." % (_n_items(len(self.cloud), len(items)), ", ".join(svcs)))
             phrase += " EVERYWHERE"
-        if not self._confirm(title, items, bad, phrase, self.check_notes, getattr(self, "pick_desc", None), warnings):
+        if fast:
+            warnings.append("FAST: nothing is checked first. Items that changed since the list was made, and read-only"
+                            " files, are deleted too.")
+        elif len(items) >= self.FAST_HINT:
+            self.check_notes.append(T.hint("A long list: %s fast <#s>  is quicker, but skips the checks (help delete)."
+                                           % ("perma" if permanent else "delete")))
+        if not self._confirm(title, items, bad, phrase, self.check_notes, getattr(self, "pick_desc", None), warnings,
+                             most=self.FAST_SHOW if fast else None):
             return
-        done, gone, stayed = 0, [], 0
+        gone = []
+        try:
+            if fast:
+                self._delete_fast(items, permanent, no_bin, gone)
+            else:
+                self._delete_checked(items, permanent, no_bin, marks, keepers, gone)
+        except KeyboardInterrupt:
+            print("\n  %s stopped - the rest was not deleted. A folder it was busy with may be partly gone: rescan"
+                  " to see." % T.mark("warn"))
+        self._forget_lists(gone)
+        rv = self._rv_drop(gone)
+        if rv:
+            print("  %d review rating%s removed with %s." % (rv, "" if rv == 1 else "s", "it" if len(gone) == 1 else "them"))
+        if gone and getattr(self, "pick_mem", False):
+            n = self._mem_drop(gone)
+            if n:
+                print("  %d deleted file%s taken out of mem too." % (n, "" if n == 1 else "s"))
+        print("%d of %d done. Log: %s" % (len(gone), len(items), os.path.join(data_dir(), "actions.log")))
+        self._after()
+
+    FAST_HINT = 100        # from this many items on, delete mentions  delete fast
+    FAST_SHOW = 20         # delete fast names this many in its confirmation
+    FAST_BATCH = 100       # items per Windows call, and per write of the log and the history
+    FAST_ALONE = 1 << 30   # an item this big goes in a call of its own: Windows may ask about it (too big for the Bin)
+
+    def _delete_fast(self, items, permanent, no_bin, gone):
+        """2.2.4: the delete itself, in batches and without looking at the items again. Adds what went to gone."""
+        todo = {True: [], False: []}
+        for row in items:
+            todo[permanent or row[3] in no_bin].append(row)
+        failed, t0 = [], time.time()
+        job = Job("deleting", len(items)).start()
+        try:
+            for perm in (False, True):
+                rows = todo[perm]
+                batches, batch = [], []
+                for row in rows:
+                    if not perm and row[1] >= self.FAST_ALONE:
+                        batches.append([row])
+                        continue
+                    batch.append(row)
+                    if len(batch) == self.FAST_BATCH:
+                        batches.append(batch)
+                        batch = []
+                if batch:
+                    batches.append(batch)
+                for batch in batches:
+                    self._fast_batch(batch, perm, gone, failed)
+                    job.set(len(gone) + len(failed))
+        finally:
+            job.close()
+            for p, err in failed[:self.FAST_SHOW]:
+                print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, str(err) + busy_note(err, p)))
+            if len(failed) > self.FAST_SHOW:
+                print(T.c("meta", "  ... and %d more failed (they are in the log)" % (len(failed) - self.FAST_SHOW)))
+        print("  %sdone%s   %s item%s in %.1f s" % (C["g"], C["x"], "{:,}".format(len(gone)),
+                                                   "" if len(gone) == 1 else "s", time.time() - t0))
+
+    def _fast_batch(self, batch, perm, gone, failed):
+        action = "delete-permanent" if perm else "recycle"
+        errs, stop = {}, False
+        try:
+            if perm:
+                for t, sz, mt, p in batch:
+                    errs[p] = NOT_YET
+                    errs[p] = remove_quick(t, p)
+            else:
+                errs = recycle_many([r[3] for r in batch])
+        except KeyboardInterrupt:              # what is still there wasn't deleted; what went is written down below
+            stop = True
+            errs = dict((r[3], errs.get(r[3]) or NOT_YET) for r in batch if os.path.lexists(lp(r[3])))
+        went = [r for r in batch if not errs.get(r[3])]
+        log_actions([(action, sz, p, errs.get(p) or "ok") for t, sz, mt, p in batch])
+        if went:
+            hist_write([hist_rec("perma" if perm else "recycle", p, "", t, sz) for t, sz, mt, p in went])
+        for t, sz, mt, p in went:
+            gone.append(p)
+            self._forget(p, action, sz, lists=False)
+        if stop:
+            raise KeyboardInterrupt
+        failed.extend((p, err) for p, err in errs.items() if err)
+
+    def _delete_checked(self, items, permanent, no_bin, marks, keepers, gone):
+        """The normal delete: one by one, each looked at again right before. Adds what went to gone."""
+        stayed = 0
         for t, sz, mt, p in items:
             perm = permanent or p in no_bin
             action = "delete-permanent" if perm else "recycle"
@@ -24669,22 +24873,12 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
             if err:
                 print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, str(err) + busy_note(err, p)))
             else:
-                done += 1
                 gone.append(p)
                 print("  %sdone%s   %s" % (C["g"], C["x"], p))
-                self._forget(p, action, sz)
+                self._forget(p, action, sz, lists=False)
         if stayed:
             print(T.hint("  Nothing happened to %s left alone. Look at %s, then  rescan  and list again."
                          % (("the item", "it") if stayed == 1 else ("the %d items" % stayed, "them"))))
-        rv = self._rv_drop(gone)
-        if rv:
-            print("  %d review rating%s removed with %s." % (rv, "" if rv == 1 else "s", "it" if len(gone) == 1 else "them"))
-        if gone and getattr(self, "pick_mem", False):
-            n = self._mem_drop(gone)
-            if n:
-                print("  %d deleted file%s taken out of mem too." % (n, "" if n == 1 else "s"))
-        print("%d of %d done. Log: %s" % (done, len(items), os.path.join(data_dir(), "actions.log")))
-        self._after()
 
     def do_move(self, arg):
         """move <#s|all|mem> [to] <folder>   move items from the last list into that folder (one line)
@@ -30838,7 +31032,7 @@ help asst off   (in the main window) closes the assistant; it also closes when y
         print("%sDisk    %s  diskinfo [folder] | bench [quick|full] | bench history | threads [n|auto]"
               % (C["b"], C["x"]))
         builtins.print(T.c("meta", "-- Act on it --"))
-        print("%sChange  %s  delete <#s|all> | perma <#s> (no Bin) | move <#s|all|mem> [to] <folder> | copy <#s|all|mem> [to] <folder>"
+        print("%sChange  %s  delete <#s|all> | perma <#s> (no Bin) | delete fast <#s> (long lists, no checks) | move <#s|all|mem> [to] <folder> | copy <#s|all|mem> [to] <folder>"
               " | restore [batch]" % (C["b"], C["x"]))
         print("          cut <#s> | copy <#s>, then  paste [folder]  (in another folder) | move <#s> alone = holding folder")
         print("          last | last list | last <batch>  (where the last copy/move/paste/keep put things, numbered)"
