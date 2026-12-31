@@ -81,7 +81,7 @@ Numbers work the same everywhere: `3`, `1-5`, `1,4,7`, `1-3,8` or `all`.
 
 | Area | Commands |
 |---|---|
-| Change | `delete <#s>`, `perma <#s>` (no Recycle Bin), `move <#s> <folder>`, `copy <#s> <folder>`, `cut` / `copy` then `paste`, `mkdir <name>`, `rename <#> <new name>`, `zip <#s>` (one checked archive, then the originals can go), `unzip` (every zip in the folder into its own folder, then the zips can go; .7z / .rar with 7-Zip, optional) |
+| Change | `delete <#s>`, `perma <#s>` (no Recycle Bin), `delete fast <#s>` (long lists, without the checks), `move <#s> <folder>`, `copy <#s> <folder>`, `cut` / `copy` then `paste`, `mkdir <name>`, `rename <#> <new name>`, `zip <#s>` (one checked archive, then the originals can go), `unzip` (every zip in the folder into its own folder, then the zips can go; .7z / .rar with 7-Zip, optional) |
 | Basket | `mem add <#s\|path>` collects items from anywhere and keeps them until cleared; `mem`, `mem paste`, `mem move`, `mem trace`, `mem label <#s> <word>`; `mem` works as input of any command (`hash mem`, `collect mem`) |
 | Gather | `collect <mem\|#s> [to <folder>] [move] [by type\|date\|source]`, `keep <mem\|#s> [to <folder>]` (copy, check, originals to the Bin), `bridge` / `unbridge` (links instead of copies) |
 | Tidy | `rename <#s\|all> <rules>` for many items (replace, number, upper/lower, templates like `{date} {name}`; preview first), `tweak <#s>` dates and attributes, `props <#s>`, `longpaths` |

@@ -1,9 +1,16 @@
-# dsize – project handover (v2.2.3, 2026-12-30)
+# dsize – project handover (v2.2.4, 2026-12-30)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
 **Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 2.2.4 (delete fast)
+- `do_delete` picks `_check_fast` + `_delete_fast` (batches of `FAST_BATCH`) or `_check` + `_delete_checked` (looked at again before each; files for the bin `CHECK_BATCH` at a time). Both add what went to `gone`; ratings and mem are updated once afterwards.
+- `_forget` only notes the path in `sc.gone_paths`; `drop_gone(sc)` filters the scan's lists once, at the end of the command and before `save_cache`. Filtering per item was what made long deletes slow. `is_under(path, set)` replaces "startswith any of these" loops.
+- `recycle_many(paths)`: one Windows call; if it reports a problem, what is still there is sent one by one.
+- `Waiting`: the "working" line of a command that prints nothing for a second. `_Capture.write` clears it; `Waiting.lives` counts Live areas on screen; pause()/resume() around anything that reads keys.
+- `log_actions(rows)` / `hist_write([hist_rec(...)])` write many lines at once.
 
 ## New in 2.2.3 (find ... exc)
 - `do_find`: `_split_exc(arg)` cuts at exc / except / exclude outside quotes; `_exc_folders(text)` turns the rest into folder paths (longest text that is a scanned folder wins, so names with spaces work). An unknown folder stops the command: the list feeds move and delete.
