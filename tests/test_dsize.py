@@ -868,6 +868,78 @@ class TestTheme(Base):
             self.assertEqual(dsize.elevation_type(), "")
 
 
+# ---------- 2.2.3: find ... exc <folders> ----------
+class TestFindExclude(Base):
+    def setUp(self):
+        super(TestFindExclude, self).setUp()
+        for rel in ("dl/keep.mp4", "dl/old/one.mp4", "dl/old/deep/two.mp4", "dl/old stuff/three.mp4", "dl/older/four.mp4",
+                    "dl/a, b/five.mp4", "other/six.mp4", "dl/my exc file.mp4"):
+            write(os.path.join(self.root, *rel.split("/")), 11 * MB)
+        self.b = self.browser()
+        self.dl = os.path.join(self.root, "dl")
+        self.run_cmd(self.b, "cd dl")
+
+    def names(self, line):
+        self.b.last_rows = ("nothing", [])
+        self.out = self.run_cmd(self.b, line)
+        return sorted(os.path.basename(r[3]).split(".")[0] for r in self.b.last_rows[1])
+
+    ALL = ["five", "four", "keep", "my exc file", "one", "three", "two"]
+
+    def less(self, *gone):
+        return [n for n in self.ALL if n not in gone]
+
+    def test_full_path_with_a_trailing_slash(self):
+        self.assertEqual(self.names("find .mp4"), self.ALL)
+        self.assertEqual(self.names("find .mp4 exc  %s%s" % (os.path.join(self.dl, "old"), os.sep)), self.less("one", "two"))
+        self.assertIn("5 matches", self.out)
+        self.assertIn("left out 2 more", self.out)
+        self.assertIn(" exc ", self.b.last_rows[0])
+
+    def test_names_spaces_commas_quotes_and_repeats(self):
+        four = self.less("one", "two", "three")
+        full = os.path.join(self.dl, "old stuff")
+        for tail in ("exc old stuff, old", "exc old old stuff", 'exc "old stuff" "old"', "exc old exc old stuff",
+                     "EXCEPT old exclude old stuff", "exc %s %s" % (full, os.path.join(self.dl, "old")),
+                     'exc "%s%s" old' % (full, os.sep), 'exc old "old stuff'):
+            self.assertEqual(self.names("find .mp4 " + tail), four, tail)
+        self.assertEqual(self.names("find .mp4 exc a, b"), self.less("five"))
+        self.assertEqual(self.names("find .mp4 exc %s" % os.path.join("old", "deep")), self.less("two"))
+        self.assertEqual(self.names("find exc old"), self.less("one", "two"))
+
+    def test_a_wrong_folder_lists_nothing(self):
+        for tail in ("exc odl", "exc old, nope", 'exc "old" "nope"', "exc old nope"):
+            self.assertEqual(self.names("find .mp4 " + tail), [], tail)
+            self.assertIn("nothing was searched", self.out)
+
+    def test_the_folder_itself_and_folders_elsewhere(self):
+        for tail in (self.dl, self.root, ".", ".."):
+            self.assertEqual(self.names("find .mp4 exc " + tail), [])
+            self.assertIn("nothing to search", " ".join(self.out.split()))
+        for tail in (os.path.join(self.root, "other"), self.docs):
+            self.assertEqual(self.names("find .mp4 exc " + tail), self.ALL)
+            self.assertIn("not below this folder", self.out)
+
+    def test_the_word_exc_in_a_name(self):
+        self.assertEqual(self.names('find "my exc file"'), ["my exc file"])
+        self.assertEqual(self.names("find exc"), ["my exc file"])
+
+    def test_the_numbers_and_limit_follow_the_shorter_list(self):
+        self.names("find .mp4 exc old limit t n 2")
+        self.assertEqual(len(self.b.last_rows[1]), 2)
+        self.assertNotIn("one.mp4", self.out)
+
+    def test_tab(self):
+        def tab(line):
+            text = line.split(" ")[-1]
+            return self.b.complete_find(text, line, len(line) - len(text), len(line))
+        self.assertEqual(tab("find .mp4 exc olde"), ["older" + os.sep])
+        self.assertEqual(tab("find .mp4 exc old st"), ["stuff" + os.sep])
+        self.assertEqual(tab("find .mp4 exc old, olde"), ["older" + os.sep])
+        self.assertEqual(tab("find .mp4 exc %s" % os.path.join(self.dl, "olde")), [os.path.join(self.dl, "older") + os.sep])
+        self.assertEqual(tab("find ol"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

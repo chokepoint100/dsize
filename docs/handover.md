@@ -1,9 +1,12 @@
-# dsize – project handover (v2.2.2, 2026-12-30)
+# dsize – project handover (v2.2.3, 2026-12-30)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
 **Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 2.2.3 (find ... exc)
+- `do_find`: `_split_exc(arg)` cuts at exc / except / exclude outside quotes; `_exc_folders(text)` turns the rest into folder paths (longest text that is a scanned folder wins, so names with spaces work). An unknown folder stops the command: the list feeds move and delete.
 
 ## New in 2.2.2 (2.2.1 retest, QC fixes)
 - Never delete a whole folder that was copied or sealed: record `file_mark(path)` (size, exact date) before each file is read, then `remove_known(marks, folders)`, then `what_differs(...)` names what stayed. Used by `lock_flow`, `_collect_one`, `move_checked` (undo, restore, holding move) and Hunter. `seal_write` and `copy_folder_verified` fill `marks`.
