@@ -4,6 +4,29 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.2.2] - 2026-12-30
+
+The Windows retest of 2.2.1 was all OK. This release takes in its three notes, all about the assistant window (`help asst on`). An independent test of 2.2.1 then found ways to lose files when something changes while dsize is working; the most serious ones are fixed here. No confirmation changed.
+
+### Fixed
+- **`lock` could permanently delete files that were never locked.** A file saved into a sub-folder while the passphrase was being asked, or an edit made after a file was sealed, was deleted with the originals. Now only the files that were sealed are deleted, each only if its size and date are still the same, and folders only when they are empty. Whatever else is there stays, and dsize names it. `unlock` puts the files back into a folder that stayed, instead of next to it as `name (2)`.
+- **Moving a folder to another drive could lose files**: one saved into it during the move, and links inside it. Now only what was copied and checked is removed. If anything stays, the item is reported as "partly moved", and `restore` brings back exactly the files that moved. This also covers undo, `restore` and Hunter profiles that move. `keep` also leaves the original in place when it changed meanwhile.
+- **A sub-folder that can't be read was skipped without a word** by `lock`, `seal`, `zip` and moves to another drive, and the originals could then be deleted. Now nothing is locked, sealed, zipped or removed, and dsize names the folder. `seal` and `zip` also no longer offer an original for delete when it holds a link, or a file saved or changed since.
+- **`delete` and `perma` look again right before each delete.** An item that changed while the phrase was being asked is left alone. In a `dupes` list, a copy is deleted only while a copy that stays is still unchanged.
+- **`move` and `copy` to a FAT32 drive (many USB sticks) were treated as `keep`.** `move` asked for KEEP instead of MOVE and announced the Recycle Bin, although the originals were moved. `copy` failed, or asked for KEEP and would then have removed the originals. Both now do what they say. In every version since 1.14.1.
+- **`undo` of a copied, unpacked, unsealed or restored folder deleted files added to it since.** dsize now keeps a list of what it put there, and leaves the folder alone when anything in it is new or changed, naming what differs. It looks again after the phrase is typed. Folders from before this version have no such list, so undo leaves them alone.
+- **Ctrl+C while originals are being removed** is now told and recorded. A move to another drive, or `keep`, says how many files went, and `undo` and `restore` bring back exactly those. `lock` says that the folder is locked and which originals can still be read, and writes the HOW TO UNLOCK note. Ctrl+C while a new `.dee` is being checked removes it, as the message says. `unlock` makes no second copy of an original that is still there.
+- **Windows programs are started by their full path** (Explorer, PowerShell, Notepad, sc, and in `dsize-admin.cmd` also net). Before, a program with the same name in the current folder could have been started instead. Windows Terminal, winget and the helper apps are no longer picked up from the current folder either, unless it is on PATH.
+
+### Changed
+- **Its own page colour**: dark green, unlike any of the looks of the main window, so the two are easy to tell apart.
+- **The complete help of a command.** For `tags find`, the entries about `tags find` still come first, and everything else about `tags` now follows below them. Other names of a command are listed too.
+- **Command forms stand out from the explanations.** Each form is on a line of its own in bold yellow, with the parts to fill in or leave out in blue. What it does follows below, indented, in one calm colour. In plain mode the layout is the same, without colours.
+- `help` for `top`, `find`, `ext`, `age`, `hogs`, `info`, `diff`, `drives` and `up` was one line each. It now says what the list covers and what to do next.
+
+### Tested
+- 30 new tests (501 in all), 27 of them for the fixes: files are saved or changed while a question waits, a folder can't be read, a move goes to another drive. For the assistant, every command's whole help arrives in the assistant, forms and explanations are told apart, and every colour has enough contrast. GitHub's Windows machine checks the colour of the real window. Windows retest: windows-retest-2.2.2.md.
+
 ## [2.2.1] - 2026-12-29
 
 The Windows test of 2.2 passed, apart from one step whose instructions weren't clear. This release takes in the notes from that test. Everything under Library is still experimental and off until you switch it on.

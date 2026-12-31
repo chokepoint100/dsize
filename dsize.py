@@ -32,6 +32,7 @@ import platform
 import random
 import re
 import shutil
+import signal
 import stat
 import struct as _st
 import sys
@@ -40,7 +41,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -1175,7 +1176,7 @@ def ask_close(u):
             return str(ex)
     if u.get("service"):
         import subprocess
-        r = subprocess.run(["sc", "stop", u["service"]], capture_output=True, text=True)
+        r = subprocess.run([win_exe("sc.exe"), "stop", u["service"]], capture_output=True, text=True)
         return None if r.returncode == 0 else ("sc stop said: %s" % (r.stdout.strip().splitlines() or ["?"])[-1])
     import ctypes
     from ctypes import wintypes
@@ -1695,6 +1696,35 @@ def disp(p):
     return p
 
 
+def win_exe(name):
+    """2.2.2: a program that comes with Windows, by its full path. By name alone, Windows would look in the folder
+    dsize was started in first, so a file called explorer.exe lying there would run instead."""
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    where = {"explorer.exe": (), "powershell.exe": ("System32", "WindowsPowerShell", "v1.0")}.get(name, ("System32",))
+    return os.path.join(root, *(where + (name,)))
+
+
+def which_safe(name):
+    """2.2.2: shutil.which, without its look in the current folder first (Windows): only PATH counts."""
+    p = shutil.which(name)
+    if not IS_WIN or not p:
+        return p
+    norm = lambda d: os.path.normcase(os.path.abspath(d))
+    here = norm(os.getcwd())
+    if norm(os.path.dirname(p) or ".") != here:
+        return p
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        d = d.strip('"')
+        if not os.path.isabs(d):
+            continue
+        for ext in ("", ".exe"):
+            q = os.path.join(d, name + ext)
+            if name + ext != name or name.lower().endswith(".exe"):
+                if os.path.lexists(q) and not os.path.isdir(q):
+                    return q
+    return None
+
+
 def norm_root(p):
     p = p.strip().strip('"')          # Windows turns "D:\My Stuff\" into D:\My Stuff"
     if IS_WIN and len(p) == 2 and p[1] == ":":
@@ -1853,7 +1883,7 @@ def find_wt():
     miss, or that is there while WindowsApps is missing from PATH) and the App Paths registry entries."""
     for name in ("wt.exe", "wt"):
         try:
-            p = shutil.which(name)
+            p = which_safe(name)
         except Exception:
             p = None
         if p:
@@ -1953,6 +1983,8 @@ def _start_wt(wt, argv, cwd=None):
 TERM_PROFILE = "{5d51ce00-d5e2-4c0e-9a1b-d512e0000213}"
 TERM_WINDOW_CLASS = "CASCADIA_HOSTING_WINDOW_CLASS"
 TERM_TITLE = "DSIZE - disk space auditor"
+ASST_SCHEME = "DSIZE Assistant"          # 2.2.2: dark green, unlike any of the looks below
+ASST_BG, ASST_FG, ASST_TAB = "#0B3B2A", "#D6E9DE", "#15803D"
 TERM_MIN_BUILD = 19041                   # Windows 10 2004: the oldest Windows its portable mode runs on
 TERM_WAIT = 15.0                         # seconds dsize may take to report from the new window (first start: slow)
 # name: title, page background, text, header strip, window frame, cursor, zebra shade (24-bit, 256)
@@ -2027,6 +2059,9 @@ def term_settings(look="deepsea", size=12):
                                        ("cursorColor", v["cursor"]), ("selectionBackground", "#2A9DE8")))
         sch.update(TERM_ANSI)
         schemes.append(sch)
+        if len(schemes) == len(TERM_LOOKS):         # 2.2.2: the assistant window has its own page colour
+            schemes.append(collections.OrderedDict(sch, name=ASST_SCHEME, background=ASST_BG, foreground=ASST_FG,
+                                                   cursorColor=ASST_BG))
         themes.append({"name": v["title"],
                        "tab": {"background": "terminalBackground", "unfocusedBackground": v["header"],
                                "showCloseButton": "hover", "iconStyle": "default"},
@@ -2831,8 +2866,7 @@ def is_elevated():
 
 def psterm_args(command=""):
     """2.2.1: the PowerShell that comes with Windows, by its full path (never one lying in the folder you are in)."""
-    exe = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-    return [exe, "-NoLogo", "-NoExit"] + (["-Command", command] if command else [])
+    return [win_exe("powershell.exe"), "-NoLogo", "-NoExit"] + (["-Command", command] if command else [])
 
 
 def open_psterm(folder, command=""):
@@ -2860,11 +2894,12 @@ def asst_file(ident, kind="json"):
     return os.path.join(data_dir(), "asst-%s.%s" % (ident, kind))
 
 
-def asst_write(ident, title, text):
+def asst_write(ident, title, text, rest="", names=()):
     """Main window -> file. The assistant may be reading it right now (Windows refuses the replace): try again."""
     p = asst_file(ident)
     me = os.getpid()
-    data = {"pid": me, "start": _proc_exe(me)[1], "title": title, "text": text}
+    data = {"pid": me, "start": _proc_exe(me)[1], "title": title, "text": text,
+            "rest": rest, "names": list(names)}
     try:
         with open(p + ".tmp", "w", encoding="utf-8") as f:
             json.dump(data, f)
@@ -2938,8 +2973,13 @@ def open_asst(ident):
                 at = ["--pos", "%d,%d" % (max(area[0], area[2] - int(cols * 9.4 * size / 12.0) - 40), area[1])]
         except Exception:
             pass
+        try:                                        # settings from an older zip don't have this colour scheme
+            with open(term_settings_file(), encoding="utf-8-sig") as f:
+                look = ["--colorScheme", ASST_SCHEME, "--tabColor", ASST_TAB] if ASST_SCHEME in f.read() else []
+        except (OSError, ValueError):
+            look = []
         line = subprocess.list2cmdline([exe, "-w", "new", "--size", "%d,%d" % (cols, rows)] + at +
-                                       ["new-tab", "-p", TERM_PROFILE, "--title", "DSIZE assistant"]) + " " + \
+                                       ["new-tab", "-p", TERM_PROFILE, "--title", "DSIZE assistant"] + look) + " " + \
             subprocess.list2cmdline(inner + ["--own-term", "asst"]).replace(";", "\\;")
         try:
             subprocess.Popen(line, env=env, close_fds=True)
@@ -2953,32 +2993,129 @@ def open_asst(ident):
     return None
 
 
-def asst_lines(text, width):
-    """The help text for a narrow window: lines as they are when they all fit, else wrapped with a small indent."""
-    import textwrap
+ASST_INK = {                             # kind: (24-bit, 256 colours, 16 colours, bold) on ASST_BG
+    "title": ((255, 255, 255), 231, "97", True), "head": ((134, 239, 172), 120, "92", True),
+    "cmd": ((253, 224, 71), 227, "93", True), "arg": ((125, 211, 252), 117, "96", False),
+    "text": ((214, 233, 222), 253, "37", False), "meta": ((158, 197, 176), 151, "37", False)}
+
+
+def asst_paint(kind, text):
+    """text in the assistant's colours. Never a full reset: that would also reset the page colour."""
+    if T.color == "none" or not text:
+        return text
+    rgb, n256, s16, bold = ASST_INK[kind]
+    return ("\033[1m" if bold else "") + T._sgr(rgb, n256, s16) + text + ("\033[22m" if bold else "")
+
+
+def asst_page():
+    """Escape codes that give the window its page colour and clear it."""
+    if T.color not in ("true", "256"):
+        return "\033[2J\033[3J\033[H"
+    rgb = tuple(int(ASST_BG[k:k + 2], 16) for k in (1, 3, 5))
+    back = "48;2;%d;%d;%d" % rgb if T.color == "true" else "48;5;22"
+    osc = "\033]11;rgb:%02x/%02x/%02x\033\\" % rgb if T.color == "true" else ""      # the margin round the text too
+    return osc + "\033[" + back + "m\033[2J\033[3J\033[H"
+
+
+def asst_rows(text, names):
+    """Help text -> [(kind, text)]: "cmd" the forms of a command, "text" what each does, "head" other titles,
+    "sub" an option, a tab and what it does.
+    In the source a form and its explanation stand on one line, a wide gap between them; long explanations go on
+    in indented lines."""
+    names = {n.lower() for n in names}
+    rows, room, formed = [], False, False           # room: the source line before was full, so a sentence goes on
+
+    def is_form(seg, more=()):
+        return seg.split()[0].lower() in names or seg.split()[0].lower() in more
+
     lines = text.splitlines()
-    if all(len(x) < width for x in lines):
-        return lines
-    joined = []                                     # a sentence that ran over two long lines is one again
-    for x in lines:
-        pad = len(x) - len(x.lstrip())
-        if joined and x.strip() and pad >= 8 and full >= 90 and "  " not in x.strip() and (
-                pad == was or was == 0 and "  " in joined[-1].strip()):
-            joined[-1] += " " + x.strip()
-        else:
-            joined.append(x)
-        full, was = len(x), pad
-    out = []
-    for x in joined:
-        body = x.strip()
+    if sys.version_info >= (3, 13) and len(lines) > 1 and not any(x[:8].isspace() for x in lines[1:]):
+        lines[1:] = [" " * 17 + x if x.strip() and not (is_form(x) and "  " in x) and not x.startswith("Other names:")
+                     else x for x in lines[1:]]     # this Python takes the indent off docstrings
+    for line in lines:
+        body = line.strip()
         if not body:
-            out.append("")
+            room = False
             continue
-        pre = "    " if len(x) - len(x.lstrip()) >= 8 else ""
-        if not pre and out and out[-1]:
-            out.append("")                          # a new command: a blank line before it
-        out += textwrap.wrap(body, max(20, width - 1), initial_indent=pre, subsequent_indent="    ",
-                             break_long_words=False, break_on_hyphens=False) or [""]
+        deep = len(line) - len(line.lstrip()) >= 8
+        segs = re.split(r"\s{3,}", body)
+        if len(segs) == 1:
+            segs = re.split(r"\s{2,}", body, maxsplit=1)
+            wide = False
+        else:
+            wide = len(segs) == 2
+        was, room = room, len(line) >= 96 and body[-1] not in ".:"
+        if deep and not (len(segs) > 1 and is_form(segs[0])):
+            if wide and len(segs[0]) <= 26 and segs[0][-1] not in ".,;:" and segs[0].count(" ") < 4:
+                rows.append(("sub", segs[0] + "\t" + segs[1]))              # an option and what it does
+            elif was and rows and rows[-1][0] in ("text", "sub") and not (formed and re.match(r"[A-Z][a-z]", body)):
+                rows[-1] = (rows[-1][0], rows[-1][1] + " " + body)
+            else:
+                rows.append(("text", body))
+            formed = False
+            continue
+        formed = True                               # the next line may start a sentence of its own
+        if len(segs) == 1 and not is_form(body):
+            rows.append(("text", body))
+            continue
+        for k, seg in enumerate(segs):
+            form = is_form(seg, ("labs", "next")) if k == 0 else k > 1 and is_form(seg)
+            if form:
+                seg, _, tail = (re.sub(r"\s{2,}", "\n", seg, count=1)).partition("\n")
+                rows.append(("cmd", seg))
+                if tail:
+                    rows.append(("text", tail))
+            elif k == 0:
+                rows.append(("head", seg))
+            elif rows[-1][0] == "text":
+                rows[-1] = ("text", rows[-1][1] + "  " + seg)
+            else:
+                rows.append(("text", seg))
+    return rows
+
+
+def asst_lines(d, width):
+    """What the window shows for one command: [[(kind, text), ...], ...], one list per screen line."""
+    import textwrap
+    out = []
+
+    def add(kind, text, first="", more="    "):
+        for x in textwrap.wrap(re.sub(r"\s{2,}", " ", text), max(20, width - 1), initial_indent=first,
+                               subsequent_indent=more, break_long_words=False, break_on_hyphens=False):
+            if kind != "cmd":
+                out.append([(kind, x)])
+                continue
+            line, depth = [], 0                     # command words, and what you fill in or may leave out
+            for piece in re.split(r'(\s+|"[^"]*"|[<>\[\]|()])', x):
+                if not piece:
+                    continue
+                if piece in ("<", "[", "("):
+                    depth += 1
+                line.append(("arg" if depth or piece == "|" or "=" in piece or piece[:1] in "#\"" else "cmd", piece))
+                if piece in (">", "]", ")"):
+                    depth = max(0, depth - 1)
+            out.append(line)
+
+    for text in (d.get("text"), d.get("rest")):
+        if not text:
+            continue
+        if out:
+            out.append([])
+            add("title", "Everything about %s" % ((d.get("names") or [""])[0]))
+            out.append([])
+        last = None
+        for kind, x in asst_rows(text, d.get("names") or ()):
+            if kind in ("cmd", "head") and last is not None:
+                out.append([])
+            if kind == "sub":
+                word, _, what = x.partition("\t")
+                at = len(out)
+                add("text", word + " " + what, "    ", "        ")
+                if out[at][0][1].startswith("    " + word):
+                    out[at] = [("arg", "    " + word), ("text", out[at][0][1][4 + len(word):])]
+            else:
+                add(kind, x, "    " if kind == "text" else "")
+            last = kind
     return out
 
 
@@ -3012,6 +3149,7 @@ def asst_view(ident):
     except OSError:
         pass
     shown, cur, top, checked = None, None, 0, time.monotonic()
+    keys = ("title", "text", "rest")
     try:
         while True:
             if not os.path.exists(path):
@@ -3020,7 +3158,7 @@ def asst_view(ident):
             if new is None:
                 time.sleep(ASST_POLL)
                 continue
-            if cur is None or (new.get("title"), new.get("text")) != (cur.get("title"), cur.get("text")):
+            if cur is None or [new.get(k) for k in keys] != [cur.get(k) for k in keys]:
                 top = 0
             cur = new
             if time.monotonic() - checked > 2:                # the main window was closed with its X, or crashed
@@ -3029,7 +3167,7 @@ def asst_view(ident):
                     asst_forget(ident)
                     break
             cols, rows = shutil.get_terminal_size((ASST_COLS, ASST_ROWS))
-            lines = asst_lines(cur.get("text") or "", cols)
+            lines = asst_lines(cur, cols)
             room = max(3, rows - 4)
             last = max(0, len(lines) - room)
             key = asst_key()
@@ -3037,25 +3175,27 @@ def asst_view(ident):
                 break
             top += {"up": -1, "down": 1, "pgup": 1 - room, "pgdn": room - 1, "home": -last, "end": last}.get(key, 0)
             top = max(0, min(last, top))
-            want = (cur.get("title"), cur.get("text"), cols, rows, top)
+            want = [cur.get(k) for k in keys] + [cols, rows, top]
             if want != shown:
                 shown = want
                 if T.vt:
-                    sys.stdout.write("\033[2J\033[3J\033[H")
+                    sys.stdout.write(asst_page())
                 elif T.tty and IS_WIN:
                     os.system("cls")
-                print("%s  %s" % (T.c("brand.3", "dsize assistant"), T.c("eyes", cur.get("title") or "")))
+                print("%s  %s" % (asst_paint("meta", "dsize assistant"), asst_paint("title", cur.get("title") or "")))
                 print()
                 part = lines[top:top + room] if T.tty else lines
                 for x in part:
-                    print(T.hint(x))
+                    print("".join(asst_paint(kind, t) for kind, t in x))
                 if T.tty and last:
-                    sys.stdout.write(T.c("meta", "lines %d-%d of %d   (PgUp / PgDn)" % (top + 1, top + len(part), len(lines))))
+                    sys.stdout.write(asst_paint("meta", "lines %d-%d of %d   (PgUp / PgDn)" % (top + 1, top + len(part), len(lines))))
                 sys.stdout.flush()
             time.sleep(0.05 if key else ASST_POLL)
     except KeyboardInterrupt:
         pass
     finally:
+        if T.vt:
+            sys.stdout.write("\033[0m\033]111\033\\")
         try:
             os.remove(mine)
         except OSError:
@@ -3071,7 +3211,7 @@ def launch(p):
     try:
         if is_elevated():
             import subprocess
-            subprocess.Popen(["explorer.exe", disp(p)])
+            subprocess.Popen([win_exe("explorer.exe"), disp(p)])
         else:
             os.startfile(disp(p))
         return None
@@ -3085,7 +3225,7 @@ def explorer_select(p):
         return "Explorer is only on Windows (%s)" % p
     try:
         import subprocess
-        subprocess.Popen('explorer /select,"%s"' % disp(p))
+        subprocess.Popen('"%s" /select,"%s"' % (win_exe("explorer.exe"), disp(p)))
         return None
     except OSError as ex:
         return str(ex)
@@ -4112,6 +4252,175 @@ def remove_path(p):
         return str(ex)
 
 
+# ---------- 2.2.2: delete only what was dealt with ----------
+def file_mark(p):
+    """(size, exact modified time) of a plain file, or None (gone, a link, a folder, can't be read)."""
+    try:
+        st = os.lstat(lp(p))
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns) if stat.S_ISREG(st.st_mode) else None
+
+
+def walk_all(root):
+    """Everything under a folder, links not followed: yields (kind, path, detail). kind: "file", "folder", "link", or
+    "unread" for a folder that can't be listed (detail = the error). Nothing is skipped silently."""
+    stack = [disp(lp(root))]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(lp(d)) as it:
+                for e in it:
+                    p = os.path.join(d, e.name)
+                    if e.is_symlink() or (IS_WIN and e.is_dir(follow_symlinks=False) and is_link(p)):
+                        yield "link", p, None
+                    elif e.is_dir(follow_symlinks=False):
+                        yield "folder", p, None
+                        stack.append(p)
+                    else:
+                        yield "file", p, e
+        except OSError as ex:
+            yield "unread", d, str(ex)
+
+
+def what_differs(root, marks, dirs=None):
+    """What stands at root (file or folder) and is not exactly what marks {path: file_mark} says, as [(path, why)].
+    dirs: the known sub-folders; with it, a folder that isn't one of them counts too. Files that are gone don't."""
+    root = disp(lp(root))
+    if is_link(root):
+        return [(root, "a link")]
+    if not os.path.isdir(lp(root)):
+        now = file_mark(root)
+        return [] if now is None and not os.path.lexists(lp(root)) or now is not None and now == marks.get(root) else \
+            [(root, "changed meanwhile")]
+    out = []
+    for kind, p, detail in walk_all(root):
+        if kind == "link":
+            out.append((p, "a link"))
+        elif kind == "unread":
+            out.append((p, "can't be read: %s" % detail))
+        elif kind == "folder":
+            if dirs is not None and p not in dirs:
+                out.append((p, "a new folder"))
+        elif p not in marks:
+            out.append((p, "new"))
+        elif file_mark(p) != marks[p]:
+            out.append((p, "changed meanwhile"))
+    return out
+
+
+class HoldCtrlC(object):
+    """2.2.2: while originals are being removed and that is written down, Ctrl+C only sets .hit: the work stops at the
+    next file, and what was done is still reported and recorded. Off again with stop() (also as a with block)."""
+    def __init__(self):
+        self.hit, self.old, self.on = False, None, False
+
+    def start(self):
+        if not self.on:
+            try:
+                self.old = signal.signal(signal.SIGINT, self._note)
+                self.on = True
+            except ValueError:                  # not the main thread: Ctrl+C never arrives here
+                pass
+        return self
+
+    def _note(self, *_):
+        self.hit = True
+
+    def stop(self):
+        if self.on:
+            self.on = False
+            signal.signal(signal.SIGINT, self.old if self.old is not None else signal.default_int_handler)
+        return self.hit
+
+    __enter__ = start
+
+    def __exit__(self, *_):
+        self.stop()
+
+
+NOT_YET = "not removed: you pressed Ctrl+C"
+
+
+def remove_known(marks, dirs=(), hold=None):
+    """Permanently delete the files in marks {path: file_mark}, each only if its size and date are still the same, then
+    the folders in dirs, each only when it is empty. Returns ([files deleted], {path: why it could not be}).
+    hold (a HoldCtrlC): Ctrl+C stops it before the next file; the rest is NOT_YET."""
+    gone, errs = [], {}
+    hold = hold or HoldCtrlC()
+    for p, mark in marks.items():
+        if hold.hit:
+            if os.path.lexists(lp(p)):
+                errs[p] = NOT_YET
+            continue
+        try:
+            now = file_mark(p)
+            if now is None and not os.path.lexists(lp(p)):
+                continue
+            if now is None or now != mark:
+                errs[p] = "changed meanwhile"
+                continue
+            err = remove_path(p)
+        except KeyboardInterrupt:
+            hold.hit = True
+            err = None
+            if os.path.lexists(lp(p)):
+                errs[p] = NOT_YET
+                continue
+        if err:
+            errs[p] = "could not be deleted: %s" % err
+        else:
+            gone.append(p)
+    if NOT_YET in errs.values():
+        return gone, errs
+    for d in sorted(dirs, key=len, reverse=True):       # the deepest first
+        try:
+            if is_link(d) or os.listdir(lp(d)):
+                continue
+            try:
+                os.rmdir(lp(d))
+            except PermissionError:                     # a read-only folder
+                os.chmod(lp(d), stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+                os.rmdir(lp(d))
+        except OSError as ex:
+            if os.path.lexists(lp(d)):
+                errs[d] = "could not be deleted: %s" % ex
+    return gone, errs
+
+
+def disk_mark(p):
+    """A fingerprint of an item as it stands on disk: a file's size and date; for a folder the names, sizes and dates
+    of everything in it. Two different marks: something changed in between. None: not there."""
+    if is_link(p):
+        return ("link", link_target(p))
+    if not os.path.isdir(lp(p)):
+        m = file_mark(p)
+        return ("file",) + m if m else None
+    n = total = mix = 0
+    for kind, q, e in walk_all(p):
+        if kind == "folder":
+            continue
+        size = date = 0
+        if kind == "file":
+            try:
+                st = e.stat(follow_symlinks=False)
+                size, date = st.st_size, st.st_mtime_ns
+            except OSError:
+                kind = "unread"
+        n += 1
+        total += size
+        mix = (mix + hash((kind, q, size, date))) & 0xFFFFFFFFFFFFFFFF
+    return ("folder", n, total, mix)
+
+
+def say_left(left, most=5):
+    """Name what stayed: at most a few lines."""
+    for p, why in left[:most]:
+        print("    %s  %s" % (p, T.c("meta", "(%s)" % why)))
+    if len(left) > most:
+        print(T.c("meta", "    ... and %d more" % (len(left) - most)))
+
+
 def _n_items(n, total):
     """'This item is' / 'All 3 items are' / '2 of these 5 items are'."""
     if total == 1:
@@ -4575,7 +4884,7 @@ def last_batches():
             continue
         if kind == "collect":
             places = [(r.get("destination", ""), "") for r in rows
-                      if r.get("result") in ("copied", "moved", "renamed", "already there", "kept")]
+                      if r.get("result") in ("copied", "moved", "renamed", "partly moved", "already there", "kept")]
             what = "move" if any(r.get("result") == "moved" for r in rows) else \
                 "keep" if any(r.get("result") == "kept" for r in rows) else "copy"
         else:
@@ -4616,7 +4925,8 @@ def perma_switch(arg):
 
 
 class CopyFailed(OSError):
-    pass
+    moved = ()              # 2.2.2: [(old path, new path, size)] of single files that did move before it stopped
+    stopped = False         # Ctrl+C
 
 
 def _drop_copy(dst):
@@ -4694,13 +5004,18 @@ def tree_files(folder):
     return out
 
 
-def copy_folder_verified(src, dst, fast=False, on_bytes=None, on_file=None):
+def copy_folder_verified(src, dst, fast=False, on_bytes=None, on_file=None, marks=None, folders=None):
     """Copy a folder to dst (must not exist) file by file with copy_verified. Links inside are not followed or
     copied. Returns ([(copied file, size)], [(source file, error)], links left out). Ctrl+C: what is done stays,
-    the half-written file is removed, KeyboardInterrupt goes on up."""
+    the half-written file is removed, KeyboardInterrupt goes on up.
+    2.2.2: a sub-folder that can't be listed counts as failed. marks (a dict) gets {source file: file_mark before it
+    was read}, folders (a list) every source folder, so a move can remove exactly what was copied."""
     done, failed, links = [], [], 0
     os.makedirs(lp(dst))
-    for d, dirs, files in os.walk(lp(src)):
+    unread = lambda ex: failed.append((disp(ex.filename or src), "the folder can't be read: %s" % ex))
+    for d, dirs, files in os.walk(lp(src), onerror=unread):
+        if folders is not None:
+            folders.append(disp(d))
         rel = os.path.relpath(d, lp(src))
         # no normpath: before Python 3.11 it leaves a \\?\ path untouched, so 'dst\.' stayed and Windows refused it
         tgt = lp(dst) if rel == os.curdir else os.path.join(lp(dst), rel)
@@ -4719,9 +5034,12 @@ def copy_folder_verified(src, dst, fast=False, on_bytes=None, on_file=None):
                 continue
             if on_file:
                 on_file(disp(s))
+            mark = file_mark(s)
             try:
                 copy_verified(s, t, fast, on_bytes=on_bytes)
                 done.append((disp(t), os.stat(t).st_size))
+                if marks is not None:
+                    marks[disp(s)] = mark
             except OSError as ex:
                 failed.append((disp(s), str(ex)))
         try:
@@ -4729,6 +5047,39 @@ def copy_folder_verified(src, dst, fast=False, on_bytes=None, on_file=None):
         except OSError:
             pass
     return done, failed, links
+
+
+def move_checked(src, dst):
+    """2.2.2: move a file or folder to dst (must not exist). On one drive a rename. To another drive: copied, every copy
+    checked, and then only what was copied is removed. OSError when anything stays at the old place: a CopyFailed whose
+    .moved lists the files that did move, for the history."""
+    if same_volume(src, os.path.dirname(dst.rstrip("\\/"))):
+        os.rename(lp(src), lp(dst))
+        return
+    marks, folders, links = {}, [], 0
+    if os.path.isdir(lp(src)) and not is_link(src):
+        done, failed, links = copy_folder_verified(src, dst, marks=marks, folders=folders)
+        if failed:
+            raise CopyFailed("%d item%s could not be copied (first: %s - %s); what was copied is in %s, and nothing"
+                             " was removed from %s" % (len(failed), "" if len(failed) == 1 else "s", failed[0][0],
+                                                       failed[0][1], dst, src))
+    elif is_link(src):
+        raise CopyFailed("a link can't be moved to another drive")
+    else:
+        mark = file_mark(src)
+        copy_verified(src, dst)
+        marks[disp(lp(src))] = mark
+    with HoldCtrlC() as hold:
+        gone, errs = remove_known(marks, folders, hold)
+        if not os.path.lexists(lp(src)):
+            return
+        left = [(p, errs.get(p, why)) for p, why in what_differs(src, {})] or [(src, "still there")]
+        root = disp(lp(src))
+        ex = CopyFailed("copied to %s, but %d item%s stayed at the old place (first: %s - %s)" % (
+            dst, len(left), "" if len(left) == 1 else "s", left[0][0], left[0][1]))
+        ex.stopped = hold.hit
+        ex.moved = [(p, dst if p == root else os.path.join(dst, os.path.relpath(p, root)), marks[p][0]) for p in gone]
+        raise ex
 
 
 def make_link(kind, target, link, is_dir):
@@ -4780,7 +5131,7 @@ def make_shortcuts(pairs):
           % tmp.replace("'", "''"))
     res = {}
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        out = subprocess.run([win_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                               "-Command", ps], capture_output=True, timeout=120 + 2 * len(pairs),
                              creationflags=0x08000000).stdout.decode("utf-8", "replace").splitlines()
     except (OSError, subprocess.SubprocessError) as ex:
@@ -6150,7 +6501,8 @@ def seal_plan(items):
                 bad.append((p, str(ex)))
             continue
         entries.append((name, p, True, 0))
-        for d, dirs, files in os.walk(lp(p)):
+        for d, dirs, files in os.walk(lp(p), onerror=lambda ex, p=p: bad.append(
+                (disp(ex.filename or p), "the folder can't be read: %s" % ex))):
             rel = os.path.relpath(d, lp(p))
             keep = []
             for x in sorted(dirs):
@@ -6256,9 +6608,9 @@ def _tar_info(name, is_dir, size, mtime, mode=None, meta=None):
     return ti
 
 
-def seal_write(out_path, entries, passphrase, compress=None, on_bytes=None, on_file=None, logn=None):
+def seal_write(out_path, entries, passphrase, compress=None, on_bytes=None, on_file=None, logn=None, marks=None):
     """Write the .dee (to out_path + '.part' first). Returns {arcname: sha256}. Any error or Ctrl+C removes the
-    partial file and goes on up."""
+    partial file and goes on up. marks (a dict) gets {file: file_mark just before it was read} (2.2.2)."""
     import tarfile
     if compress is None:
         compress = not mostly_packed(entries)
@@ -6286,6 +6638,8 @@ def seal_write(out_path, entries, passphrase, compress=None, on_bytes=None, on_f
                     continue
                 if on_file:
                     on_file(name)
+                if marks is not None:
+                    marks[disp(lp(p))] = (st.st_size, st.st_mtime_ns)
                 with open(lp(p), "rb") as f:
                     if st.st_size != size:
                         size = st.st_size
@@ -7338,7 +7692,7 @@ def _hunt_copy(prof, matches, run_dir, stamp, move):
     total = sum(m[0] for m in matches)
     job = Carry("moving" if move else "copying", len(matches), total)
     job.start()
-    stopped = False
+    stopped, hold = False, HoldCtrlC()
     try:
         for i, (sz, mt, p, root) in enumerate(matches, 1):
             job.item(i, os.path.basename(p))
@@ -7359,9 +7713,12 @@ def _hunt_copy(prof, matches, run_dir, stamp, move):
                         job.add_bytes(sz)
                         res = "moved"
                     else:
+                        mark = file_mark(p)
                         copy_verified(p, final, fast=not prof["verify"], on_bytes=job.add_bytes)
-                        os.remove(lp(p))
                         res = "moved"
+                        errs = remove_known({p: mark}, hold=hold.start())[1]
+                        if errs:                          # 2.2.2: changed while it was copied: it stays
+                            res, note = "copied", "the original stayed: %s" % errs[p]
                     if res == "moved":
                         moved.append((p, final, sz))
                 else:
@@ -7384,7 +7741,11 @@ def _hunt_copy(prof, matches, run_dir, stamp, move):
                                                                                     " (%s)" % note if note else ""))
             job.say("  %s  %s" % (T.c("error" if res == "FAILED" else "warn" if res == "skipped" else "ok", "%-8s" % res),
                                   p + (T.c("meta", "  (%s)" % note) if note else "")))
+            if hold.stop():
+                stopped = True
+                break
     finally:
+        hold.stop()
         job.close()
     if stopped:
         done = set(r[2] for r in rows)
@@ -7575,8 +7936,79 @@ def hist_mtime(p):
         return None
 
 
-def hist_add(op, src="", dst="", t="", size=0, **extra):
+HIST_LISTS_MAX = 100 << 20             # the oldest folder lists go first; undo then leaves those folders alone
+
+
+def hist_lists_dir():
+    return os.path.join(data_dir(), "history-lists")
+
+
+def hist_list_save(folder, known=None):
+    """2.2.2: what a folder dsize just made holds ({name inside: [size, date]}), so undo can tell later whether anything
+    in it is new or changed. known: only these paths count (a file someone else saved into it meanwhile does not).
+    Returns the list's name, or None."""
+    import gzip
+    try:
+        root, got = disp(lp(folder)), {}
+        for kind, p, _ in walk_all(root):
+            m = file_mark(p) if kind == "file" and (known is None or p in known) else None
+            if m:
+                got[os.path.relpath(p, root)] = m
+        d = hist_lists_dir()
+        os.makedirs(d, exist_ok=True)
+        name = "%s_%s.gz" % (time.strftime("%Y%m%d_%H%M%S"), base64.b32encode(os.urandom(5)).decode().lower()[:8])
+        with gzip.open(os.path.join(d, name), "wt", encoding="utf-8", errors="surrogatepass", compresslevel=3) as f:
+            json.dump(got, f)
+        old = sorted((e.name, e.stat().st_size) for e in os.scandir(d) if e.name.endswith(".gz"))
+        total = sum(n for _, n in old)
+        for x, n in old[:-1]:
+            if total <= HIST_LISTS_MAX:
+                break
+            os.remove(os.path.join(d, x))
+            total -= n
+        return name
+    except (OSError, ValueError):
+        return None
+
+
+def made_changed(o):
+    """2.2.2: why undo must not delete what this copy / make / restore step left at dst, or None when it still is
+    exactly that."""
+    dst, t = o.get("dst") or "", o.get("type") or ""
+    if is_link(dst):
+        return "it is a link now - left alone"
+    if not os.path.isdir(lp(dst)):
+        if t == "folder":
+            return "not a folder any more - left alone"
+        now = hist_mtime(dst)
+        if now is None or (abs(now - o["mt"]) > 2 if o.get("mt") else now > (o.get("t") or 0) + 2):
+            return "changed since - left alone"
+        return None
+    if t != "folder":
+        return "a folder now - left alone"
+    import gzip
+    try:
+        name = os.path.basename(o.get("list") or "")
+        if not name:
+            raise ValueError
+        with gzip.open(os.path.join(hist_lists_dir(), name), "rt", encoding="utf-8", errors="surrogatepass") as f:
+            got = json.load(f)
+        root = disp(lp(dst))
+        marks = dict((os.path.join(root, k), tuple(v)) for k, v in got.items())
+    except (OSError, EOFError, ValueError, AttributeError, TypeError, zlib.error):
+        return "dsize has no list of what was in it then, so it can't tell if anything is new - left alone"
+    left = what_differs(dst, marks)
+    if not left:
+        return None
+    return "%d item%s in it %s new or changed since (%s%s) - left alone" % (
+        len(left), "" if len(left) == 1 else "s", "is" if len(left) == 1 else "are",
+        ", ".join(os.path.relpath(p, root) for p, _ in left[:3]), ", ..." if len(left) > 3 else "")
+
+
+def hist_add(op, src="", dst="", t="", size=0, known=None, **extra):
     """1.17: one step of a file operation, written at once (a crash or Ctrl+C keeps what was done)."""
+    if t == "folder" and op in ("copy", "make", "binrestore"):
+        extra["list"] = hist_list_save(dst, known)
     if HIST_STATE["batch"] is None:
         HIST_STATE["batch"] = "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"),
                                          base64.b32encode(os.urandom(5)).decode().lower()[:4])
@@ -8096,7 +8528,7 @@ def sr_list():
     ps = ("Get-ComputerRestorePoint | ForEach-Object { '{0}|{1}|{2}' -f $_.SequenceNumber, $_.CreationTime,"
           " $_.Description }")
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
+        out = subprocess.run([win_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
                              text=True, timeout=60, creationflags=0x08000000).stdout
     except (OSError, subprocess.SubprocessError):
         return None
@@ -8745,24 +9177,37 @@ def lock_flow(folder, relock=False):
         hint = ""
     out = os.path.join(folder, LOCK_NAME)
     packed = mostly_packed(entries)
+    marks, wrote = {}, False
     job = Stamp("lock", total)
     job.start()
     try:
-        shas = seal_write(out, entries, pw, compress=not packed, on_bytes=job.add,
+        shas = seal_write(out, entries, pw, compress=not packed, on_bytes=job.add, marks=marks,
                           on_file=lambda n: job.item(n.split("/")[-1]))
+        wrote = True
         size = os.path.getsize(lp(out))
         job.phase("check", size)
         job.item(LOCK_NAME)
         problem = seal_check(out, pw, shas, on_bytes=job.add)
     except KeyboardInterrupt:
         job.close()
+        if wrote:                               # stopped while it was being checked
+            _drop_copy(out)
         print("\n(cancelled - the half-written locked file was removed; nothing else changed)")
         return None
     except (OSError, DeeError) as ex:
         job.close()
+        if wrote:
+            _drop_copy(out)
         print("%s Locking failed: %s. Nothing was deleted." % (T.mark("error"), ex))
         log_action("lock", total, folder, "FAILED: %s" % ex)
         return None
+    with HoldCtrlC() as hold:                   # 2.2.2: from here on Ctrl+C can't leave a half-told story
+        return _lock_finish(folder, out, entries, marks, total, hint, relock, problem, job, hold)
+
+
+def _lock_finish(folder, out, entries, marks, total, hint, relock, problem, job, hold):
+    """The locked file is written: remove the originals, write the note, record and say what happened."""
+    files = [e for e in entries if not e[2]]
     if not problem:
         job.finish()
     job.close()
@@ -8772,11 +9217,17 @@ def lock_flow(folder, relock=False):
                                                                                                  problem))
         log_action("lock", total, folder, "check failed: %s" % problem)
         return None
-    left = []
-    for t, p in kids:
-        err = remove_path(p)
-        if err:
-            left.append((p, err))
+    # 2.2.2: delete only the files that were sealed, and only if they are still the same; a folder only when it is
+    # empty. What was saved or changed since then isn't in the locked file, so it stays.
+    dirs = set(disp(lp(e[1])) for e in entries if e[2])
+    gone, errs = remove_known(marks, dirs, hold)
+    left = [(p, errs.get(p, why)) for p, why in what_differs(folder, {}, dirs) if p != disp(lp(out))]
+    left += [(p, why) for p, why in errs.items() if p in dirs and not any(inside(q, p) for q, _ in left)]
+    stuck = [x for x in left if x[1].startswith("could not be deleted")]
+    rest = [x for x in left if x[1] == NOT_YET]
+    if rest:                                    # stopped: their folders are simply still there
+        left = [x for x in left if x[0] not in dirs]
+    left = [x for x in left if x not in stuck and x not in rest]
     try:
         with open(lp(os.path.join(folder, LOCK_TXT)), "w", encoding="utf-8", newline="") as f:
             f.write(lock_text(folder, hint))
@@ -8785,13 +9236,28 @@ def lock_flow(folder, relock=False):
     log_action("lock", total, folder, "ok -> %s" % out)
     hist_add("lock", folder, out, "folder", total)
     lock_log_note(folder, "locked", hint=hint, files=len(files), bytes=total)
-    print("%s %s %s %s (%s file%s, %s)" % (T.mark("done" if not left else "warn"), "relocked" if relock else "locked",
+    print("%s %s %s %s (%s file%s, %s)" % (T.mark("warn" if left or stuck or rest else "done"), "relocked" if relock else "locked",
                                             T.c("error", T.g("locked")), folder, "{:,}".format(len(files)),
                                             "" if len(files) == 1 else "s", hs(total)))
-    if left:
+    if rest:
+        print(T.c("warn", "  You pressed Ctrl+C: the folder is locked, but %d of %d original%s %s still here and anyone"
+                          " can read %s:" % (len(rest), len(files), "" if len(files) == 1 else "s",
+                                             "is" if len(rest) == 1 else "are", "it" if len(rest) == 1 else "them")))
+        for p, _ in rest[:20]:
+            print("    %s" % p)
+        if len(rest) > 20:
+            print(T.c("meta", "    ... and %d more" % (len(rest) - 20)))
+        print("  %s" % T.hint("They are in the locked file too. Delete them yourself, or  unlock  and lock again."))
+    if stuck:
         print(T.c("warn", "  %d item%s could not be deleted (in use?): %s - %s. They are safe in the locked file;"
-                          " delete them yourself." % (len(left), "" if len(left) == 1 else "s", left[0][0], left[0][1])))
-    return {"files": len(files), "bytes": total, "hint": hint, "out": out, "left": left}
+                          " delete them yourself." % (len(stuck), "" if len(stuck) == 1 else "s", stuck[0][0],
+                                                      stuck[0][1])))
+    if left:
+        print(T.c("warn", "  %d item%s saved or changed while it was being locked, so %s kept and NOT locked:" % (
+            len(left), " was" if len(left) == 1 else "s were", "it was" if len(left) == 1 else "they were")))
+        say_left(left)
+        print("  %s" % T.hint("To lock %s too:  unlock, then lock again." % ("it" if len(left) == 1 else "them")))
+    return {"files": len(files), "bytes": total, "hint": hint, "out": out, "left": rest + stuck + left}
 
 
 def lock_refusal(folder):
@@ -8829,19 +9295,40 @@ def _patient(fn, *args):
             delay = min(delay * 2, 0.8)
 
 
+def same_file_content(a, b):
+    """Two plain files with the same size and SHA-256."""
+    x, y = file_mark(a), file_mark(b)
+    try:
+        return bool(x and y and x[0] == y[0] and full_hash(a) == full_hash(b))
+    except OSError:
+        return False
+
+
 def unlock_into(folder, partial):
     """Move what unseal checked into the hidden partial folder (inside folder) up into folder, all or nothing:
     if one item can't move, the ones already moved go back and the error goes up (the locked file is still there).
-    Returns how many items arrived renamed (something with that name was added while it was locked)."""
+    Returns how many items arrived renamed (something with that name was added while it was locked).
+    2.2.2: a sub-folder that is there already (lock kept something in it) takes in the locked files of that folder."""
     moved, renamed = [], 0
+    todo, emptied = [(partial, folder)], []
     try:
-        for name in sorted(os.listdir(lp(partial))):
-            target = os.path.join(folder, name)
-            if os.path.lexists(lp(target)):
-                target = unique_path(folder, name)
-                renamed += 1
-            _patient(os.rename, lp(os.path.join(partial, name)), lp(target))
-            moved.append((os.path.join(partial, name), target))
+        while todo:                             # called inside a HoldCtrlC
+            here, there = todo.pop()
+            for name in sorted(os.listdir(lp(here))):
+                src, target = os.path.join(here, name), os.path.join(there, name)
+                if os.path.lexists(lp(target)):
+                    if os.path.isdir(lp(src)) and os.path.isdir(lp(target)) and not is_link(target):
+                        todo.append((src, target))
+                        emptied.append(src)
+                        continue
+                    if same_file_content(src, target):
+                        continue                # the original is still there (lock was stopped): no second copy
+                    target = unique_path(there, name)
+                    renamed += 1
+                _patient(os.rename, lp(src), lp(target))
+                moved.append((src, target))
+        for d in reversed(emptied):
+            _rmdir_quiet(d)
     except OSError:
         for src, target in reversed(moved):
             try:
@@ -8870,7 +9357,8 @@ def unlock_flow(folder):
         return None
     partial = res["dest"]
     try:
-        res["renamed_up"] = unlock_into(folder, partial)
+        with HoldCtrlC():
+            res["renamed_up"] = unlock_into(folder, partial)
     except OSError as ex:
         remove_path(partial)
         print("%s Windows kept an item busy, so nothing was unlocked: %s. The folder is still locked, exactly as"
@@ -8916,7 +9404,8 @@ def lock_leftovers(folder):
             continue
         files = same = size = 0
         differ = []
-        for d, dirs, fs in os.walk(lp(lo)):
+        unread = []
+        for d, dirs, fs in os.walk(lp(lo), onerror=lambda ex, u=unread, lo=lo: u.append(disp(ex.filename or lo))):
             dirs[:] = [x for x in dirs if not is_link(os.path.join(d, x))]
             rel = os.path.relpath(d, lp(lo))
             for x in fs:
@@ -8933,6 +9422,8 @@ def lock_leftovers(folder):
                 except OSError:
                     pass
                 differ.append(disp(a))
+        files += len(unread)                    # 2.2.2: a folder that can't be read is never "all copies"
+        differ += unread
         out.append((lo, files, same, differ, size))
     return out
 
@@ -11353,10 +11844,10 @@ class TidyMixin(object):
                     why = "already gone"
                 elif k == "copy" and src and not os.path.lexists(lp(src)):
                     why = "the original is gone, so this copy is the only one - left alone"
-                elif o.get("mt") and t == "file" and abs((hist_mtime(dst) or 0) - o["mt"]) > 2:
-                    why = "changed since - left alone"
                 elif protected_reason(dst):
                     why = "protected (%s)" % protected_reason(dst)
+                else:
+                    why = made_changed(o)
             elif k == "recycle":
                 label = "back from the Recycle Bin %s %s" % (T.g("arrow"), src)
                 if os.path.lexists(lp(src)):
@@ -11442,10 +11933,14 @@ class TidyMixin(object):
         for o, label, why in ok:
             if o["op"] == "rename":
                 continue
+            self.move_stopped = False
             err = self._undo_one(o)
             if err:
                 failed += 1
                 print("  %sFAILED%s %s - %s" % (C["r"], C["x"], label, err))
+                if self.move_stopped:
+                    print("Stopped with Ctrl+C.")
+                    break
             else:
                 done += 1
                 print("  %s  %s" % (T.c("ok", "done"), label))
@@ -11460,6 +11955,21 @@ class TidyMixin(object):
             save_cache(self.cache_file, self.top_node, self.sc, rotate=False)
         self.set_prompt()
 
+    def _note_moved(self, ex, action, out=None):
+        """2.2.2: a move to another drive that stopped halfway: record each file that did go, so undo and restore bring
+        back exactly these. out: the csv writer of a moves batch. Returns how many."""
+        self.move_stopped = ex.stopped
+        for a, b, n in ex.moved:
+            log_action(action, n, a, "-> %s" % b)
+            hist_add("move", a, b, "file", n)
+            if out:
+                out.writerow([a, b, n, "file"])
+            if inside(a, self.top_node.path()):
+                self._forget(a, "move", n)
+            self._tree_add("file", b)
+        self._mem_follow_many([(a, b) for a, b, n in ex.moved])
+        return len(ex.moved)
+
     def _undo_one(self, o):
         """Run one undo step. Returns None or an error text; keeps the open scan and mem in step."""
         k, src, dst, t, sz = o["op"], o.get("src") or "", o.get("dst") or "", o.get("type") or "", o.get("size") or 0
@@ -11468,10 +11978,11 @@ class TidyMixin(object):
                 os.makedirs(lp(os.path.dirname(src.rstrip("\\/"))), exist_ok=True)
                 if os.path.lexists(lp(src)):
                     return "something is at %s now" % src
-                if same_volume(dst, os.path.dirname(src.rstrip("\\/"))):
-                    os.rename(lp(dst), lp(src))
-                else:
-                    shutil.move(lp(dst), lp(src))
+                try:
+                    move_checked(dst, src)
+                except CopyFailed as ex:
+                    self._note_moved(ex, "undo-move")
+                    raise
                 prune_holding([dst])
                 log_action("undo-move", sz, dst, "-> %s" % src)
                 hist_add("move", dst, src, t, sz)
@@ -11481,7 +11992,7 @@ class TidyMixin(object):
                 self._mem_follow(dst, src)
             elif k in ("copy", "make", "binrestore"):
                 nobin = (not IS_WIN) or bool(no_recycle_bin(dst))
-                err = remove_path(dst) if nobin else recycle(dst)
+                err = made_changed(o) or (remove_path(dst) if nobin else recycle(dst))    # looked at again: 2.2.2
                 if err:
                     return err
                 log_action("undo-" + k, sz, dst, "deleted permanently" if nobin else "to the Recycle Bin")
@@ -12603,7 +13114,7 @@ THIRD_PARTY_NOTE = ("dsize has no control over other people's downloads. Do your
 def pc_profile():
     """2.1.1: what this PC is, to say which download fits: Windows version, processor type (x64 / ARM64 / x86),
     AVX2 (newer x64 builds of mpv need it) and whether WinGet is there. Read-only; nothing leaves the PC."""
-    prof = {"os": platform.system() or "?", "arch": "x64", "avx2": None, "winget": bool(shutil.which("winget"))}
+    prof = {"os": platform.system() or "?", "arch": "x64", "avx2": None, "winget": bool(which_safe("winget"))}
     m = (platform.machine() or "").lower()
     if IS_WIN:
         try:
@@ -12752,7 +13263,7 @@ def app_candidates(name):
     for exe in info["exe"]:
         add(_app_paths_reg(exe), "Windows App Paths")
     for exe in info["exe"]:
-        add(shutil.which(exe), "PATH")
+        add(which_safe(exe), "PATH")
     if IS_WIN:
         la = os.environ.get("LOCALAPPDATA", "")
         if la:
@@ -16153,7 +16664,7 @@ sift raw apart   rate a RAW file and its JPEG separately: two items, the JPEG fi
                  RAW on the page (yellow badge and frame, also read out), in mpv and here. sift split sorts each by
                  its own rating | sift raw together   one item again (the default). Remembered.
                  (sift raw on its own opens only the RAW files)
-sift auto on|off show the next item after each rating (on by default)
+sift auto on|off  show the next item after each rating (on by default)
 labs off darkroom   switch Darkroom off again (ratings, the saved session and your verdicts stay for later)"""
 
 
@@ -19883,7 +20394,8 @@ class Browser(TidyMixin, LibraryMixin, LabsMixin, cmd.Cmd):
 
     # --- drives ---
     def do_drives(self, arg):
-        """drives       list connected drives with size, free space and saved scans"""
+        """drives       list connected drives with size, free space and saved scans
+                 Go to one with  drive 2  or  drive D  ; add --rescan for a new scan."""
         self.drive_list = list_drives()
         show_drives(self.drive_list, self.sc.root)
         print(T.hint("Switch with:  drive <#|letter|path>   e.g.  drive 2   drive D   drive E:\\Photos   (add --rescan to"
@@ -21761,7 +22273,8 @@ ls files deep [n] [name|new|old] [system]   1.14.3: every file in this folder AN
         self.do_cd("home")
 
     def do_up(self, arg):
-        """up [n]       go up one level (or n levels), e.g. up 2"""
+        """up [n]       go up one level (or n levels), e.g. up 2
+                 The same as .. on its own. home goes all the way up."""
         n = int(arg) if arg.strip().isdigit() else 1
         for _ in range(max(n, 1)):
             if self.cur.parent:
@@ -22218,7 +22731,11 @@ tree deep [depth] [minGB]   the older unnumbered many-level view (default 3 leve
         return [b for b in sc.big if os.path.normcase(b[2]).startswith(base)]
 
     def do_top(self, arg):
-        """top [n]      largest files under current folder (default 30)"""
+        r"""top [n]      largest files under current folder (default 30)
+                 In this folder and every folder below it, biggest first; top 50 shows 50.
+                 The scan lists files of 10 MB and more (start dsize with --min 1 for files from 1 MB).
+                 The numbers work in other commands: open 2, show 2, delete 3, move 1-5 D:\Old, mem add 1-3.
+                 more shows the next 20, all every one, sort date sorts the list again."""
         n = self._cap(int(arg) if arg.strip().isdigit() else 30)
         rows = heapq.nlargest(n, self._big_here())
         self.remember('top %d in %s' % (n, self.cur.path()), [('file', a, b, c) for a, b, c in rows])
@@ -22257,7 +22774,10 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("%s  %s %s  %s" % (self._rn(i, p), T.size(hs(sz)), T.date(fd(mt)), p))
 
     def do_find(self, arg):
-        """find <pattern>   search big files by wildcard, e.g. find *.iso   find *setup*"""
+        """find <pattern>   search big files by wildcard, e.g. find *.iso or find *setup*
+                 In this folder and below; * is any text, ? one character. Without * it finds the word anywhere in the
+                 name: find setup. Only files the scan lists (10 MB and more). The first 50 are shown, biggest first;
+                 print saves all of them. For folders by name use scour, for every file here ls files deep."""
         pat = arg.strip().lower() or "*"
         if not any(ch in pat for ch in "*?"):
             pat = "*" + pat + "*"
@@ -22271,14 +22791,18 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("%s  %s %s  %s" % (self._rn(i, p), T.size(hs(sz)), T.date(fd(mt)), p))
 
     def do_ext(self, arg):
-        """ext [n]      space by file type across the whole scan (default 25)"""
+        """ext [n]      space by file type across the whole scan (default 25)
+                 One line per type (.mp4, .iso ...) with size, share, a bar and the number of files, biggest first.
+                 It covers the whole scan, not only this folder. To see the files themselves:  find *.iso"""
         n = int(arg) if arg.strip().isdigit() else 25
         tot = float(self.sc.scanned_bytes or 1)
         for x, (b, c) in sorted(self.sc.ext.items(), key=lambda kv: kv[1][0], reverse=True)[:n]:
             print("  %-12s %-10s %5.1f%%  %s %10s files" % (x, hs(b), b * 100 / tot, bar(b / tot, 15), "{:,}".format(c)))
 
     def do_age(self, arg):
-        """age          space by last-modified age across the whole scan"""
+        """age          space by last-modified age across the whole scan
+                 One line per age group with size, share, a bar and the number of files. It covers the whole scan,
+                 not only this folder. To see the files themselves:  old 2y"""
         tot = float(self.sc.scanned_bytes or 1)
         for _, label in AGE_BUCKETS:
             b, c = self.sc.age[label]
@@ -22325,7 +22849,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         return found
 
     def do_hogs(self, arg):
-        """hogs         check well-known space hogs (temp, caches, installers, updates)"""
+        """hogs         check well-known space hogs (temp, caches, installers, updates)
+                 A numbered list of the usual places that hold more than 50 MB, each with advice on how to clear it.
+                 Scan a whole drive first. Nothing is deleted; show <#> opens the place in Explorer."""
         found = self._hogs_found()
         rows = []
         for i, (sz, rel, why, n) in enumerate(found, 1):
@@ -22339,7 +22865,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                                                                    " (scan a whole drive for this check)"))
 
     def do_info(self, arg):
-        """info         scan summary"""
+        """info         scan summary
+                 The drive (total, used, free), what was scanned and how long it took, what dsize couldn't read or
+                 account for, online-only cloud files, and what dsize changed since the scan."""
         sc = self.sc
         if sc.disk:
             print("  Drive: %s total, %s used, %s free (%.0f%% full)" % (hs(sc.disk.total), hs(sc.disk.used), hs(sc.disk.free),
@@ -22372,7 +22900,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             print("  %sChanged since the scan by dsize: %d items, %s%s" % (C["y"], len(ch), hs(sum(c[1] for c in ch)), C["x"]))
 
     def do_diff(self, arg):
-        """diff [n]     compare with the previous scan of this drive: what grew or shrank here"""
+        """diff [n]     compare with the previous scan of this drive: what grew or shrank here
+                 The biggest changes in this folder first (20, or n), + grew, - shrank, new or gone. The previous scan is
+                 kept each time you rescan. For a scan you named and saved yourself:  snap save, compare"""
         n = self._cap(int(arg) if arg.strip().isdigit() else 20)
         if self.prev is None:
             pp = prev_path(self.cache_file) if self.cache_file else None
@@ -23143,7 +23673,7 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if IS_WIN:
             try:
                 import subprocess
-                subprocess.Popen(["notepad.exe", path])
+                subprocess.Popen([win_exe("notepad.exe"), path])
                 print("Opened in Notepad: %s" % path)
                 return
             except OSError:
@@ -23297,7 +23827,11 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
 
     def _seal(self, rows, bad, out, remove):
         entries, links, unread = seal_plan([(t, p) for t, sz, mt, p in rows])
-        bad = bad + unread
+        if unread:
+            print("%s Nothing was sealed: %d item%s can't be read, so the .dee would not be complete:" % (
+                T.mark("error"), len(unread), "" if len(unread) == 1 else "s"))
+            say_left(unread)
+            return
         total = sum(e[3] for e in entries)
         nfiles = sum(1 for e in entries if not e[2])
         folder = os.path.dirname(out)
@@ -23332,21 +23866,27 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         pw = self._new_passphrase()
         if pw is None:
             return
+        marks, wrote = {}, False
         job = Stamp("seal", total)
         job.start()
         try:
-            shas = seal_write(out, entries, pw, compress=not packed, on_bytes=job.add,
+            shas = seal_write(out, entries, pw, compress=not packed, on_bytes=job.add, marks=marks,
                               on_file=lambda n: job.item(n.split("/")[-1]))
+            wrote = True
             size = os.path.getsize(lp(out))
             job.phase("check", size)
             job.item(os.path.basename(out))
             problem = seal_check(out, pw, shas, on_bytes=job.add)
         except KeyboardInterrupt:
             job.close()
+            if wrote:
+                _drop_copy(out)
             print("\n(cancelled - the half-written .dee was removed; the originals are untouched)")
             return
         except (OSError, DeeError) as ex:
             job.close()
+            if wrote:
+                _drop_copy(out)
             print("%s Sealing failed: %s. The half-written .dee was removed; the originals are untouched."
                   % (T.mark("error"), ex))
             log_action("seal", total, out, "FAILED: %s" % ex)
@@ -23373,9 +23913,27 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if remove:
             print("%sThe originals are still there.%s Deleted files can often be recovered (Recycle Bin, and on SSDs"
                   " even after a permanent delete); dsize does not claim a secure wipe." % (C["b"], C["x"]))
+            rows = self._only_packed(rows, marks, "the sealed file")
+            if not rows:
+                return
             self.last_rows = ("sealed into %s" % out, list(rows))
             self.pick_mem = False
             self.do_delete("all" if IS_WIN else "all --permanent")
+
+    @staticmethod
+    def _only_packed(rows, marks, where):
+        """2.2.2: before the originals are offered for delete: leave out each one that now holds anything that isn't
+        in the archive (a link, a file saved or changed since)."""
+        ok = []
+        for r in rows:
+            left = what_differs(r[3], marks)
+            if not left:
+                ok.append(r)
+                continue
+            print(T.c("warn", "  ! %s stays: %d item%s in it %s not in %s:" % (
+                r[3], len(left), "" if len(left) == 1 else "s", "is" if len(left) == 1 else "are", where)))
+            say_left(left)
+        return ok
 
     def _new_passphrase(self):
         return new_passphrase("sealed")
@@ -23733,9 +24291,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         self.pick_desc = desc
         return [rows[i] for i in parse_sel(arg, len(rows))]
 
-    def _check(self, items):
+    def _check(self, items, marks=None):
         """Safety + freshness checks. Returns (ok_items, problems). Also fills self.cloud ([(path, service)])
-        and self.check_notes (extra lines for the confirmation)."""
+        and self.check_notes (extra lines for the confirmation). marks (a dict) gets {path: disk_mark}."""
         ok, bad, seen = [], [], []
         self.cloud, self.check_notes, self.readonly = [], [], []    # readonly: [(path, read-only files)]
         nfolders = sum(1 for r in items if r[0] == "folder")
@@ -23745,6 +24303,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             why = protected_reason(p)
             online = 0
             if why is None:
+                if marks is not None:            # 2.2.2: compared again right before the delete
+                    marks[p] = disk_mark(p)
                 try:
                     st = os.lstat(lp(p))
                     if t == "file":
@@ -23950,7 +24510,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
         if items is None:
             return
         items = self._dupes_guard(items)
-        items, bad = self._check(items)
+        marks = {}
+        items, bad = self._check(items, marks)
+        keepers = self._dupes_keepers(items)
         warnings = []
         no_bin = set()
         if not permanent:
@@ -23979,11 +24541,22 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
             phrase += " EVERYWHERE"
         if not self._confirm(title, items, bad, phrase, self.check_notes, getattr(self, "pick_desc", None), warnings):
             return
-        done, gone = 0, []
+        done, gone, stayed = 0, [], 0
         for t, sz, mt, p in items:
             perm = permanent or p in no_bin
-            err = remove_path(p) if perm else recycle(p)
             action = "delete-permanent" if perm else "recycle"
+            # 2.2.2: the question may have waited a while - look again right before each delete
+            now = disk_mark(p)
+            why = "it changed after the list was shown" if now is not None and now != marks.get(p) else None
+            if why is None and p in keepers and not any(file_mark(k) == m for k, m in keepers[p]):
+                why = "the copy that stays changed or is gone (%s)" % keepers[p][0][0] if keepers[p] else \
+                    "no unchanged copy of it would stay"
+            if why:
+                stayed += 1
+                log_action(action, sz, p, "left alone: %s" % why)
+                print("  %s %s - %s" % (T.c("warn", "LEFT ALONE"), p, why))
+                continue
+            err = remove_path(p) if perm else recycle(p)
             log_action(action, sz, p, err or "ok")
             if not err:
                 hist_add("perma" if perm else "recycle", p, "", t, sz)
@@ -23994,6 +24567,9 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                 gone.append(p)
                 print("  %sdone%s   %s" % (C["g"], C["x"], p))
                 self._forget(p, action, sz)
+        if stayed:
+            print(T.hint("  Nothing happened to %s left alone. Look at %s, then  rescan  and list again."
+                         % (("the item", "it") if stayed == 1 else ("the %d items" % stayed, "them"))))
         rv = self._rv_drop(gone)
         if rv:
             print("  %d review rating%s removed with %s." % (rv, "" if rv == 1 else "s", "it" if len(gone) == 1 else "them"))
@@ -24073,22 +24649,15 @@ move <#s|all>    no folder: to a holding folder <drive>\\_dsize_moved\\<date_tim
                     if os.path.exists(lp(target)):
                         raise OSError("something already exists at %s" % target)
                     os.makedirs(lp(os.path.dirname(target)), exist_ok=True)
-                    try:
-                        shutil.move(lp(p), lp(target))
-                    except PermissionError:
-                        # other drive: copied, but a read-only original can't be removed - finish the move
-                        if not (os.path.exists(lp(target)) and os.path.exists(lp(p))):
-                            raise
-                        copied = (os.path.getsize(lp(target)) if t == "file" else folder_now(target)[1].size)
-                        if copied != sz:
-                            raise OSError("the copy at %s looks incomplete (%s of %s) - check both places before deleting anything"
-                                          % (target, hs(copied), hs(sz)))
-                        left = remove_path(p)
-                        if left:
-                            raise OSError("copied to %s, but the original could not be removed: %s" % (target, left))
+                    self.move_stopped = False
+                    move_checked(p, target)
                     err = None
                 except (OSError, shutil.Error) as ex:
                     err = str(ex)
+                    if isinstance(ex, CopyFailed) and self._note_moved(ex, "move", w):
+                        mf.flush()
+                        err += "; %d file%s did move, restore brings them back" % (
+                            len(ex.moved), "" if len(ex.moved) == 1 else "s")
                 log_action("move", sz, p, err or "-> %s" % target)
                 if not err:
                     hist_add("move", p, target, t, sz)
@@ -24101,6 +24670,9 @@ move <#s|all>    no folder: to a holding folder <drive>\\_dsize_moved\\<date_tim
                     print("  %sdone%s   %s" % (C["g"], C["x"], p))
                     self._forget(p, "move", sz)
                     self._mem_follow(p, target, quiet=False)
+                if self.move_stopped:
+                    print("Stopped with Ctrl+C.")
+                    break
         print("%d of %d moved to %s\n" % (done, len(items), dest) + T.hint(
             "Finish the move later:  move last D:\\Final folder   (last  lists them first) | undo:  restore %s" % stamp))
         self._after()
@@ -24446,16 +25018,22 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         if not self._confirm("Move back to the original places:", shown, bad, "RESTORE %d" % len(items)):
             return
         for t, sz, mt, p, src in items:
+            self.move_stopped = False
             try:
                 os.makedirs(lp(os.path.dirname(p)), exist_ok=True)
-                shutil.move(lp(src), lp(p))
+                move_checked(src, p)
                 self._rv_follow(src, p)
                 log_action("restore", sz, p, "ok")
                 hist_add("move", src, p, t, sz)
                 print("  %sdone%s   %s" % (C["g"], C["x"], p))
             except (OSError, shutil.Error) as ex:
                 log_action("restore", sz, p, str(ex))
+                if isinstance(ex, CopyFailed):
+                    self._note_moved(ex, "restore")
                 print("  %sFAILED%s %s - %s" % (C["r"], C["x"], p, str(ex) + busy_note(ex, p)))
+                if self.move_stopped:
+                    print("Stopped with Ctrl+C.")
+                    break
         print("Restored items are back on disk; rescan to see them in the tree.")
 
     # --- multimedia ---
@@ -25921,6 +26499,22 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                                    % (n, "" if n == 1 else "s", "s" if n == 1 else "")))
         return n
 
+    def _mem_follow_many(self, pairs):
+        """2.2.2: the same for single files: [(old, new)]."""
+        to = dict((os.path.normcase(a), b) for a, b in pairs)
+        items, n = self._mem_load(), 0
+        for it in items:
+            new = to.get(os.path.normcase(it["path"]))
+            if new:
+                it.setdefault("origin", os.path.dirname(it["path"]))
+                it["path"] = new
+                n += 1
+        if n:
+            self._mem_save(items)
+        rv = review_store()
+        if rv.items and sum(rv.follow(old, new) for old, new in pairs):
+            rv.save()
+
     def _mem_drop(self, paths):
         items = self._mem_load()
         keep = [it for it in items if not any(inside(it["path"], p) for p in paths)]
@@ -26195,7 +26789,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 where = os.path.dirname(rows[0]["link"]) if rows else "-"
                 print("  %s  %s links, %s still work   %s" % (stamp, T.count(len(rows)), T.count(ok), where))
             else:
-                done = [r for r in rows if r["result"] in ("copied", "moved", "renamed", "already there", "kept")]
+                done = [r for r in rows if r["result"] in ("copied", "moved", "renamed", "partly moved", "already there",
+                                                              "kept")]
                 where = os.path.dirname(rows[0]["destination"]) if rows else "-"
                 print("  %s  %s items, %s   %s" % (stamp, T.count(len(done)), T.size(hs(sum(int(r["size_bytes"])
                                                                                           for r in done)), 0), where))
@@ -26270,13 +26865,13 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             plan.append((t, sz, mt, p, target))
         fs = fs_name(dest) or ""
         if fs.upper().startswith("FAT"):
-            keep = []
+            fits = []                            # not "keep": that is the mode, and it decides what happens to originals
             for x in plan:
                 if x[0] == "file" and x[1] > FAT_MAX:
                     bad.append((x[3], "%s - a %s drive can't hold a file over 4 GB" % (hs(x[1]), fs)))
                 else:
-                    keep.append(x)
-            plan = keep
+                    fits.append(x)
+            plan = fits
         total = sum(x[1] for x in plan)
         need = sum(x[1] for x in plan if not (move and same_volume(x[3], dest)))
         free = free_space(dest)
@@ -26416,7 +27011,14 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         self._collect(rows, shas, dest, "keep", False, self._layout_pick(opts), stamp, from_mem)
 
     def _collect_one(self, t, p, target, move, fast, expect, job):
-        """Copy or move one item. Returns (result, final path, sha256 or '', note)."""
+        """Copy or move one item. Returns (result, final path, sha256 or '', note).
+        2.2.2: self.one_marks says what was copied ({file: file_mark}); a move to another drive removes only that, and
+        self.one_moved lists the files that went when something had to stay ("partly moved")."""
+        marks, folders = {}, []
+        self.one_marks, self.one_moved, self.one_folders = marks, [], folders
+        self.one_known = None
+        if t == "file":
+            marks[disp(lp(p))] = file_mark(p)
         os.makedirs(lp(os.path.dirname(target)), exist_ok=True)
         renamed = False
         if os.path.lexists(lp(target)):
@@ -26437,27 +27039,57 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             note = ""
         else:
             done, failed, links = copy_folder_verified(p, target, fast, job.add_bytes,
-                                                       lambda f: setattr(job, "name", os.path.basename(f)))
+                                                       lambda f: setattr(job, "name", os.path.basename(f)),
+                                                       marks, folders)
+            self.one_known = set(disp(x[0]) for x in done)
             digest = ""
             note = "%d file%s" % (len(done), "" if len(done) == 1 else "s") + (", %d links inside not copied" % links if links else "")
             if failed:
-                raise CopyFailed("%d of %d files failed (first: %s - %s); what was copied is in %s%s"
+                raise CopyFailed("%d of %d items failed (first: %s - %s); what was copied is in %s%s"
                                  % (len(failed), len(failed) + len(done), failed[0][0], failed[0][1], target,
                                     "; the original was left in place" if move else ""))
         if move:
-            left = remove_path(p)
-            if left:
-                return "copied", target, digest or "", "copied and checked, but the original could not be removed: %s" % left
+            root = disp(lp(p))
+            gone, errs = remove_known(marks, folders, self.one_hold.start())
+            if os.path.lexists(lp(p)):
+                left = [(q, errs.get(q, why)) for q, why in what_differs(p, {}, folders)]
+                left = left or list(errs.items()) or [(root, "still there")]
+                note = "%d item%s stayed in the old place, first: %s - %s" % (
+                    len(left), "" if len(left) == 1 else "s", left[0][0], left[0][1])
+                if t == "file" and gone:            # it went, and something new was saved under its name since
+                    return ("renamed" if renamed else "moved"), target, digest or "", note
+                if t == "folder" and gone:
+                    self.one_moved = [(q, os.path.join(target, os.path.relpath(q, root))) for q in gone]
+                    return "partly moved", target, "", "%d of %d files moved; %s" % (len(gone), len(marks), note)
+                return "copied", target, digest or "", "copied and checked, but " + note
             return ("renamed" if renamed else "moved"), target, digest or "", note
         return ("renamed" if renamed else "copied"), target, digest or "", note
 
     def _keep_original(self, t, p, sz, final, note):
         """1.14.1 keep: the copy at final checked out - remove the original. Returns (result, note)."""
-        if "links inside not copied" in note:
-            return "copied", note + "; the original was left in place because its links were not copied"
+        left = what_differs(p, getattr(self, "one_marks", {}))
+        if left:                                 # 2.2.2: a link, or saved / changed while it was copied
+            return "copied", "%sthe original was left in place: %d item%s in it %s not copied, first: %s - %s" % (
+                note + "; " if note else "", len(left), "" if len(left) == 1 else "s", "was" if len(left) == 1 else "were",
+                left[0][0], left[0][1])
         perm = p in getattr(self, "keep_bin", ())
-        hist_add("copy", p, final, t, sz, mt=hist_mtime(final))
-        err = remove_path(p) if perm else recycle(p)
+        hold = self.one_hold.start()
+        if perm:                                 # 2.2.2: file by file, so Ctrl+C can't leave an unknown half
+            root = disp(lp(p))
+            gone, errs = remove_known(self.one_marks, self.one_folders, hold)
+            err = None
+            if os.path.lexists(lp(p)):
+                left = [(q, errs.get(q, why)) for q, why in what_differs(p, {}, self.one_folders)] or \
+                    [(root, errs.get(root, "still there"))]
+                if t == "folder" and gone:
+                    self.one_moved = [(q, os.path.join(final, os.path.relpath(q, root))) for q in gone]
+                    return "partly moved", "%d of %d originals removed (their copies are checked); %d item%s stayed," \
+                        " first: %s - %s" % (len(gone), len(self.one_marks), len(left), "" if len(left) == 1 else "s",
+                                             left[0][0], left[0][1])
+                err = left[0][1]
+        hist_add("copy", p, final, t, sz, mt=hist_mtime(final), known=self.one_known)
+        if not perm:
+            err = recycle(p)
         log_action("keep-delete-permanent" if perm else "keep-recycle", sz, p, err or "ok (kept at %s)" % final)
         if not err:
             hist_add("perma" if perm else "recycle", p, "", t, sz)
@@ -26467,7 +27099,14 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         self._mem_follow(p, final)
         return "kept", ("original deleted" if perm else "original in the Recycle Bin") + ("; " + note if note else "")
 
-    def _collect_run(self, plan, shas, dest, move, fast, stamp, total, keep=False):
+    def _collect_run(self, *args, **kw):
+        self.one_hold = HoldCtrlC()              # 2.2.2: _collect_one turns it on when it starts to remove originals
+        try:
+            self._collect_items(*args, **kw)
+        finally:
+            self.one_hold.stop()
+
+    def _collect_items(self, plan, shas, dest, move, fast, stamp, total, keep=False):
         manifest = os.path.join(data_dir(), "collect_%s.csv" % stamp)
         counts = collections.Counter()
         moved_rows, stopped, added = [], False, False
@@ -26489,26 +27128,41 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                     counts[res] += 1
                     if move and res in ("moved", "renamed"):
                         hist_add("move", p, final, t, sz)
+                    elif res == "partly moved":        # file by file, so undo and restore bring back exactly these
+                        self._forget(p, "move", sz)
+                        self._tree_add(t, p)
+                        for a, b in self.one_moved:
+                            n = (self.one_marks.get(a) or (0,))[0]
+                            hist_add("move", a, b, "file", n)
+                            moved_rows.append((a, b, n, "file"))
+                        self._mem_follow_many(self.one_moved)
                     elif move and res == "copied":
-                        hist_add("copy", p, final, t, sz, mt=hist_mtime(final))
+                        hist_add("copy", p, final, t, sz, mt=hist_mtime(final), known=self.one_known)
                     elif not move and not keep and res in ("copied", "renamed"):
-                        hist_add("copy", p, final, t, sz, mt=hist_mtime(final))
+                        hist_add("copy", p, final, t, sz, mt=hist_mtime(final), known=self.one_known)
                     w.writerow([p, final, sz, digest, res, note])
                     mf.flush()
                     log_action("collect-move" if move else "keep" if keep else "collect", sz, p, "%s -> %s%s" % (res, final,
                                                                                          " (%s)" % note if note else ""))
-                    line = "  %s  %s %s %s%s" % (T.c("error" if res == "FAILED" else "ok", "%-13s" % res), p,
+                    line = "  %s  %s %s %s%s" % (T.c("error" if res == "FAILED" else "warn" if res == "partly moved" else "ok",
+                                                     "%-13s" % res), p,
                                                  T.g("arrow"), final, T.c("meta", "  (%s)" % note) if note else "")
                     job.say(line)
                     if move and res in ("moved", "renamed"):       # the original is gone from its old place
                         moved_rows.append((p, final, sz, t))
                         self._forget(p, "move", sz)
                         self._mem_follow(p, final)
-                    if (copied_res if keep else res) in ("copied", "moved", "renamed") and self._tree_add(t, final):
+                    if (copied_res if keep else res) in ("copied", "moved", "renamed", "partly moved") and \
+                            self._tree_add(t, final):
                         added = True
+                    if self.one_hold.hit:                # Ctrl+C while originals were being removed
+                        stopped = True
+                        break
+                    self.one_hold.stop()
             except KeyboardInterrupt:
                 stopped = True
             finally:
+                self.one_hold.start()                    # until the batch for restore is written
                 job.close()
         if moved_rows:
             with open(os.path.join(data_dir(), "moves_%s.csv" % stamp), "w", newline="", encoding="utf-8-sig") as f:
@@ -26517,6 +27171,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 for p, final, sz, t in moved_rows:
                     mw.writerow([p, final, sz, t])
             prune_holding([p for p, final, sz, t in moved_rows])
+        self.one_hold.stop()
         ok = counts["copied"] + counts["moved"] + counts["renamed"] + counts["already there"] + counts["kept"]
         parts = []
         if counts["kept"]:
@@ -26527,18 +27182,23 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             parts.append("%d moved" % counts["moved"])
         if counts["renamed"]:
             parts.append("%d arrived with a new name (2)" % counts["renamed"])
+        if counts["partly moved"]:
+            parts.append("%d only partly moved: see above" % counts["partly moved"])
         if counts["already there"]:
             parts.append("%d already there" % counts["already there"])
         if counts["FAILED"]:
             parts.append("%d failed" % counts["FAILED"])
         state = "warn" if counts["FAILED"] or stopped else "done"
-        if keep and counts["copied"]:
+        if counts["partly moved"] or keep and counts["copied"]:
             state = "warn"
         print("%s %d of %d %s to %s   (%s)" % (T.mark(state), ok, len(plan), "moved" if move else "kept" if keep
                                              else "collected", dest,
                                              ", ".join(parts) or "nothing done"))
         if stopped:
-            print("  Stopped with Ctrl+C: the half-written copy was removed; everything listed above is complete.")
+            print("  Stopped with Ctrl+C: %s" % (
+                "originals were being removed. The ones that went are recorded; the rest are still in the old place, and"
+                " their copies are in the new one." if counts["partly moved"] else
+                "the half-written copy was removed; everything listed above is complete."))
         print("  %s" % T.c("meta", "List: %s" % manifest))
         if moved_rows:
             print("  " + T.hint("Undo the move with:  restore %s" % stamp))
@@ -27412,6 +28072,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         ext = ".7z" if seven else ".zip"
         # what goes in: (source path, name inside, size); folders add their empty sub-folders too
         entries, dirs, used, links, srcs = [], [], set(), 0, []
+        marks, unread = {}, []
         for t, _, _, p in rows:
             p = disp(p)
             if os.path.islink(lp(p)):
@@ -27426,7 +28087,8 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             used.add(base.lower())
             srcs.append((p, base))
             if os.path.isdir(lp(p)):
-                for d, subs, files in os.walk(lp(p)):
+                for d, subs, files in os.walk(lp(p), onerror=lambda ex, p=p: unread.append(
+                        (disp(ex.filename or p), "the folder can't be read: %s" % ex))):
                     rel = os.path.relpath(d, lp(p))
                     keep_subs = []
                     for sd in subs:
@@ -27442,18 +28104,26 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                         fp = os.path.join(d, f)
                         try:
                             st = os.lstat(fp)
-                        except OSError:
+                        except OSError as ex:
+                            unread.append((disp(fp), str(ex)))
                             continue
                         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                             links += 1
                             continue
+                        marks[disp(fp)] = (st.st_size, st.st_mtime_ns)
                         entries.append((disp(fp), arc_dir + "/" + f, st.st_size))
             else:
                 try:
                     entries.append((p, base, os.path.getsize(lp(p))))
+                    marks[disp(lp(p))] = file_mark(p)
                 except OSError as ex:
                     print("Can't read %s: %s" % (p, ex))
                     return
+        if unread:
+            print("%s Nothing was zipped: %d item%s can't be read, so the archive would not be complete:" % (
+                T.mark("error"), len(unread), "" if len(unread) == 1 else "s"))
+            say_left(unread)
+            return
         if not entries and not dirs:
             print("Nothing to zip (no files%s)." % (", links are left out" if links else ""))
             return
@@ -27529,7 +28199,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             return
         size = os.path.getsize(lp(dest))
         log_action("zip", size, dest, "%d files" % len(entries))
-        hist_add("make", "", dest, "file", size)
+        hist_add("make", "", dest, "file", size, mt=hist_mtime(dest))
         try:
             self._tree_add_file(dest, size, os.path.getmtime(lp(dest)))
         except OSError:
@@ -27553,6 +28223,7 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
                 rows2.append(("folder", now.size, now.newest, p))
             else:
                 rows2.append(("file", st.st_size, st.st_mtime, p))
+        rows2 = self._only_packed(rows2, marks, "the archive")
         if not rows2:
             return
         print("\nThe original%s can go now (all %s in the archive, checked)." % (
@@ -29214,6 +29885,27 @@ dupes move [groups] [to <folder>]   the same, but moved to a holding folder (res
                     ", ".join(g["files"][k][0] for k in kept)))
         return [r for r in items if os.path.normcase(r[3]) not in drop]
 
+    def _dupes_keepers(self, items):
+        """2.2.2: for items from a dupes list: {path: [(copy that stays, its file_mark)]}, only copies that are still
+        as they were when dupes compared them. do_delete looks at them again right before each delete."""
+        d, desc = self.dupes, self.last_rows[0] or ""
+        out = {}
+        if not d or not (desc == d["desc"] or desc.startswith("dupes: ")):
+            return out
+        chosen = dict((os.path.normcase(r[3]), r[3]) for r in items)
+        for g in d["groups"]:
+            going = [os.path.normcase(f[0]) for f in g["files"] if os.path.normcase(f[0]) in chosen]
+            if not going:
+                continue
+            stay = []
+            for p, sz, mt in g["files"]:
+                m = file_mark(p)
+                if os.path.normcase(p) not in chosen and m and m[0] == sz and abs(m[1] / 1e9 - mt) <= 2:
+                    stay.append((p, m))
+            for p in going:
+                out[chosen[p]] = stay
+        return out
+
     SIM_PATTERNS = [re.compile(p, re.I) for p in (
         r"^copy\s*(\(\d+\)\s*)?of\s+", r"\s*-\s*copy(\s*\(\d+\))?$", r"\s*\(\d+\)$", r"\s*\[\d+\]$",
         r"[\s_-]+copy\s*\d*$", r"\s*-\s*kopie(\s*\(\d+\))?$", r"\s*-\s*copie(\s*\(\d+\))?$", r"[\s_]+\d{1}$",
@@ -29825,11 +30517,10 @@ Nothing is deleted or moved until you see the list and type the phrase.</p>
     # --- 2.2.1: the assistant window ---
     asst = None                       # its id while it is on
 
-    ASST_INTRO = """This window follows the main dsize window: type a command there, and its help shows here.
+    ASST_INTRO = """This window follows the main dsize window: type a command there, and its full help shows here.
 It only shows help. Nothing you type here reaches dsize.
-PgUp and PgDn move through a long text; Esc closes this window.
-In the main window:
-help asst off    closes the assistant (it also closes when you quit dsize)"""
+PgUp and PgDn   move through a long text; Esc closes this window
+help asst off   (in the main window) closes the assistant; it also closes when you quit dsize"""
 
     def _asst(self, words):
         on = self.asst is not None and asst_alive(self.asst)
@@ -29854,7 +30545,7 @@ help asst off    closes the assistant (it also closes when you quit dsize)"""
             asst_forget(self.asst)
         asst_tidy()
         ident = os.urandom(8).hex()
-        if not asst_write(ident, "ready", self.ASST_INTRO):
+        if not asst_write(ident, "ready", self.ASST_INTRO, "", ("help",)):
             print("%s Could not write in %s, so the assistant can't follow this window." % (T.mark("error"), data_dir()))
             return
         back = None
@@ -29901,7 +30592,8 @@ help asst off    closes the assistant (it also closes when you quit dsize)"""
             pass
 
     def _asst_topic(self, line):
-        """(title, help text) for the line typed in the main window, or None: leave what is there."""
+        """(title, help text, rest, names) for the line typed in the main window, or None: leave what is there.
+        With a sub-command, its own entries come first and rest is everything else about the command."""
         words = line.strip().lower().split()
         if not words:
             return None
@@ -29915,7 +30607,7 @@ help asst off    closes the assistant (it also closes when you quit dsize)"""
             if not words or words[0] in self.HELP_ADV:
                 words = ["help"]
             elif words[0] in ("asst", "assistant"):
-                return "ready", self.ASST_INTRO
+                return "ready", self.ASST_INTRO, "", ("help",)
         elif first.isdigit() or first.startswith(".."):
             words = ["cd"]
         elif re.match(r'^"?([a-z]:([\\/]|"?$)|\\\\)', first) or (not IS_WIN and first.startswith("/")):
@@ -29932,15 +30624,23 @@ help asst off    closes the assistant (it also closes when you quit dsize)"""
         text = self._help_capture(self.do_help, name)
         if not text:
             return None
+        fn = getattr(type(self), "do_" + name, None)
+        names = [name] + ([] if fn is None else sorted(n[3:] for n in dir(type(self)) if n.startswith("do_") and n[3:] not in
+                                                       (name, "EOF") and getattr(type(self), n) is fn))
+        first = text.split(None, 1)[0].lower()
+        if fn is not None and first in names:           # the name its help uses comes first (big -> offenders)
+            names = [first] + [n for n in names if n != first]
+        if len(names) > 1:
+            text += "\nOther names: " + ", ".join(names[1:])
         sub = words[1] if len(words) > 1 and re.match(r"^[a-z]{2,}$", words[1]) else ""
-        part = self._asst_part(text, name, sub) if sub else None
-        if part:
-            return "%s %s" % (name, sub), part + "\n\nEverything about %s:  help %s" % (name, name)
-        return name, text
+        own, rest = self._asst_part(text, name, sub) if sub else (None, "")
+        if own:
+            return "%s %s" % (name, sub), own, rest, names
+        return name, text, "", names
 
     @staticmethod
     def _asst_part(text, name, sub):
-        """Only the entries about 'name sub' from a long help text, or None when it has none of its own."""
+        """(the entries about 'name sub', all the others) of a long help text, or (None, "") when it has none."""
         blocks = []
         for x in text.splitlines():
             if blocks and (not x.strip() or len(x) - len(x.lstrip()) >= 8):
@@ -29948,10 +30648,12 @@ help asst off    closes the assistant (it also closes when you quit dsize)"""
             else:
                 blocks.append([x])
         if len(blocks) < 4:                             # short help: all of it
-            return None
+            return None, ""
         own = [b for b in blocks if re.search(r"\b%s %s\b" % (re.escape(name), re.escape(sub)), b[0].lower())]
         own = own or [b for b in blocks if re.search(r"\b%s\b" % re.escape(sub), b[0].lower())][:1]
-        return "\n".join("\n".join(b) for b in own).rstrip() or None
+        if not own:
+            return None, ""
+        return tuple("\n".join("\n".join(b) for b in part) for part in (own, [b for b in blocks if b not in own]))
 
     def do_help(self, arg):
         """help | help adv | help <command>   the common commands | every command in detail | one command

@@ -94,7 +94,16 @@ Type-Line "top 5"
 Wait-For "it shows the help of top" { (Window-Text "assistant") -match "dsize assistant\s+top" } | Out-Null
 Type-Line "dupes"
 Wait-For "it follows to dupes" { (Window-Text "assistant") -match "dsize assistant\s+dupes" } | Out-Null
+(Find-Text "assistant").SetFocus(); Start-Sleep 1
 Shot "assistant"
+$bmp = [Drawing.Bitmap]::FromFile((Join-Path (Resolve-Path $Shots) "assistant.png")); $hits = 0
+$r = (Find-Window "assistant").Current.BoundingRectangle
+foreach ($x in 1..20) { foreach ($y in 1..20) {
+    $c = $bmp.GetPixel([int]($r.Left + $r.Width * $x / 21), [int]($r.Top + $r.Height * $y / 21))
+    if ($c.R -eq 0x0B -and $c.G -eq 0x3B -and $c.B -eq 0x2A) { $hits++ } } }
+$c = $bmp.GetPixel([int]($r.Left + $r.Width / 2), [int]($r.Top + $r.Height - 20)); $bmp.Dispose()
+if ($hits -lt 150) { throw "FAILED: only $hits of 400 points have the assistant's green page colour (near the bottom: $c)" }
+Write-Host "OK   the assistant has its own page colour ($hits of 400 points)"
 Type-Line "help asst off"
 Wait-For "help asst off closes it" { -not (Find-Window "assistant") } | Out-Null
 Type-Line "help asst on"
