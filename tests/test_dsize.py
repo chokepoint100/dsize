@@ -7818,6 +7818,40 @@ class OnlyWhatWasDealtWithTest(Base):
         self.assertTrue(os.path.exists(one), out)
         self.assertIn("LEFT ALONE", out)
 
+    # a FAT32 destination turned move and copy into keep
+    def test_move_copy_and_keep_to_a_fat32_drive(self):
+        with mock.patch.object(dsize, "fs_name", lambda p: "FAT32"), \
+                mock.patch.object(dsize, "no_recycle_bin", lambda p: "test drive"):
+            x = os.path.join(self.folder_b, "x.bin")
+            dest = os.path.join(self.tmp, "stick")
+            b = self.browser()                        # copy first: nothing was checked in this session yet
+            self.run_cmd(b, "ls")
+            out = self.run_cmd(b, "copy %d %s" % (self.ls_index(b, "b"), dest), "y")
+            self.assertIn("[y/N]", out)
+            self.assertNotIn("KEEP", out)
+            self.assertTrue(os.path.exists(x), out)
+            self.assertTrue(os.path.exists(os.path.join(dest, "b", "deep", "y.bin")), out)
+            for verb, phrase in (("move", "MOVE 1"), ("keep", "KEEP 1 PERMANENTLY")):
+                dest = os.path.join(self.tmp, verb)
+                b = self.browser()
+                self.run_cmd(b, "ls")
+                line = "%s %d to %s" % (verb, self.ls_index(b, "b"), dest)
+                out = self.run_cmd(b, line, "no")
+                self.assertIn("Type  %s  to go ahead" % phrase, out)
+                self.assertTrue(os.path.exists(x), out)
+                out = self.run_cmd(b, line, phrase)
+                self.assertFalse(os.path.exists(self.folder_b), out)
+                shutil.move(os.path.join(dest, "b"), self.folder_b)
+
+    def test_files_too_big_for_fat32_are_left_out(self):
+        with mock.patch.object(dsize, "fs_name", lambda p: "FAT32"), mock.patch.object(dsize, "FAT_MAX", 11 * MB + 1):
+            b = self.browser(os.path.join(self.root, "a"))
+            self.run_cmd(b, "ls files")
+            out = self.run_cmd(b, "copy all %s" % os.path.join(self.tmp, "stick"), "y")
+            self.assertIn("can't hold a file over 4 GB", out)
+            self.assertEqual(sorted(os.listdir(os.path.join(self.tmp, "stick"))), ["big2.bin", "small.txt"])
+            self.assertTrue(os.path.exists(self.big1))
+
     # N1: undo of a copy
     def copied(self, name="b"):
         dest = os.path.join(self.root, "copies")

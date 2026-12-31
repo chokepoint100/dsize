@@ -52,6 +52,8 @@ Use a USB stick or a second drive. Replace `E:` with its letter.
 - [ ] `restore last`, then `RESTORE 1`: `t.txt` is back in `C:\dsize-test\trip`.
 - [ ] Do the same with the folder `priv`, which has no link: it says "1 of 1 moved", and the folder is gone from C:.
 
+- [ ] If your second drive is FAT32 (dsize shows a line "FAT32 drive"): `ls`, then `copy <number of zipme> E:\dsize-move`. It asks y/N, not for a phrase. After `y`, `zipme` is on both drives.
+
 ## 9. The right programs start
 - [ ] In PowerShell type `copy C:\Windows\System32\calc.exe C:\dsize-test\explorer.exe` (a harmless stand-in: the calculator, called explorer.exe).
 - [ ] Still in PowerShell, in `C:\dsize-test`, start dsize by its full path, for example `& "C:\Tools\dsize-2.2.2\dsize.cmd" C:\dsize-test`
