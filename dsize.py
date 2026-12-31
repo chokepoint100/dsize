@@ -26865,13 +26865,13 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             plan.append((t, sz, mt, p, target))
         fs = fs_name(dest) or ""
         if fs.upper().startswith("FAT"):
-            keep = []
+            fits = []                            # not "keep": that is the mode, and it decides what happens to originals
             for x in plan:
                 if x[0] == "file" and x[1] > FAT_MAX:
                     bad.append((x[3], "%s - a %s drive can't hold a file over 4 GB" % (hs(x[1]), fs)))
                 else:
-                    keep.append(x)
-            plan = keep
+                    fits.append(x)
+            plan = fits
         total = sum(x[1] for x in plan)
         need = sum(x[1] for x in plan if not (move and same_volume(x[3], dest)))
         free = free_space(dest)
