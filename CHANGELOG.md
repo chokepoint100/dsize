@@ -4,6 +4,18 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.2.5] - 2026-12-30
+
+### Added
+- **`sidecars`** lists the `.xmp` files left behind by photos that are gone, in the current folder and below (`sidecars all` for the whole scan, `sidecars in <folder>`). Sidecars of photos that are still there are never listed. A JPEG's own `IMG_1.JPG.xmp` and the RAW file's `IMG_1.xmp` are told apart, and so are darktable's extra versions (`IMG_1_01.JPG.xmp`). `delete all` then clears the list as usual.
+- **`hogs xmp`** does the same for the whole scan, and **`hogs xmp clear`** goes straight on to the delete: full list, typed phrase, Recycle Bin. `sidecars clear` does it for the current folder; `perma` at the end skips the Bin.
+- Rows marked `edits?` were written by another program (Lightroom, darktable) and may hold edits, not only a rating.
+- Left out and counted: Lightroom and Camera Raw presets, `.xmp` files that are something else, online-only or unreadable ones, and whole folders that can't be read.
+- `delete` and `perma` say so when `.xmp` files of the deleted photos are still there. They don't delete them on their own.
+
+### Tested
+- 6 new tests (537 in all). Windows retest: windows-retest-2.2.5.md.
+
 ## [2.2.4] - 2026-12-30
 
 ### Added

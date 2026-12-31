@@ -868,6 +868,109 @@ class TestTheme(Base):
             self.assertEqual(dsize.elevation_type(), "")
 
 
+# ---------- 2.2.5: sidecars (.xmp files whose photo is gone) ----------
+class TestSidecars(Base):
+    XMP = b'<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="%s"><rdf:RDF/>%s</x:xmpmeta>'
+
+    def put(self, rel, data=b"x" * 100):
+        p = os.path.join(self.root, *rel.split("/"))
+        if not os.path.isdir(os.path.dirname(p)):
+            os.makedirs(os.path.dirname(p))
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+    def xmp(self, rel, tool=b"dsize 2.2.5", more=b""):
+        return self.put(rel, self.XMP % (tool, more))
+
+    def listed(self, b, line="sidecars"):
+        self.out = self.run_cmd(b, line)
+        return sorted(os.path.basename(r[3]) for r in b.last_rows[1])
+
+    def test_which_names_have_no_owner(self):
+        def lost(*names):
+            return sorted(n for n, _ in dsize.sidecar_orphans(names))
+        self.assertEqual(lost("A.xmp"), ["A.xmp"])
+        self.assertEqual(lost("A.xmp", "a.JPG", "B.XMP", "b.cr3", "c.xmp", "c.mp4"), [])
+        self.assertEqual(lost("A.JPG.xmp", "A.jpg", "A_01.JPG.xmp"), [])
+        self.assertEqual(lost("A.JPG.xmp", "A.CR3", "A.xmp"), ["A.JPG.xmp"])
+        self.assertEqual(lost("A_01.JPG.xmp"), ["A_01.JPG.xmp"])
+        self.assertEqual(lost("trip.v2.xmp", "trip.v2.tif", "trip.v3.xmp"), ["trip.v3.xmp"])
+        self.assertEqual(lost("A.xmp", "A.xmp.bak"), ["A.xmp"])
+
+    def test_lists_only_those_without_a_photo_and_deletes_them(self):
+        kept = [self.xmp("p/one.xmp"), self.put("p/one.jpg"), self.xmp("p/look.xmp", b"Adobe", b"crs:PresetType"),
+                self.put("p/junk.xmp", b"hello")]
+        gone = [self.xmp("p/two.xmp"), self.xmp("p/deep/three.CR3.xmp", b"Adobe XMP Core")]
+        b = self.browser()
+        self.assertEqual(self.listed(b), ["three.CR3.xmp", "two.xmp"])
+        self.assertIn("1 was written by another program", self.out)
+        self.assertIn("Lightroom presets: 1", self.out)
+        self.assertEqual(self.out.count("edits?"), 1)
+        self.run_cmd(b, "delete all perma", "PERMANENTLY DELETE 2")
+        self.assertEqual([os.path.exists(p) for p in kept], [True] * 4)
+        self.assertEqual([os.path.exists(p) for p in gone], [False] * 2)
+        self.assertEqual(self.listed(b), [])
+        self.assertIn("no .xmp files without their photo", self.out)
+
+    def test_hogs_xmp_covers_the_whole_scan_and_clear_asks_first(self):
+        one, two = self.xmp("p/one.xmp"), self.xmp("q r/two.xmp")
+        keep = self.xmp("p/kept.xmp")
+        self.put("p/kept.jpg")
+        b = self.browser()
+        self.assertIn("hogs xmp clear", self.run_cmd(b, "hogs"))
+        self.run_cmd(b, "cd p")
+        self.assertEqual(self.listed(b, "hogs xmp"), ["one.xmp", "two.xmp"])
+        self.assertEqual(self.listed(b, "hogs xmp here"), ["one.xmp"])
+        self.run_cmd(b, "hogs xmp clear perma", "no")
+        self.assertTrue(os.path.exists(one) and os.path.exists(two))
+        self.run_cmd(b, "hogs xmp in %s perma clear" % os.path.dirname(two), "PERMANENTLY DELETE 1")
+        self.assertEqual([os.path.exists(p) for p in (one, two)], [True, False])
+        self.run_cmd(b, "hogs xmp clear perma", "PERMANENTLY DELETE 1")
+        self.assertEqual([os.path.exists(p) for p in (one, keep)], [False, True])
+        self.assertIn("Use:  hogs", self.run_cmd(b, "hogs nonsense"))
+
+    def test_clear_stops_when_the_search_was_interrupted(self):
+        self.xmp("p/one.xmp")
+        b = self.browser()
+        with mock.patch.object(dsize, "sidecar_orphans", side_effect=KeyboardInterrupt), \
+                mock.patch.object(b, "do_delete") as d:
+            self.assertIn("Stopped", self.run_cmd(b, "hogs xmp clear"))
+        self.assertFalse(d.called)
+
+    def test_folder_that_cannot_be_read_lists_nothing_from_it(self):
+        self.xmp("p/two.xmp")
+        b = self.browser()
+        real = os.scandir
+
+        def broken(path):
+            if os.path.basename(str(path)) == "p":
+                raise OSError("no")
+            return real(path)
+        with mock.patch.object(dsize.os, "scandir", broken):
+            self.assertEqual(self.listed(b), [])
+        self.assertIn("1 folder that can't be read", self.out)
+
+    def test_delete_mentions_sidecars_it_leaves(self):
+        for n in ("one", "two"):
+            self.put("p/%s.jpg" % n)
+            self.xmp("p/%s.xmp" % n)
+        self.put("p/two.cr3")                       # two.xmp still has an owner
+        self.xmp("p/old.xmp")                       # left behind earlier: not of this delete
+        b = self.browser()
+        for fast in ("", "fast "):
+            self.put("p/one.jpg")
+            self.put("p/two.jpg")
+            self.run_cmd(b, "ls files deep")
+            nums = [str(i) for i, r in enumerate(b.last_rows[1], 1) if r[3].endswith(".jpg")]
+            out = self.run_cmd(b, "perma %s%s" % (fast, " ".join(nums)), "PERMANENTLY DELETE 2")
+            self.assertIn("1 .xmp sidecar of that photo is still there", out)
+            self.assertTrue(os.path.exists(os.path.join(self.root, "p", "one.xmp")))
+        self.run_cmd(b, "ls files deep")
+        n = [i for i, r in enumerate(b.last_rows[1], 1) if r[3].endswith("one.xmp")][0]
+        self.assertNotIn("sidecar", self.run_cmd(b, "perma %d" % n, "PERMANENTLY DELETE 1"))
+
+
 # ---------- 2.2.3: find ... exc <folders> ----------
 class TestFindExclude(Base):
     def setUp(self):

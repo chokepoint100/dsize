@@ -41,7 +41,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.2.4"
+VERSION = "2.2.5"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -279,7 +279,7 @@ CMD_FAMILY = {}
 for _fam, _words in (
         ("look", "prev next back fwd forward last drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
                  " info diff mem meta media docs play open show limit bin sort lookup props"),
-        ("clean", "scour inactive empty dupes similar longpaths"),
+        ("clean", "scour inactive empty sidecars dupes similar longpaths"),
         ("change", "delete perma move restore mkdir md rename ren renames collect bridge unbridge keep close end hunt seal"
                    " unseal copy cut paste undo tweak lock unlock relock locks unzip zip"),
         ("tools", "match print ticked import export hash diskinfo bench threads whouses whouse whousing snap compare"
@@ -14196,6 +14196,45 @@ def xmp_path(p):
     return os.path.splitext(p)[0] + ".xmp"
 
 
+def sidecar_orphans(names):
+    """2.2.5: the .xmp names in one folder's file names whose photo is gone -> [(name, base in lower case)].
+    IMG_1.xmp belongs to any IMG_1.*; IMG_1.JPG.xmp to IMG_1.JPG only (darktable also makes IMG_1_01.JPG.xmp for
+    a second version of it). When in doubt a sidecar has an owner."""
+    others = set(n.lower() for n in names if not n.lower().endswith(".xmp"))
+    stems = set(os.path.splitext(n)[0] for n in others)
+    out = []
+    for n in names:
+        if not n.lower().endswith(".xmp") or len(n) < 5:
+            continue
+        base = n[:-4].lower()
+        if base in others or base in stems:
+            continue
+        if sift_kind(base):
+            stem, ext = os.path.splitext(base)
+            if re.sub(r"_\d\d$", "", stem) + ext in others:
+                continue
+        out.append((n, base))
+    return out
+
+
+def sidecar_type(p):
+    """2.2.5: what an .xmp file is, from its start: 'dsize' (only what dsize wrote), 'other' (another program made
+    it, so it may hold edits), 'preset' (a Lightroom / Camera Raw preset or profile, which never has a photo),
+    'no' (not XMP at all) or None (can't be read)."""
+    try:
+        with open(lp(p), "rb") as f:
+            data = f.read(1 << 20)
+    except OSError:
+        return None
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        data = data.decode("utf-16", "replace").encode("utf-8", "replace")
+    if b"crs:PresetType" in data:
+        return "preset"
+    if b"xmpmeta" not in data and b"RDF" not in data:
+        return "no"
+    return "dsize" if b'x:xmptk="dsize ' in data else "other"
+
+
 def xmp_write(p, r, sc=None):
     """Write/update <name>.xmp next to the photo with xmp:Rating (and xmp:Label Keep for *K).
     -> (sidecar path, None) or (None, why). Existing sidecars are changed as little as possible."""
@@ -21561,7 +21600,7 @@ psterm run <command>    the same, and run that command there: psterm run winget 
         if not verb or verb in self.LIMIT_REFUSE or (verb == "mem" and sub in ("add", "remove", "rm", "clear", "cd")) \
                 or (verb == "dupes" and sub in ("keep", "clean", "move", "delete", "star", "unstar", "show", "group", "more",
                                             "next", "list", "groups")):
-            print("limit works on lists (ls, top, old, find, scour, empty, inactive, offenders, dupes, media, docs, mem,"
+            print("limit works on lists (ls, top, old, find, scour, empty, sidecars, inactive, offenders, dupes, media, docs, mem,"
                   " ls files, diff ...), not on  %s." % (line.strip() or "an empty line"))
             return None
         if verb == "tree":
@@ -23180,8 +23219,20 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
 
     def do_hogs(self, arg):
         """hogs         check well-known space hogs (temp, caches, installers, updates)
+hogs xmp [clear] list the .xmp sidecars in the whole scan whose photo is gone; clear also deletes them (2.2.5)
                  A numbered list of the usual places that hold more than 50 MB, each with advice on how to clear it.
-                 Scan a whole drive first. Nothing is deleted; show <#> opens the place in Explorer."""
+                 Scan a whole drive first. Nothing is deleted; show <#> opens the place in Explorer.
+                 hogs xmp clear  goes on to the usual delete: the full list, then the typed phrase, then the Recycle
+                 Bin (add  perma  to skip the Bin). Only here and below:  hogs xmp here clear.
+                 It is the same as  sidecars all  (help sidecars)."""
+        words = arg.split()
+        if words and words[0].lower() in ("xmp", ".xmp", "sidecar", "sidecars"):
+            low = [w.lower() for w in words[1:]]
+            scoped = any(w in ("in", "here", "all", "everything", "scan") for w in low)
+            return self.do_sidecars(" ".join(([] if scoped else ["all"]) + words[1:]))
+        if words:
+            print(T.hint("Use:  hogs  |  hogs xmp  |  hogs xmp clear"))
+            return
         found = self._hogs_found()
         rows = []
         for i, (sz, rel, why, n) in enumerate(found, 1):
@@ -23193,6 +23244,7 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
         if not found:
             print("  Nothing over 50 MB in the usual places%s." % ("" if self._hogs_users else
                                                                    " (scan a whole drive for this check)"))
+        print(T.hint("  Left-behind .xmp photo sidecars:  hogs xmp  lists them,  hogs xmp clear  deletes them too."))
 
     def do_info(self, arg):
         """info         scan summary
@@ -24922,6 +24974,7 @@ delete fast <#s|all>   the quick way for long lists (also  perma fast <#s>  or  
             n = self._mem_drop(gone)
             if n:
                 print("  %d deleted file%s taken out of mem too." % (n, "" if n == 1 else "s"))
+        self._sidecars_left(gone)
         print("%d of %d done. Log: %s" % (len(gone), len(items), os.path.join(data_dir(), "actions.log")))
         self._after()
 
@@ -29643,6 +29696,167 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         self._set_nav([f[0] for f in found], "empty in %s" % scope.path(), rows)
         print(T.hint("Next: show 1 | delete 1-5 or delete all (Recycle Bin, typed confirmation) | print"))
 
+    def do_sidecars(self, arg):
+        """sidecars [here|all|in <#|folder>] [system] [n]   .xmp files left behind by photos that are gone (2.2.5)
+sidecars clear [here|all|in <#|folder>] [perma]   list them and go on to the usual delete (typed phrase)
+                 Photo programs, and  sift xmp on,  keep ratings and edits in a small file next to the photo:
+                 IMG_1.xmp or IMG_1.JPG.xmp. When the photo is deleted, that file stays. This lists only the ones with
+                 no photo left in the same folder; the sidecars of photos you kept are never listed.
+                 A sidecar also counts as left behind when its photo was moved to another folder without it.
+                 Left out: Lightroom and Camera Raw presets, .xmp files that can't be read or are online-only, and
+                 Windows and program folders (add  system  to look there too).
+                 A row marked  edits?  was written by another program and may hold edits; the rest hold only a
+                 dsize rating. Default: the folder you are in and below. Clean up with  delete all  or  delete 1-5
+                 (Recycle Bin, the usual typed phrase). From  hogs :  hogs xmp , hogs xmp clear  (whole scan). To get deleted photos back later, restore both."""
+        sw = {"clear": "clear", "clean": "clear", "delete": "clear", "perma": "perma"}
+        words, given = arg.split(), set()
+        while words and words[-1].lower() in sw:       # after the folder's name (quote a name that ends in one)
+            given.add(sw[words.pop().lower()])
+        k = [w.lower() for w in words].index("in") if "in" in [w.lower() for w in words] else len(words)
+        given.update(sw[w.lower()] for w in words[:k] if w.lower() in sw)
+        words = [w for w in words[:k] if w.lower() not in sw] + words[k:]
+        scope, rest = self._scope_words(words, "here")
+        if scope is None:
+            return
+        limit, system = 50, False
+        for w in rest:
+            if w.isdigit():
+                limit = max(1, int(w))
+            elif w.lower() in ("system", "sys", "apps"):
+                system = True
+            else:
+                print(T.hint("sidecars takes: here, all, in <#|folder>, clear, system and a number - e.g.  sidecars all"))
+                return
+        limit = self._cap(limit)
+        top = scope.path()
+        rows, kinds, left, unread, skipped, kept, stopped = [], {}, {}, 0, 0, 0, False
+        stack = [lp(top)]
+        job = Job("looking for sidecars").start()
+        try:
+            while stack:
+                folder = stack.pop()
+                names, stats, subs = [], {}, []
+                try:
+                    with os.scandir(folder) as it:
+                        for e in it:
+                            if e.is_dir(follow_symlinks=False):
+                                subs.append(e)
+                                continue
+                            names.append(e.name)       # a link counts as the photo: its sidecar still has a use
+                            if e.name.lower().endswith(".xmp"):
+                                stats[e.name] = e
+                except OSError:                        # half a list could make a kept photo look gone
+                    unread += 1
+                    continue
+                for e in subs:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                        if Scanner.is_link(e, getattr(st, "st_file_attributes", 0), getattr(st, "st_reparse_tag", None)):
+                            continue
+                    except OSError:
+                        unread += 1
+                        continue
+                    if e.name.lower() in ("$recycle.bin", "system volume information"):
+                        continue
+                    if not system and system_reason(disp(e.path), is_file=False, deep=False):
+                        skipped += 1
+                        continue
+                    stack.append(e.path)
+                if not stats:
+                    continue
+                lost = sidecar_orphans(names)
+                kept += len(stats) - len(lost)
+                for name, _ in lost:
+                    e = stats[name]
+                    p = disp(e.path)
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        left["unreadable"] = left.get("unreadable", 0) + 1
+                        continue
+                    attrs = getattr(st, "st_file_attributes", 0)
+                    if not stat.S_ISREG(st.st_mode) or Scanner.is_link(e, attrs, getattr(st, "st_reparse_tag", None)):
+                        why = "links"
+                    elif attrs & CLOUD_ATTRS:
+                        why = "online-only"            # reading it would download it
+                    else:
+                        kind = sidecar_type(p)
+                        why = {"preset": "Lightroom presets", "no": "not photo sidecars", None: "unreadable"}.get(kind)
+                    if why:
+                        left[why] = left.get(why, 0) + 1
+                        continue
+                    kinds[p] = kind
+                    rows.append(("file", st.st_size, st.st_mtime, p))
+                    if len(rows) % 100 == 0:
+                        job.set(len(rows), name)
+        except KeyboardInterrupt:
+            stopped = True
+        finally:
+            job.close()
+        rows.sort(key=lambda r: _natural(r[3]))
+        if stopped:
+            print("  %s" % T.c("warn", "Stopped with Ctrl+C - the list has the files found so far."))
+        notes = []
+        if kept:
+            notes.append("%s with their photo still there, not listed" % T.count(kept))
+        if left:
+            notes.append("left out: " + ", ".join("%s: %d" % (k, left[k]) for k in sorted(left)))
+        if skipped:
+            notes.append(skip_note(skipped, "system/app folders"))
+        if unread:
+            notes.append("%d folder%s that can't be read" % (unread, "" if unread == 1 else "s"))
+        self.remember("sidecars without a photo in %s" % top, rows)
+        if not rows:
+            print("  %s no .xmp files without their photo in %s" % (T.mark("done"), top))
+        else:
+            print("%s%s .xmp file%s without %s photo in and below %s, %s%s" % (
+                C["b"], T.count(len(rows)), "" if len(rows) == 1 else "s", "its" if len(rows) == 1 else "their", top,
+                hs(sum(r[1] for r in rows)), C["x"]))
+            for i, (_, sz, mt, p) in enumerate(rows[:limit], 1):
+                print("%s  %s %s  %-6s  %s" % (self._rn(i, p, 4), T.size(hs(sz)), T.date(fd(mt)),
+                                               "edits?" if kinds[p] == "other" else "", p))
+            if len(rows) > limit:
+                print(T.hint("  ... %d more (more | all | print saves the whole list)" % (len(rows) - limit), "meta"))
+        if notes:
+            print("%s  (%s)%s" % (C["d"], "; ".join(notes), C["x"]))
+        other = sum(1 for k in kinds.values() if k == "other")
+        if other:
+            print("  %s" % T.c("warn", "%s written by another program and may hold edits. They are of no use without the photo,"
+                                       " but keep them if you may bring it back." % (
+                                           "1 was" if other == 1 else "%d were" % other)))
+        if rows and given and not stopped:
+            return self.do_delete("all perma" if "perma" in given else "all")
+        if rows:
+            print(T.hint("Next: delete all  or  delete 1-5 (Recycle Bin, typed confirmation) | open 1 | print"))
+
+    def _sidecars_left(self, gone):
+        """2.2.5: after a delete: say so when .xmp files of the deleted photos are still there. Deletes nothing."""
+        folders = {}
+        for p in gone:
+            if sift_kind(p) in ("image", "raw", "video"):
+                d, name = os.path.split(p)
+                folders.setdefault(d, set()).add(name.lower())
+        n, where = 0, []
+        for d, deleted in folders.items():
+            try:
+                names = os.listdir(lp(d))
+            except OSError:
+                continue
+            stems = set(os.path.splitext(x)[0] for x in deleted)
+            hit = sum(1 for _, base in sidecar_orphans(names) if base in deleted or base in stems)
+            if hit:
+                n += hit
+                where.append(d)
+        if not n:
+            return
+        here = os.path.normcase(self.cur.path()).rstrip("\\/") + os.sep
+        if all((os.path.normcase(d).rstrip("\\/") + os.sep).startswith(here) for d in where):
+            cmd_ = "sidecars"
+        else:
+            cmd_ = "sidecars in %s" % where[0] if len(where) == 1 else "sidecars all"
+        print(T.hint("  %d .xmp sidecar%s of %s still there. To list and delete %s:  %s" % (
+            n, "" if n == 1 else "s", "that photo is" if n == 1 else "those photos are", "it" if n == 1 else "them", cmd_)))
+
     def do_inactive(self, arg):
         """inactive <age> [here|all|in <#|folder>] [system] [n]   folders where no file changed for that long (1.12)
                  1.12.6: Windows, program and app-data folders are left out; add  system  to include them.
@@ -31198,7 +31412,7 @@ help asst off   (in the main window) closes the assistant; it also closes when y
               " (help limit) | more [n] (the next 20 rows of the list on screen) | all (every row)" % (C["b"], C["x"]))
         print("%sOpen    %s  open <#|path> (default app / folder) | show <#|path> (Explorer, item selected)"
               "   - from any numbered list" % (C["b"], C["x"]))
-        print("%sAnalyse %s  top [n] | old [6m|2y] [n] | find <pattern> [exc <folders>] | ext | age | hogs | offenders | info | diff [n]"
+        print("%sAnalyse %s  top [n] | old [6m|2y] [n] | find <pattern> [exc <folders>] | ext | age | hogs [xmp [clear]] | offenders | info | diff [n]"
               % (C["b"], C["x"]))
         builtins.print(T.c("meta", "-- Find clutter --"))
         print("%sFind    %s  scour <name words> [exact] [in here|#|folder] (folders by name) | inactive <12m|2y> [all]"
@@ -31206,6 +31420,7 @@ help asst off   (in the main window) closes the assistant; it also closes when y
         print("%sClean   %s  empty [all] [near] [system] | dupes [all] [min 1MB] [system] [names|one] | dupes keep <#|old|new|in ..|one|names|all>"
               " | dupes star/unstar <#s> | dupes more | dupes show all | dupes clean/move | similar [all]"
               % (C["b"], C["x"]))
+        print("          sidecars [all] [clear] (.xmp files whose photo is gone; whole scan: hogs xmp)")
         print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
         print("%sDocs    %s  docs [pdf|word|excel|ppt|text] [n] [size] [name] [Ny] [new|old|name] [all] [contains <keywords>]"
               % (C["b"], C["x"]))
