@@ -1,9 +1,18 @@
-# dsize – project handover (v2.2.6, 2026-12-30)
+# dsize – project handover (v2.2.7, 2027-01-01)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
 **Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 2.2.7 (find sizes, sidecars, Ultra mode)
+- `Browser.parseline` makes the command lower case (also for Tab); option words are lowered by each command.
+- Ultra mode (setting `ultra`, opt-in, only named in `help adv`, `help ultra` and the manual's command index): `ultra_expand(line, there)` writes the full line before `onecmd` looks at it, so no command knows about it. Tables: `ULTRA_CMDS`, `ULTRA_ARGS` (`_Ux`), `ULTRA_RENAME`. **A new command or option word needs an entry there**; `TestUltra` fails when a command has no short form, or a short form has two meanings.
+- Typed phrases: always ask with `typed_form(phrase)` and compare with `typed_ok(ans, phrase)`.
+- Assistant: `_asst_live` (thread, Ultra mode only) reads the line while it is typed and writes the full command (`full` in asst-<id>.json). It must not print or swap sys.stdout, hence `_help_text`.
+- `find`: `_split_sizes` cuts out min / max, `_find_on_disk` walks the disk. `_exc_node` tries the current folder first for `\name`.
+- `CopyClock` (`COPY_CLOCK`) measures copy, hash and read-back; `SlowTip.arm(..., gain, caveat, when)` takes a function for the gain, and `when` may answer "later".
+- `sidecar_owners(names)`: the photo of each .xmp file.
 
 ## New in 2.2.6 (speed tips)
 - `SlowTip.arm(how, gain, caveat, when)` right before the work starts (after the question), `SlowTip.off()` when it ends; `onecmd` resets it. `Live` and `Waiting` ask `take()` while they draw. Add a tip only for a way that was measured to be faster. `typed_with(word, verbs, generic)` builds the line from what was typed.

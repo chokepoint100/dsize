@@ -4,6 +4,25 @@ All notable changes to dsize are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow `MAJOR.MINOR`; fix-only releases after a Windows test add a third number (`1.9.1`).
 Each entry lists what changed, why, and how it was tested.
 
+## [2.2.7] - 2027-01-01
+
+### Added
+- **`find` by size**: `find .jpg min 500KB`, `find .mp4 min 1MB max 50MB`, also together with `exc`. Below the 10 MB that the scan lists, dsize reads the folder on the disk. Like `ls files deep`, it then leaves system and app files out.
+- When `find` has no big match but smaller files have that name, it says how many, and the line that lists them. That look takes 3 seconds at most.
+- Tab and `exc` take a folder with a backslash in front as the one in the current folder: `find .mp4 exc \old_download`. Only when there is none is it the folder at the top of the drive. Tab also reads relative paths from the folder on screen.
+- An expert mode with short commands, off by default: `help ultra`.
+
+### Changed
+- **`sidecars` lists every `.xmp` file** here and below, each with the photo it belongs to. The ones whose photo is gone are now `sidecars orphans`, and `sidecars orphans clear` deletes them (list, typed phrase, Recycle Bin). `hogs xmp` and `hogs xmp orphans [clear]` do the same for the whole scan. `sidecar`, `orphan` and `orphans` work as well. `sidecars clear` and `hogs xmp clear` no longer delete anything: they name the new command.
+- **Dee's tip about `fast` for copies** promised "up to 3 times as fast", which was not true on every PC: Windows often still has the new copy in memory, and then the check costs little. dsize now measures the check in the running copy. The tip comes only when `fast` would save at least a quarter of the time, and it names the measured share.
+
+### Fixed
+- **Commands work in capitals**: `UNDO` was "Unknown command". Typed phrases must still be exact.
+- `ticked` without a file no longer picks the page that `print help` wrote.
+
+### Tested
+- 15 new tests (567 in all). `tools/bench_copy.py` times the checked and the fast copy. Windows retest: windows-retest-2.2.7.md.
+
 ## [2.2.6] - 2026-12-30
 
 ### Added

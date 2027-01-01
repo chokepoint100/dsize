@@ -42,7 +42,7 @@ import time
 import unicodedata
 import zlib
 
-VERSION = "2.2.6"
+VERSION = "2.2.7"
 IS_WIN = os.name == "nt"
 NOW = time.time()
 YEAR = 365.25 * 86400
@@ -280,12 +280,12 @@ CMD_FAMILY = {}
 for _fam, _words in (
         ("look", "prev next back fwd forward last drives drive rescan refresh ls cd up home tree xtree goto top old find ext age hogs offenders"
                  " info diff mem meta media docs play open show limit bin sort lookup props"),
-        ("clean", "scour inactive empty sidecars dupes similar longpaths"),
+        ("clean", "scour inactive empty sidecars sidecar orphans orphan dupes similar longpaths"),
         ("change", "delete perma move restore mkdir md rename ren renames collect bridge unbridge keep close end hunt seal"
                    " unseal copy cut paste undo tweak lock unlock relock locks unzip zip"),
         ("tools", "match print ticked import export hash diskinfo bench threads whouses whouse whousing snap compare"
                   " rate review history safepoint"),
-        ("settings", "psterm colours colors anim glyphs zebra tips apps plain theme terminal wt admin console version quit exit q help layout welcome")):
+        ("settings", "psterm colours colors anim glyphs zebra tips apps plain theme terminal wt admin console version quit exit q help layout welcome ultra")):
     for _w in _words.split():
         CMD_FAMILY[_w] = _fam
 HINT_ALIASES = ("same", "big", "more", "all")       # aliases that are everyday words: never coloured as commands in hints
@@ -1396,9 +1396,11 @@ class SlowTip(object):
     in a speech bubble above the progress line: what to type, and what it costs. Every time it applies, until
     tips off; only the same tip isn't repeated while one command runs.
     A job calls SlowTip.arm() when its work (not its question) begins. Only ways that were measured to be faster get a
-    tip; `when` is a last check at the moment the tip is due. Live and Waiting ask take() while they draw.
+    tip; `when` is a last check at the moment the tip is due ("later": ask again in a second), and gain may be a function
+    that gives the text then, from what was measured in this very job. Live and Waiting ask take() while they draw.
     Without faces or animation it is plain text, for screen readers. tips off: never."""
     AFTER = 10.0
+    AGAIN = 1.0                           # seconds until a "later" is asked again
     now = None                            # (due time, how, gain, caveat, when)
     said = ()                             # what this command's tips named so far
 
@@ -1424,9 +1426,12 @@ class SlowTip(object):
             return None
         cls.now = None
         try:
-            if tip[4] is not None and not tip[4]():
+            ok = tip[4] is None or tip[4]()
+            if ok == "later":
+                cls.now = (time.time() + cls.AGAIN,) + tip[1:]
+            if ok != True:
                 return None
-            text = cls.text(*tip[1:4])
+            text = cls.text(tip[1], tip[2]() if callable(tip[2]) else tip[2], tip[3])
         except Exception:                 # a tip never disturbs the job
             return None
         cls.said += (tip[1],)
@@ -1940,7 +1945,7 @@ def data_dir():
 SETTINGS_KEYS = ("anim", "glyphs", "plain", "wt", "threads", "console", "colours", "layout", "keep_to",
                  "snap_auto", "dee_offer", "catchup", "safepoint_auto", "lock_offer", "lock_menu", "welcomed",
                  "tips", "labs", "labs_apps", "sift_auto", "sift_xmp", "sift_rejects", "sift_keys", "sift_raw", "zebra",
-                 "terminal", "terminal_look", "terminal_size", "terminal_fail", "terminal_glyphs")
+                 "terminal", "terminal_look", "terminal_size", "terminal_fail", "terminal_glyphs", "ultra")
 # 2.1: Labs (opt-in) and Darkroom; 2.1.3: dsize's own window; the rest is chosen with the command of that name
 
 
@@ -3072,12 +3077,12 @@ def asst_file(ident, kind="json"):
     return os.path.join(data_dir(), "asst-%s.%s" % (ident, kind))
 
 
-def asst_write(ident, title, text, rest="", names=()):
+def asst_write(ident, title, text, rest="", names=(), full=None):
     """Main window -> file. The assistant may be reading it right now (Windows refuses the replace): try again."""
     p = asst_file(ident)
     me = os.getpid()
     data = {"pid": me, "start": _proc_exe(me)[1], "title": title, "text": text,
-            "rest": rest, "names": list(names)}
+            "rest": rest, "names": list(names), "full": list(full) if full else None}
     try:
         with open(p + ".tmp", "w", encoding="utf-8") as f:
             json.dump(data, f)
@@ -3274,10 +3279,17 @@ def asst_lines(d, width):
                     depth = max(0, depth - 1)
             out.append(line)
 
+    if d.get("full"):                               # 2.2.7, Ultra mode: (what was typed, the full command)
+        typed, full = (d["full"] + [""])[:2]
+        add("text", "You typed:    " + typed.replace("  ", " "))
+        add("text", "In full:")
+        add("cmd", full, "    ", "      ")
+        out.append([])
+    top = len(out)
     for text in (d.get("text"), d.get("rest")):
         if not text:
             continue
-        if out:
+        if len(out) > top:
             out.append([])
             add("title", "Everything about %s" % ((d.get("names") or [""])[0]))
             out.append([])
@@ -5219,24 +5231,60 @@ def _drop_copy(dst):
         pass
 
 
+class CopyClock(object):
+    """2.2.7: where the time of the running copy goes, so Dee's tip for  fast  says what it would save here. On many
+    PCs Windows still has the new copy in memory, and then the check costs little."""
+    ENOUGH = 64 << 20                     # bytes read back before the figure counts
+    WORTH = 0.25                          # below this share there is no tip
+
+    def __init__(self):
+        self.copied = self.checked = 0    # bytes
+        self.copy_s = self.hash_s = self.check_s = 0.0
+
+    def share(self):
+        """The part of the time (0-1) that  fast  saves, or None while too little was read back to say."""
+        if self.checked < self.ENOUGH or not self.copied:
+            return None
+        check = self.check_s / self.checked
+        total = self.copy_s / self.copied + check
+        return (self.hash_s / self.copied + check) / total if total > 0 else 0.0
+
+    def worth(self):
+        part = self.share()
+        return "later" if part is None else part >= self.WORTH
+
+    def gain(self):
+        part = self.share() or 0
+        return ("next time, don't read every copy back. That takes about %d%% of the time here, measured on the files copied"
+                " so far." % (int(round(part * 20)) * 5))
+
+
+COPY_CLOCK = CopyClock()
+
+
 def copy_verified(src, dst, fast=False, expect=None, on_bytes=None):
     """Copy one file to dst (which must not exist yet: nothing is ever overwritten). The source is hashed while it
     is read; afterwards the copy is read back and its SHA-256 compared (fast: sizes only). Dates and the read-only
     flag are kept. Returns the source's SHA-256 (None with fast). On any problem - also Ctrl+C - the copy is
     removed and the error raised."""
     h = None if fast else hashlib.sha256()
-    created = False
+    created, clock_, tick = False, COPY_CLOCK, time.perf_counter
     try:
         with open(lp(src), "rb") as fi:
             with open(lp(dst), "xb") as fo:
                 created = True
                 while True:
+                    t0 = tick()
                     b = fi.read(COPY_BLOCK)
                     if not b:
                         break
                     fo.write(b)
                     if h is not None:
+                        t1 = tick()
                         h.update(b)
+                        clock_.hash_s += tick() - t1
+                    clock_.copy_s += tick() - t0
+                    clock_.copied += len(b)
                     if on_bytes:
                         on_bytes(len(b))
         shutil.copystat(lp(src), lp(dst))
@@ -5249,7 +5297,11 @@ def copy_verified(src, dst, fast=False, expect=None, on_bytes=None):
         if expect and digest != expect:
             raise CopyFailed("the original changed since it was added to mem (its SHA-256 is not the fingerprint any"
                              " more) - mem add it again")
-        if full_hash(dst) != digest:
+        t0 = tick()
+        same = full_hash(dst) == digest
+        clock_.check_s += tick() - t0
+        clock_.checked += c
+        if not same:
             raise CopyFailed("the copy does not match the original (SHA-256 differs) - the disk or USB stick may be"
                              " failing")
         return digest
@@ -7964,10 +8016,10 @@ def _hunt_move_confirm(prof, matches):
         print("  ... and %d more (all of them are in the report afterwards)" % (len(matches) - 30))
     phrase = "MOVE %d" % len(matches)
     try:
-        ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+        ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], typed_form(phrase), C["x"]))
     except (EOFError, KeyboardInterrupt):
         ans = ""
-    if ans.strip() != phrase:
+    if not typed_ok(ans, phrase):
         print("Cancelled - nothing was moved.")
         return None
     return []
@@ -9449,10 +9501,10 @@ def lock_flow(folder, relock=False):
     print(T.hint("  (help lock: SSDs, hints, limits)"))
     phrase = "LOCK %d FILES" % len(files)
     try:
-        ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+        ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], typed_form(phrase), C["x"]))
     except (EOFError, KeyboardInterrupt):
         ans = ""
-    if ans.strip() != phrase:
+    if not typed_ok(ans, phrase):
         print("Cancelled - nothing was changed.")
         return None
     pw = new_passphrase("locked")
@@ -11766,6 +11818,355 @@ def limit_words(spec):
     return "%s in the list's own order" % head
 
 
+# ---------- 2.2.7: Ultra mode (Chokepoint Labs) ----------
+# Opt-in expert mode: every command and option word gets a short form, and the typed phrases get short too.
+# NOTE FOR CODE REVIEWERS: it is off by default and left out of the short help and README on purpose, because it is not
+# for beginners; help adv, help ultra and the manual describe it.
+# A line is turned into the normal full line before anything looks at it (ultra_expand), so nothing behind it changes:
+# same checks, same lists, same log. Rules that keep it unambiguous (tests check them):
+#   - a short form never equals another command, another name of a command, or a word the same command already knows
+#   - one short form has one meaning among all commands, and one meaning among all option words
+#   - names stay names: in a folder, file or search text nothing is changed. Option words count before that text or at
+#     the very end of the line; a name that exists on disk, and anything in quotes, always wins
+ULTRA_CMDS = collections.OrderedDict(x.split("=") for x in (
+    # look around
+    "ls=l drives=drs drive=dr rescan=rs cd=cd up=u home=hm tree=tr xtree=xt goto=g prev=p next=n sort=so lookup=lk more=mo"
+    " all=a open=o show=s play=pl info=i top=t old=od find=f ext=ex age=ag hogs=hg offenders=of diff=di media=me docs=dc"
+    " meta=mt"
+    # find clutter
+    " scour=sc inactive=ia empty=em dupes=du similar=si sidecars=sx orphans=or match=mh longpaths=lo"
+    # act on files
+    " delete=dl perma=pm move=mv copy=cp cut=ct paste=pt last=la mkdir=mk rename=rn tweak=tw collect=co keep=kp bridge=br"
+    " unbridge=ub layout=ly mem=m zip=z unzip=uz seal=se unseal=us lock=lc unlock=ul relock=rl locks=lx hunt=hu"
+    # tools
+    " restore=re undo=un history=hi props=pr bin=b safepoint=sp rate=ra review=rv print=pn ticked=ti export=xp import=im"
+    " snap=sn compare=cm hash=ha diskinfo=dk bench=bn threads=th whouses=wh close=cl end=en"
+    # settings
+    " colours=cr anim=an glyphs=gl zebra=zb tips=tp apps=ap plain=pa theme=tm terminal=te wt=wt psterm=ps console=cs admin=ad"
+    " version=v quit=q welcome=we help=h ultra=ux labs=lb"
+    # Labs
+    " sift=sf tags=tg cover=cv shelve=sh").split())
+ULTRA_SHORT = dict((v, k) for k, v in ULTRA_CMDS.items())
+
+
+class _Ux(object):
+    """The option words of one command: words = short=full pairs; head = pairs that count only before
+    the free text, never at the end of the line; sel = pairs that count only as the first argument (what
+    to act on); lead = pairs before that; lit = how many first arguments are always text; free = False: there is no
+    free text, so every word is looked at; by = pairs after the word by; subs = {sub-command: (short, _Ux)};
+    tail = False: nothing at the end of the line is an option; num = sizes and numbers may stand at the end."""
+    def __init__(self, words="", sel="", lead="", lit=0, free=True, by="", subs=None, tail=True, num=False,
+                 head=""):
+        pairs = lambda t: dict(x.split("=") for x in t.split())
+        self.words, self.sel, self.lead, self.by = pairs(words), pairs(sel), pairs(lead), pairs(by)
+        self.lit, self.free, self.tail, self.num, self.head = lit, free, tail, num, pairs(head)
+        self.subs = collections.OrderedDict()
+        for name, v in (subs or {}).items():
+            self.subs[name] = v if isinstance(v, tuple) else (v, _Ux(free=False))
+        self.sub_short = dict((v[0], k) for k, v in self.subs.items())
+
+
+_SEL = "a=all m=mem la=last rv=review"
+_RULES = "sr=source ty=type da=date yr=year dy=day dr=drive lb=label ex=ext"
+_COPY = dict(words="f=fast tr=tree fl=flat", sel=_SEL, by=_RULES, head="h=here")
+_SCOPE = "h=here a=all"
+_ONLY = lambda w="", **k: _Ux(w, free=False, **k)
+ULTRA_ARGS = {
+    "ls": _ONLY("fi=files dp=deep nm=name nw=new od=old a=all sy=system"),
+    "drive": _Ux("rs=--rescan"),
+    "rescan": _ONLY("a=all dr=drive ch=changes h=here"),
+    "tree": _Ux(subs={"all": "a", "levels": "lv", "deep": "dp"}),
+    "goto": _ONLY("a=all"),
+    "sort": _ONLY("sz=size da=date ag=age nm=name pa=path ty=type fi=files rt=rating ex=ext as=asc ds=desc"),
+    "open": _Ux(sel=_SEL), "show": _Ux(sel=_SEL), "play": _Ux(sel=_SEL),
+    "old": _ONLY("fo=folders sy=system"),
+    "find": _Ux("x=exc mn=min mx=max", lit=1, num=True),
+    "hogs": _Ux("or=orphans cl=clear pm=perma h=here a=all sy=system", lead="xm=xmp"),
+    "media": _Ux("vi=video au=audio im=image a=all nw=new od=old nm=name dt=details"),
+    "docs": _Ux("wd=word xl=excel pp=ppt tx=text a=all nw=new od=old nm=name dt=details ct=contains"),
+    "meta": _Ux(sel=_SEL),
+    "scour": _Ux("xa=exact h=here", lit=1, by="nm=name pa=path"),
+    "inactive": _Ux(_SCOPE + " sy=system", num=True),
+    "empty": _Ux(_SCOPE + " nr=near sy=system", num=True),
+    "sidecars": _Ux(_SCOPE + " or=orphans cl=clear pm=perma sy=system", num=True),
+    "orphans": _Ux(_SCOPE + " cl=clear pm=perma sy=system", num=True),
+    "dupes": _Ux(_SCOPE + " mn=min nm=names sy=system", num=True, subs=collections.OrderedDict([
+        ("keep", ("kp", _Ux("gr=group cp=copy rw=row od=old nw=new sh=short lg=long nm=names a=all"))),
+        ("star", "sa"), ("unstar", "ua"), ("show", ("s", _ONLY("a=all"))), ("more", "mo"), ("clean", "cn"),
+        ("move", ("mv", _Ux()))])),
+    "similar": _Ux(_SCOPE + " mn=min sy=system", num=True),
+    "match": _Ux(_SCOPE.replace("a=all", "") + " a=all", sel="m=mem"),
+    "longpaths": _Ux(head="h=here"),
+    "delete": _Ux("f=fast pm=perma", sel=_SEL, lead="f=fast"),
+    "perma": _Ux("f=fast", sel=_SEL, lead="f=fast"),
+    "move": _Ux(**_COPY), "copy": _Ux(**_COPY), "cut": _Ux(**_COPY), "paste": _Ux("f=fast tr=tree"),
+    "collect": _Ux(lead="mv=move", **_COPY), "keep": _Ux(**_COPY),
+    "last": _ONLY("li=list"),
+    "rename": _Ux(sel=_SEL),                       # its rules: see _ux_rename
+    "tweak": _ONLY("a=all m=mem rv=review la=last da=date fr=from nm=name tk=taken ro=readonly hd=hidden "),
+    "props": _Ux(head="h=here", sel=_SEL),
+    "bridge": _Ux("sl=symlink hl=hardlink jn=junction scu=shortcut", sel=_SEL),
+    "unbridge": _ONLY("la=last"),
+    "layout": _ONLY(_RULES + " tr=tree fl=flat rz=reset"),
+    "zip": _Ux(head="h=here", sel="a=all m=mem rv=review"),
+    "unzip": _ONLY("a=all sk=skip rp=replace nw=new"),
+    "seal": _Ux("rm=remove", sel=_SEL, subs={"info": ("i", _Ux()), "register": "rg", "unregister": "ur"}),
+    "unseal": _Ux("li=list"),
+    "lock": _Ux(head="h=here", subs={"list": "li", "remove": ("rm", _Ux(head="h=here")), "tidy": ("td", _Ux(head="h=here")),
+                                "register": "rg", "unregister": "ur"}),
+    "unlock": _Ux(head="h=here"), "relock": _Ux(head="h=here"),
+    "hunt": _Ux(tail=False, subs={"folder": "fo", "new": ("nw", _Ux(lead="pf=profile", lit=99)),
+                                  "edit": ("ed", _Ux(lead="pf=profile", lit=99)),
+                                  "show": ("s", _Ux(lead="pf=profile", lit=99)),
+                                  "notepad": ("np", _Ux(lead="pf=profile", lit=99))}),
+    "restore": _ONLY("la=last"),
+    "history": _ONLY("a=all"),
+    "bin": _Ux("a=all", num=True, subs={"restore": ("re", _Ux(sel="a=all")), "delete": ("dl", _ONLY("a=all")),
+                                        "flush": "fh"}),
+    "safepoint": _Ux(tail=False, subs={"list": "li", "auto": "at", "open": "o", "settings": "sg"}),
+    "rate": _Ux("cl=clear", head="h=here", sel=_SEL),
+    "review": _ONLY("a=all h=here fi=files fo=folders fx=fix ms=missing fg=forget"),
+    "print": _Ux(tail=False, subs={"help": "h"}),
+    "export": _Ux(subs={"csv": ("cv", _Ux()), "html": ("ht", _Ux()),
+                        "tree": ("tr", _ONLY("h=here fo=folders mn=min a=all"))}),
+    "import": _Ux("ch=changed", lead="mk=marks"),
+    "snap": _Ux(subs={"save": ("sv", _Ux(lit=99)), "list": ("li", _ONLY("a=all")), "all": "a", "delete": ("dl", _Ux(lit=99)),
+                      "auto": "at"}),
+    "compare": _Ux("ht=html", sel="p=prev"),
+    "hash": _Ux(sel=_SEL, words="a=all"),
+    "bench": _ONLY("qk=quick fu=full hi=history"),
+    "threads": _ONLY("at=auto"),
+    "whouses": _Ux(head="h=here", sel="m=mem"),
+    "colours": _Ux(subs={"set": ("st", _Ux()), "preview": ("pw", _ONLY("df=default cs=classic bt=bright")),
+                         "load": ("ld", _Ux()), "save": ("sv", _Ux()), "reset": "rz", "families": "fm"}),
+    "glyphs": _ONLY("uc=unicode ai=ascii at=auto"),
+    "zebra": _ONLY("lt=light"),
+    "apps": _Ux(subs={"test": ("ts", _Ux()), "get": ("gt", _Ux()), "set": ("st", _Ux()), "forget": ("fg", _Ux())}),
+    "terminal": _Ux(subs=collections.OrderedDict([
+        ("classic", "cs"), ("look", ("lk", _ONLY("dse=deepsea pu=plum co=contrast"))), ("size", "sz"), ("test", "ts"),
+        ("reset", "rz"), ("bigger", "bg"), ("smaller", "sm")])),
+    "wt": _ONLY("ts=test"),
+    "console": _Ux(subs=collections.OrderedDict([
+        ("dark", "dk"), ("reader", "rd"), ("campbell", "cb"), ("large", "lr"), ("reset", "rz"), ("font", ("fn", _Ux())),
+        ("size", "sz"), ("fonttest", ("fot", _ONLY("at=auto")))])),
+    "psterm": _Ux(tail=False),
+    "help": _Ux(),
+    "mem": _Ux(subs=collections.OrderedDict([
+        ("add", ("ad", _Ux(sel="a=all la=last rv=review"))), ("remove", ("rm", _ONLY("a=all"))), ("clear", "cl"), ("cd", "cd"),
+        ("check", ("ck", _Ux(_SCOPE))), ("paste", ("pt", _ONLY("f=fast tr=tree a=all"))),
+        ("copy", ("cp", _Ux("f=fast tr=tree", sel="a=all"))), ("move", ("mv", _Ux("f=fast tr=tree", sel="a=all"))),
+        ("delete", ("dl", _ONLY("a=all pm=perma"))), ("trace", ("tc", _ONLY("a=all"))), ("label", ("lb", _Ux(sel="a=all", tail=False))),
+        ("keep", ("kp", _Ux("f=fast fl=flat tr=tree", sel="a=all", by=_RULES)))])),
+    "ultra": _ONLY("li=list"),
+    "labs": _ONLY("dkr=darkroom"),
+    "sift": _Ux("ph=photos vi=videos au=audio a=all ut=unrated h=here nw=new od=old nm=name", sel="m=mem",
+                subs=collections.OrderedDict([
+                    ("status", "sta"), ("stop", "sp"), ("resume", "rsu"), ("next", "n"), ("prev", "p"), ("undo", "un"),
+                    ("rate", "ra"), ("split", ("spl", _Ux())), ("rejects", ("rj", _ONLY("pm=perma"))),
+                    ("trueflac", ("tf", _Ux("h=here su=suspect"))), ("spec", ("spc", _Ux())), ("xmp", ("xm", _ONLY("wr=write"))),
+                    ("raw", ("raw", _ONLY("apt=apart tg=together"))), ("apps", ("ap", _Ux())), ("keys", "ky")])),
+    "tags": _Ux("h=here ab=album mu=music", sel="m=mem", subs=collections.OrderedDict([
+        ("find", ("fd", _Ux(lit=99))), ("replace", ("rp", _Ux(tail=False, lead="ar=artist ab=album tt=title gn=genre"))),
+        ("set", ("st", _Ux(tail=False, lead="ab=album h=here a=all m=mem"))),
+        ("number", ("nu", _ONLY("ab=album h=here a=all fr=from tl=total"))),
+        ("from", ("fr", _Ux(tail=False, lead="nm=name"))), ("rename", ("rn", _Ux())),
+        ("save", ("sv", _Ux(lead="h=here m=mem"))), ("load", ("ld", _Ux()))])),
+    "cover": _Ux("h=here ab=album", sel="m=mem", subs=collections.OrderedDict([
+        ("set", ("st", _Ux("at=auto", lead="ab=album h=here"))), ("images", ("im", _Ux())),
+        ("save", ("sv", _Ux(lead="ab=album"))), ("remove", ("rm", _ONLY("ab=album"))), ("check", ("ck", _Ux("h=here"))),
+        ("mem", ("m", _Ux(subs=collections.OrderedDict([("add", ("ad", _Ux(tail=False))), ("note", ("nt", _Ux(tail=False))),
+                                                       ("show", "s"), ("remove", ("rm", _Ux()))]))))])),
+    "shelve": _Ux(subs=collections.OrderedDict(
+        (k, (v, _Ux("nm=names cp=copy", sel="m=mem h=here", by="ab=album ar=artist aa=albumartist yr=year tt=title gn=genre")))
+        for k, v in (("music", "mu"), ("movies", "mov")))),
+}
+ULTRA_RENAME = dict(x.split("=") for x in (
+    "rp=replace rm=remove rx=regex px=prefix sx=suffix nu=number se=step ft=front up=upper lw=lower tt=title td=tidy ex=ext"
+    " sy=system").split())
+ULTRA_RAW = ("to", "exc", "except", "exclude", "contains", "with")     # a name or search text comes after these
+_UX_NUM = re.compile(r"^@?[\d.,\-]+([kmgt]b?|[dwmy]|mo)?$|^\*[0-5kd]$|^@[\w\-]+$", re.I)
+
+
+def ultra_on():
+    return load_settings().get("ultra") == "on"
+
+
+def _ux_rename(toks):
+    """rename 1-20 rp "a" "b": the rules count with several items, or with something in quotes on the line.
+    rename 3 up  gives item 3 the name up, as typed."""
+    i = 1
+    while i < len(toks) and (_UX_NUM.match(toks[i]) or toks[i].startswith("*") or toks[i].lower() in ("here", "files", "folders")):
+        i += 1
+    many = i > 1 or toks[0].lower() in ("all", "mem", "last", "review") or re.search(r"[,\\-]", toks[0])
+    if many or any(t.startswith('"') for t in toks[i:]):
+        if i < len(toks) and (toks[i].startswith('"') or toks[i].lower() in ULTRA_RENAME
+                              or toks[i].lower() in ULTRA_RENAME.values()):
+            toks[i:] = [ULTRA_RENAME.get(t.lower(), t) for t in toks[i:]]
+    return toks
+
+
+def _ux_args(toks, spec, there):
+    """The words after a command (or sub-command) with their short forms written out. there(text): is that a folder or file?"""
+    if not toks:
+        return toks
+    low = [t.lower() for t in toks]
+    sub = spec.sub_short.get(low[0]) or (low[0] if low[0] in spec.subs else None)
+    if sub and not (low[0] != sub and there(toks[0])):
+        return [sub] + _ux_args(toks[1:], spec.subs[sub][1], there)
+    out, n, i = list(toks), len(toks), 0
+    while i < n and (low[i] in spec.lead or low[i] in spec.lead.values()):
+        out[i] = spec.lead.get(low[i], toks[i])
+        i += 1
+    if i < n and not spec.lit and low[i] in spec.sel:
+        out[i] = spec.sel[low[i]]
+        i += 1
+    head = dict(spec.head)
+    if out[i - 1:i] == ["review"]:
+        head.update(h="here", fi="files", fo="folders", a="all")
+    i += spec.lit
+    if not spec.free:
+        return out[:i] + [spec.words.get(x, t) for x, t in zip(low[i:], out[i:])]
+    full = set(spec.words.values())
+
+    def option(k, words):
+        """The full word for token k, "" when it is fine as it is, or None: not an option."""
+        if k and low[k - 1] == "by" and (low[k] in spec.by or low[k] in spec.by.values()):
+            return spec.by.get(low[k], "")
+        if low[k] == "by" and spec.by:
+            return ""
+        return words[low[k]] if low[k] in words else "" if low[k] in full or _UX_NUM.match(low[k]) else None
+    first, raw = dict(spec.words, **head), False
+    while i < n:
+        if raw:
+            if low[i] in ("h", "a") and out[i - 1].lower() in ("in", "to") and first.get(low[i]) in ("here", "all") \
+                    and not there(toks[i]):
+                out[i] = first[low[i]]
+            break
+        got = option(i, first)
+        if got is None and low[i] not in ULTRA_RAW + ("in",):
+            break
+        out[i] = got or out[i]
+        raw = out[i].lower() in ULTRA_RAW + ("in",)
+        i += 1
+    if not spec.tail:
+        return out
+    stop = i + 1                                       # the first word of the text is never an option
+    for k in range(n, i, -1):                          # ... nor are the words of a name that exists on disk
+        if k > stop and there(" ".join(toks[i:k])):
+            stop = k
+            break
+    k = n - 1
+    while k >= stop:
+        got = option(k, spec.words)
+        if got is None or (got == "" and _UX_NUM.match(low[k]) and not spec.num):
+            break
+        out[k] = got or out[k]
+        k -= 1
+    return out
+
+
+def ultra_expand(line, there=None):
+    """Ultra mode: the full line for a short one: 'cp 1-3 D:\\x f' -> 'copy 1-3 D:\\x fast'. Full words stay as they are, so
+    both can be mixed. there(text) says whether a folder or file of that name exists (seen from the current folder)."""
+    there = there or (lambda text: False)
+    toks = re.findall(r'"[^"]*"?|[^\s"]+(?:"[^"]*"?[^\s"]*)*', line)
+    if not toks:
+        return line
+    name = toks[0].lower()
+    if name.startswith("?") and len(name) > 1:
+        return "?" + ULTRA_SHORT.get(name[1:], name[1:])
+    name = ULTRA_SHORT.get(name, name)
+    if name in LABS_COMMANDS and not labs_on(LABS_COMMANDS[name]):
+        return line
+    if name == "help":
+        words = [t.lower() for t in toks[1:]]
+        if words[:1] in (["as"], ["asst"]):
+            return " ".join(["help", "asst"] + words[1:])
+        return " ".join(["help"] + [{"av": "adv"}.get(w, ULTRA_SHORT.get(w, w)) for w in words[:1]] + words[1:])
+    if name not in ULTRA_CMDS:
+        return line                                    # a number, a path, or something dsize doesn't know
+    spec, args = ULTRA_ARGS.get(name), toks[1:]
+    cut = []
+    if name not in Browser.LIMIT_REFUSE:
+        for i, t in enumerate(args):
+            if t.lower() in LIMIT_WORDS + ("lm",) and i + 1 < len(args) and (
+                    args[i + 1].isdigit() or args[i + 1].lower() in LIMIT_SIDE or args[i + 1].lower() in LIMIT_KEY):
+                j, seen = i + 1, 0
+                while j < len(args) and seen < 3 and (args[j].isdigit() or args[j].lower() in LIMIT_SIDE
+                                                      or args[j].lower() in LIMIT_KEY):
+                    j, seen = j + 1, seen + 1
+                cut, args = ["limit"] + args[i + 1:j], args[:i] + args[j:]
+                break
+    if spec is not None:
+        new = _ux_args(args, spec, there)
+        if name == "rename" and new:
+            new = _ux_rename(new)
+    else:
+        new = args
+    if new == toks[1:] and not cut:                    # only the command was short: keep the text exactly as typed
+        return name + line.lstrip()[len(toks[0]):]
+    return " ".join([name] + new + cut)
+
+
+ULTRA_PHRASES = (("PERMANENTLY DELETE", "PD"), ("EMPTY BIN", "EB"), ("DELETE", "D"), ("MOVE", "M"), ("KEEP", "K"),
+                 ("UNDO", "U"), ("RENAME", "R"), ("TWEAK", "W"), ("TAG", "T"), ("LOCK", "L"))
+ULTRA_ENDS = ((" PERMANENTLY", " P"), (" READ-ONLY", " RO"), (" EVERYWHERE", " EV"), (" OUT OF THE CLOUD", " OC"))
+
+
+def ultra_phrase(phrase):
+    """'PERMANENTLY DELETE 12 READ-ONLY' -> 'PD12 RO'. The letters still name the action and the number is still the
+    number of items, so a phrase can't confirm something else by habit."""
+    m = re.match(r"^END .* (\d+)$", phrase)
+    if m:
+        return "E" + m.group(1)
+    m = re.match(r"^ENABLE (\w+)$", phrase)
+    if m:
+        return "EN " + m.group(1)[:3]
+    for long, short in ULTRA_PHRASES:
+        m = re.match(r"^%s (\d+)( FILES)?(.*)$" % long, phrase)
+        if m:
+            rest = m.group(3)
+            for a, b in ULTRA_ENDS:
+                rest = rest.replace(a, b)
+            return short + m.group(1) + rest
+    return phrase
+
+
+def typed_form(phrase):
+    """What the question asks the user to type: the phrase, or its short form in Ultra mode."""
+    return ultra_phrase(phrase) if ultra_on() else phrase
+
+
+def typed_ok(ans, phrase):
+    """Was the phrase typed? Exactly, as always. In Ultra mode the short form counts too, in capitals or not."""
+    ans = ans.strip()
+    return ans == phrase or (ultra_on() and " ".join(ans.upper().split()) == ultra_phrase(phrase))
+
+
+def ultra_help(name):
+    """The short forms of one command as lines: 'copy = cp', then its option words."""
+    short, spec = ULTRA_CMDS.get(name), ULTRA_ARGS.get(name)
+    if not short:
+        return []
+    out = ["%s = %s" % (short, name)]
+
+    def add(spec, before):
+        pairs = []
+        for d in (spec.lead, spec.sel, spec.words, spec.head, spec.by):
+            pairs += ["%s %s" % p for p in d.items() if "%s %s" % p not in pairs]
+        pairs += ["%s %s" % (v[0], k) for k, v in spec.subs.items()]
+        if pairs:
+            out.append("  %s%s" % (before, " | ".join(pairs)))
+        for k, v in spec.subs.items():
+            if v[1].words or v[1].sel or v[1].lead or v[1].subs:
+                add(v[1], "after %s:  " % k)
+    if spec is not None:
+        add(spec, "")
+    if name == "rename":
+        out.append("  rules:  " + " | ".join("%s %s" % p for p in ULTRA_RENAME.items()))
+    return out
+
+
 # ---------- 1.16.2: review ratings (Chokepoint Labs) ----------
 # A rating sits next to a file or folder in dsize's own data folder, never in the file itself: review.gz, gzip
 # text, one line per item, grouped by drive so each path is stored once and short:
@@ -12221,10 +12622,10 @@ class TidyMixin(object):
         if any(o["op"] in ("copy", "make", "binrestore") and "PERMANENTLY" in label for o, label, why in ok):
             phrase += " PERMANENTLY"
         try:
-            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], typed_form(phrase), C["x"]))
         except (EOFError, KeyboardInterrupt):
             ans = ""
-        if ans.strip() != phrase:
+        if not typed_ok(ans, phrase):
             print("Cancelled - nothing was changed.")
             return
         HIST_STATE["undo_of"] = b["id"]
@@ -12600,10 +13001,10 @@ class TidyMixin(object):
         if any(cloud_service(x[2]) for x in changing):
             print("  %s" % T.c("meta", "Some are in a cloud-synced folder: the names change in the cloud too."))
         try:
-            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], typed_form(phrase), C["x"]))
         except (EOFError, KeyboardInterrupt):
             ans = ""
-        if ans.strip() != phrase:
+        if not typed_ok(ans, phrase):
             print("Cancelled - nothing was changed.")
             return
         if not self._safepoint_before([(t, sz, None, p) for t, sz, p, new, notes, why in changing]):
@@ -12843,10 +13244,10 @@ class TidyMixin(object):
             return
         phrase = "TWEAK %d" % len(go)
         try:
-            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], typed_form(phrase), C["x"]))
         except (EOFError, KeyboardInterrupt):
             ans = ""
-        if ans.strip() != phrase:
+        if not typed_ok(ans, phrase):
             print("Cancelled - nothing was changed.")
             return
         done = 0
@@ -14321,6 +14722,28 @@ def sidecar_orphans(names):
             if re.sub(r"_\d\d$", "", stem) + ext in others:
                 continue
         out.append((n, base))
+    return out
+
+
+def sidecar_owners(names):
+    """2.2.7: {.xmp name: the photo it belongs to} for one folder's file names (same rules as sidecar_orphans). Where
+    IMG_1.xmp could belong to both IMG_1.NEF and IMG_1.JPG, both are named, the RAW first."""
+    full, stems, out = {}, {}, {}
+    for n in names:
+        if not n.lower().endswith(".xmp"):
+            full[n.lower()] = n
+            stems.setdefault(os.path.splitext(n)[0].lower(), []).append(n)
+    for n in names:
+        if not n.lower().endswith(".xmp"):
+            continue
+        base = n[:-4].lower()
+        stem, ext = os.path.splitext(base)
+        hit = full.get(base) or full.get(re.sub(r"_\d\d$", "", stem) + ext)
+        if hit is None and base in stems:
+            same = [x for x in stems[base] if sift_kind(x)] or stems[base]
+            hit = ", ".join(sorted(same, key=lambda x: (sift_kind(x) != "raw", x.lower()))[:3])
+        if hit:
+            out[n] = hit
     return out
 
 
@@ -15966,7 +16389,10 @@ class LabsMixin(object):
             s.close()
 
     def completenames(self, text, *ignored):
+        text = text.lower()                        # 2.2.7: UN + Tab -> undo
         names = cmd.Cmd.completenames(self, text, *ignored)
+        if not ultra_on():                         # 2.2.7: for experts who looked it up, not offered to everybody
+            names = [n for n in names if n != "ultra"]
         names += [c + " " for c, feature in LABS_COMMANDS.items() if c.startswith(text) and labs_on(feature)]
         return names
 
@@ -16037,8 +16463,8 @@ class LabsMixin(object):
                 "official download page - you install them yourself, and dsize checks and pairs them (sift apps).",
                 "This is experimental: it is still being tried out, so tell Chokepoint Labs what works and what doesn't."):
             print("  " + line)
-        ans = input("Type %s to switch it on (anything else cancels): " % phrase)
-        if ans.strip() != phrase:
+        ans = input("Type %s to switch it on (anything else cancels): " % typed_form(phrase))
+        if not typed_ok(ans, phrase):
             print("Cancelled - nothing changed.")
             return
         if not labs_set(name, True):
@@ -19739,10 +20165,10 @@ class LibraryMixin(object):
             print(T.c("meta", "  MKV files are changed in place by MKVToolNix and read again afterwards."))
         phrase = "TAG %d" % len(plan)
         try:
-            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], typed_form(phrase), C["x"]))
         except (EOFError, KeyboardInterrupt):
             ans = ""
-        if ans.strip() != phrase:
+        if not typed_ok(ans, phrase):
             print("Cancelled - nothing was changed.")
             return
         if not self._safepoint_before([("file", x[1].size, None, x[0]) for x in plan]):
@@ -21017,6 +21443,25 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
         except Exception:
             self.completekey = None                    # no readline (plain Windows Python): no Tab, no message
 
+    def complete(self, text, state):
+        """2.2.7: in Ultra mode the completions see the full line, so Tab works after short forms (f .mp4 x ol + Tab)."""
+        if state != 0 or not ultra_on():
+            return cmd.Cmd.complete(self, text, state)
+        try:
+            import readline
+            raw = readline.get_line_buffer()
+            skip = len(raw) - len(raw.lstrip())
+            line, at = raw.lstrip(), readline.get_begidx() - skip
+            if at > 0:
+                before = self._ultra_line(line[:at]).rstrip() + " "
+                name = self.parseline(before)[0]
+                fn = getattr(self, "complete_" + (name or ""), self.completedefault)
+                self.completion_matches = fn(text, before + line[at:], len(before), len(before) + readline.get_endidx() - skip - at)
+                return self.completion_matches[0] if self.completion_matches else None
+        except Exception:
+            pass
+        return cmd.Cmd.complete(self, text, state)
+
     @staticmethod
     def _complete_tail(cands, line, text, endidx):
         """cands are whole arguments ('Program Files'). readline only replaces the last word, so return the part
@@ -21029,15 +21474,20 @@ rescan changes 1.16: list again only the folders Windows' change journal says ch
 
     def _path_cands(self, arg, dirs_only=True):
         base, _ = os.path.split(arg)
+        look = base                                # 2.2.7: read from the folder and drive on screen, as the commands do
+        if IS_WIN and re.match(r"^[\\/](?![\\/])", base):
+            look = os.path.splitdrive(self.top_node.path())[0] + base
+        elif not (os.path.isabs(base) or base[1:2] == ":"):
+            look = os.path.join(self.cur.path(), base)
         try:
-            names = os.listdir(lp(base or "."))
+            names = os.listdir(lp(look))
         except OSError:
             return []
         out = []
         for n in names:
             full = os.path.join(base, n) if base else n
             try:
-                if os.path.isdir(lp(full)):
+                if os.path.isdir(lp(os.path.join(look, n))):
                     out.append(full + os.sep)
                 elif not dirs_only:
                     out.append(full)
@@ -21550,6 +22000,14 @@ psterm run <command>    the same, and run that command there: psterm run winget 
     def emptyline(self):
         pass
 
+    def parseline(self, line):
+        """2.2.7: commands in any case (UNDO, Copy). Tab completion asks here too, so it works for them as well."""
+        name, arg, line = cmd.Cmd.parseline(self, line)
+        name = name.lower() if name and name != "EOF" else name
+        if name in ULTRA_SHORT and ultra_on():
+            name = ULTRA_SHORT[name]
+        return name, arg, line
+
     def _help_dee(self):
         if not (T.animate and T.faces and T.motion_ok and sys.stdout.isatty() and sys.stdin.isatty()):
             print("%s Dee is safe and dry. (He only falls in when things are moving.)" % (T.mark("done") or "Dee:"))
@@ -21610,6 +22068,9 @@ psterm run <command>    the same, and run that command there: psterm run winget 
         sys.stdout, builtins.input = cap, plain_input
         orig = line
         try:
+            if outer is None and ultra_on():           # 2.2.7: cp 1-3 D:\x f -> copy 1-3 D:\x fast
+                line = orig = self._ultra_line(line)
+                hist_begin(line)
             mw = line.split()
             if mw and mw[0].lower() in ("more", "all") and len(mw) <= 2 and (len(mw) == 1 or mw[1].isdigit()):
                 return self._more_or_all(mw[0].lower(), int(mw[1]) if len(mw) > 1 else None, cap)
@@ -21638,9 +22099,88 @@ psterm run <command>    the same, and run that command there: psterm run winget 
             except Exception:
                 pass
 
+    # --- 2.2.7: Ultra mode (opt-in expert mode; see the notes above ULTRA_CMDS) ---
+    def _ultra_line(self, line):
+        """The full line for a short one; a folder or file here that is really called that keeps its name."""
+        def there(text):
+            text = text.strip().strip('"')
+            if not text:
+                return False
+            try:
+                return os.path.exists(lp(self._dest_path(text)))
+            except (OSError, ValueError):
+                return False
+        return ultra_expand(line, there)
+
+    def do_ultra(self, arg):
+        """ultra [on|off]   expert mode: a short form for every command and option word, and short typed phrases
+                 Made for people who know the normal commands well. Remembered; off to begin with.
+                 cp 1-3 D:\\Trip f  is  copy 1-3 D:\\Trip fast .  Full words go on working, and both can be mixed.
+ultra list [command]   the short forms of every command, or of one with its option words
+ultra <short line>     what it means in full, nothing is done:  ultra cp 1-3 D:\\Trip f
+                 With  help asst on  the second window shows the full command while you type, with its help below.
+                 Names stay names: nothing in a folder, file or search text is changed. An option word counts before
+                 that text or at the very end of the line. A folder that exists always wins, and so does anything in
+                 quotes:  cp 1-3 "Plan f"  copies to the folder Plan f.
+                 Phrases: DELETE 3 is D3, PERMANENTLY DELETE 3 is PD3, MOVE 3 is M3, KEEP 3 K3, UNDO 3 U3, RENAME 3 R3,
+                 TWEAK 3 W3, TAG 3 T3, LOCK 3 FILES L3, EMPTY BIN 3 EB3, END NAME 4120 E4120. READ-ONLY is RO,
+                 EVERYWHERE is EV, OUT OF THE CLOUD is OC. The number must be right; capitals don't matter. The full
+                 phrase works too. Lists, checks and warnings are the same, and the passphrases of lock and seal too."""
+        words = arg.split()
+        a = words[0].lower() if words else ""
+        if a in ("on", "off") and len(words) == 1:
+            if a == "off":
+                save_setting("ultra", None)
+                print("Ultra mode is off. Commands and phrases have their normal length again.")
+                return
+            if ultra_on():
+                print("Ultra mode is on already.")
+                return
+            print("%sUltra mode%s" % (C["b"], C["x"]))
+            print("  For experts: every command gets a short form, and so do the typed phrases that protect your files")
+            print("  (DELETE 3 becomes D3). Lists, checks and warnings stay as they are. Full commands go on working.")
+            try:
+                ok = input("  Switch it on? [y/N] ").strip().lower() in ("y", "yes")
+            except (EOFError, KeyboardInterrupt):
+                ok = False
+            if not ok:
+                print("Cancelled - nothing changed.")
+            elif not save_setting("ultra", "on"):
+                print("%s Could not save the setting in %s." % (T.mark("error"), data_dir()))
+            else:
+                print("%s Ultra mode is on.  ultra list  shows every short form (ux li).  help asst on  shows the full"
+                      " command while you type." % T.mark("ok"))
+            return
+        if a in ("list", "li"):
+            names = [ULTRA_SHORT.get(w.lower(), w.lower()) for w in words[1:2]]
+            if names:
+                fn = getattr(type(self), "do_" + names[0], None)
+                main = names[0] if names[0] in ULTRA_CMDS else next(
+                    (n for n in ULTRA_CMDS if fn is not None and getattr(type(self), "do_" + n, None) is fn), "")
+                rows = ultra_help(main)
+                if not rows:
+                    print("No command called %s." % words[1])
+                for x in rows:
+                    print(x)
+                return
+            names = [n for n in ULTRA_CMDS if n not in LABS_COMMANDS or labs_on(LABS_COMMANDS[n])]
+            names.sort()
+            print("%sShort = full command%s   (ultra list <command> shows its option words)" % (C["b"], C["x"]))
+            wide = max(1, min(5, (term_cols() - 2) // 18))
+            rows = [names[i:i + wide] for i in range(0, len(names), wide)]
+            for r in rows:
+                print("  " + "".join(("%-3s %s" % (ULTRA_CMDS[n], n)).ljust(18) for n in r).rstrip())
+            print("  In lists: lm = limit, as in  f .mp4 lm t s 10")
+            return
+        if words:
+            print("  " + self._ultra_line(arg.strip()))
+            return
+        print("Ultra mode is %s." % ("on" if ultra_on() else "off"))
+        print(T.hint("Use:  ultra on  |  ultra off  |  ultra list [command]  |  help ultra"))
+
     # --- 1.12.5: limit for every list (Chokepoint Labs) ---
     LIMIT_REFUSE = ("delete", "perma", "move", "restore", "goto", "print", "ticked", "open", "show", "play", "hash", "match",
-                    "quit", "exit", "admin", "anim", "glyphs", "zebra", "tips", "apps", "plain", "wt", "terminal", "threads", "bench", "theme", "console",
+                    "quit", "exit", "admin", "anim", "glyphs", "zebra", "tips", "apps", "plain", "wt", "terminal", "threads", "bench", "theme", "console", "ultra",
                     "collect", "bridge", "unbridge", "mkdir", "md", "rename", "ren", "keep", "layout",
                     "sort", "lookup", "whouses", "whouse", "whousing", "close", "end", "seal", "unseal", "hunt", "snap", "export", "copy",
                     "cut", "paste", "undo", "history", "tweak", "lock", "unlock", "safepoint", "renames", "import",
@@ -22016,10 +22556,10 @@ psterm run <command>    the same, and run that command there: psterm run winget 
                   " (Ctrl+Shift+Esc, Run new task: explorer).%s" % (C["danger"], C["x"]))
         phrase = "END %s %d" % (os.path.splitext(name)[0].upper().replace(" ", "_"), u["pid"])
         try:
-            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], typed_form(phrase), C["x"]))
         except (EOFError, KeyboardInterrupt):
             ans = ""
-        if ans.strip() != phrase:
+        if not typed_ok(ans, phrase):
             print("Cancelled - nothing was changed.")
             return
         err = force_end(u)
@@ -23158,6 +23698,75 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
 
     EXC_RE = re.compile(r'"[^"]*"?|(?<!\S)(?:exc|except|exclude|excluding)(?=\s+\S)', re.I)
 
+    FIND_STEPS = ((5 << 20, "5MB"), (1 << 20, "1MB"), (500 << 10, "500KB"), (100 << 10, "100KB"))
+    FIND_LOOK = 3.0                         # seconds find may look for smaller files when no big one matches
+    SIZE_RE = re.compile(r'"[^"]*"?|(?<!\S)(min|max)\s+(\d+(?:\.\d+)?\s*(?:[kmgt]b?|b)?)(?!\S)', re.I)
+
+    def _split_sizes(self, arg):
+        """2.2.7: '.mp4 min 500KB exc old' -> ('.mp4 exc old', bytes or None, bytes or None). A number on its own is MB,
+        as in dupes. Nothing inside quotes counts."""
+        got = {}
+
+        def take(m):
+            if not m.group(1):
+                return m.group()
+            t = m.group(2).replace(" ", "").lower()
+            v = parse_size(t)
+            if v is None:
+                v = float(t[:-1]) if t.endswith("b") else float(t) * (1 << 20)
+            got[m.group(1).lower()] = int(v)
+            return " "
+        rest = self.SIZE_RE.sub(take, arg)
+        return rest.strip(), got.get("min"), got.get("max")
+
+    def _find_on_disk(self, hit, low, high, out, label="looking for files", secs=None):
+        """2.2.7: every file in and below the current folder that hit(name) accepts, low <= size <= high, read from disk
+        now -> (rows, left out by exc, system or app items skipped, folders that can't be read, stopped).
+        Like  ls files deep , it leaves system and app files out. secs: give up after that long (counts as stopped)."""
+        rows, left, skipped, unread, stopped = [], [], 0, 0, False
+        top = self.cur.path()
+        skip_sys = system_reason(top, is_file=False, deep=False) is None    # you went into that folder yourself
+        stack = [lp(top)]
+        job, end = Job(label).start(), time.monotonic() + secs if secs else None
+        try:
+            while stack:
+                if end and time.monotonic() > end:
+                    stopped = True
+                    break
+                try:
+                    it = os.scandir(stack.pop())
+                except OSError:
+                    unread += 1
+                    continue
+                with it:
+                    for e in it:
+                        try:
+                            isdir = e.is_dir(follow_symlinks=False)
+                            if not isdir and not hit(e.name.lower()):
+                                continue
+                            st = e.stat(follow_symlinks=False)
+                            if Scanner.is_link(e, getattr(st, "st_file_attributes", 0), getattr(st, "st_reparse_tag", None)):
+                                continue
+                            if not isdir and not low <= st.st_size <= high:
+                                continue
+                            p = disp(e.path)
+                            if skip_sys and system_reason(p, is_file=not isdir, deep=False):
+                                skipped += 1
+                            elif isdir:
+                                stack.append(e.path)
+                            else:
+                                gone = out and os.path.normcase(p).startswith(tuple(out))
+                                (left if gone else rows).append((st.st_size, st.st_mtime, p))
+                                if len(rows) % 200 == 0:
+                                    job.set(len(rows), e.name)
+                        except OSError:
+                            unread += 1
+        except KeyboardInterrupt:
+            stopped = True
+        finally:
+            job.close()
+        return rows, left, skipped, unread, stopped
+
     def _split_exc(self, arg):
         """2.2.3: '.mp4 exc "old one" exc D:\\x' -> ('.mp4', ['"old one"', 'D:\\x']). The words inside quotes never
         count as the exc word, so  find "my exc file"  still looks for that name."""
@@ -23169,7 +23778,8 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
 
     def _exc_node(self, text):
         """The scanned folder a name (from the current folder) or a path means, or None."""
-        for t in (text, text.lstrip("\\/")):        # \old  is also taken as the folder old in here
+        near = text.lstrip("\\/") if re.match(r"^[\\/](?![\\/])", text) else ""
+        for t in (near, text):                      # \old  is the folder old in here, else the one on this drive
             if t:
                 node = find_node(self.top_node, os.path.join(self.cur.path(), t))
                 if node is not None:
@@ -23207,12 +23817,17 @@ old folders <age>  folders where no file changed for that long (same as: inactiv
                  In this folder and below; * is any text, ? one character. Without * it finds the word anywhere in the
                  name: find setup. Only files the scan lists (10 MB and more). The first 50 are shown, biggest first;
                  print saves all of them. For folders by name use scour, for every file here ls files deep.
+find <pattern> min <size> [max <size>]   files of any size, e.g.  find .jpg min 500KB   find .mp4 min 1MB max 50MB
+                 Below 10 MB dsize looks on the disk itself, so it takes a little longer; system and app files are
+                 then left out, as in ls files deep. find .jpg min 0  finds them all. Goes together with exc.
 find <pattern> exc <folder> [folder ...]   the same, but leave out these folders and everything in them
                  A folder is a name in the folder you are in, or a full path:  find .mp4 exc old_videos
                  Several, with spaces or commas between them:  find .mp4 exc old_videos, D:\\Backup\\Phone
                  If two names could be read as one, put each in quotes:  find .mp4 exc "old videos" "phone"
                  When a folder can't be found, nothing is listed, so a typing mistake never goes unnoticed.
+                 \\old_videos  with a backslash in front is the folder in here too; Tab completes both.
                  except and exclude work too. To look for the word exc itself:  find "my exc file" """
+        arg, low_b, high_b = self._split_sizes(arg)
         pat, parts = self._split_exc(arg)
         out, names = [], []                 # 2.2.3: folders to leave out, as normcased "path\" and as shown
         base = os.path.normcase(self.cur.path()).rstrip("\\/") + os.sep
@@ -23240,17 +23855,50 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
         pat = pat.strip().lower() or "*"
         if not any(ch in pat for ch in "*?"):
             pat = "*" + pat + "*"
-        rows = [b for b in self._big_here() if fnmatch.fnmatch(os.path.basename(b[2]).lower(), pat)]
-        left = []
-        if out:
+        hit = re.compile(fnmatch.translate(pat), re.I).match
+        sized = low_b is not None or high_b is not None
+        low_b, high_b = low_b or 0, float("inf") if high_b is None else high_b
+        if low_b > high_b:
+            print(T.hint("min is bigger than max, so no file can match. Example:  find .mp4 min 500KB max 50MB"))
+            return
+        left, skipped, unread, stopped = [], 0, 0, False
+        on_disk = sized and low_b < self.sc.min_bytes
+        if on_disk:
+            rows, left, skipped, unread, stopped = self._find_on_disk(hit, low_b, high_b, out)
+        else:
+            rows = [b for b in self._big_here() if low_b <= b[0] <= high_b and hit(os.path.basename(b[2]).lower())]
+        if out and not on_disk:
             keep = []
             for r in rows:
                 (left if os.path.normcase(r[2]).startswith(tuple(out)) else keep).append(r)
             rows = keep
         rows.sort(reverse=True)
-        self.remember('find %s in %s%s' % (pat, self.cur.path(), " exc " + ", ".join(names) if names else ""),
+        said = "".join(" %s %s" % (w, hs(v)) for w, v in (("min", low_b), ("max", high_b)) if sized and 0 < v < float("inf"))
+        self.remember('find %s%s in %s%s' % (pat, said, self.cur.path(), " exc " + ", ".join(names) if names else ""),
                       [('file', a, b, c) for a, b, c in rows])
-        print("%s%d matches, %s total%s" % (C["b"], len(rows), hs(sum(r[0] for r in rows)), C["x"]))
+        print("%s%d matches%s, %s total%s" % (C["b"], len(rows), (" (%s)" % said.strip()) if said else "",
+                                             hs(sum(r[0] for r in rows)), C["x"]))
+        if stopped:
+            print("  %s" % T.c("warn", "Stopped with Ctrl+C - the list has the files found so far."))
+        notes = (["%s system/app files or folders skipped - go into such a folder to search it" % "{:,}".format(skipped)]
+                 if skipped else []) + (["%d unreadable" % unread] if unread else [])
+        if notes:
+            print(T.c("meta", "  (%s)" % "; ".join(notes)))
+        if not rows and not sized:                  # 2.2.7: 0 matches although smaller files have that name
+            small, _, _, _, cut = self._find_on_disk(hit, 0, self.sc.min_bytes - 1, out, "looking at smaller files too",
+                                                     self.FIND_LOOK)
+            again = "find %s min " % (arg.strip() or "*")
+            if small:
+                print(T.hint("  None of %s or more, but %s%s smaller file%s match%s (%s). To list %s:  %s0" % (
+                    hs(self.sc.min_bytes), "at least " if cut else "", "{:,}".format(len(small)),
+                    "" if len(small) == 1 else "s", "es" if len(small) == 1 else "", hs(sum(r[0] for r in small)),
+                    "it" if len(small) == 1 else "them", again)))
+                fits = next((w for v, w in self.FIND_STEPS if any(r[0] >= v for r in small)), None)
+                if fits and len(small) > 1:
+                    print(T.hint("  Or only the bigger ones, e.g.  %s%s" % (again, fits)))
+            elif cut:
+                print(T.hint("  Only files of %s or more were searched in full. Smaller ones too:  %s0" % (
+                    hs(self.sc.min_bytes), again)))
         if names:
             print(T.c("meta", "  (left out %d more, %s, in: %s)" % (len(left), hs(sum(r[0] for r in left)),
                                                                    ", ".join(names))))
@@ -23269,7 +23917,14 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
                 return []
             tail = re.split(r'"\s+|,\s*', line[m.end():endidx])[-1].lstrip().lstrip('"')
             for d in (tail, text.lstrip('"')):      # the whole name so far, else a new folder after a space
-                cands = self._path_cands(d) if any(ch in d for ch in "\\/:") else [k + os.sep for k in self.cur.children]
+                if re.match(r"^[\\/](?![\\/])", d):     # 2.2.7: \old = the folder old in here, else on this drive
+                    cands = [d[0] + c for c in (self._path_cands(d[1:]) if any(ch in d[1:] for ch in "\\/") else
+                                                [k + os.sep for k in self.cur.children])]
+                    if not any(c.lower().startswith(d.lower()) for c in cands):
+                        cands = self._path_cands(d)
+                else:
+                    cands = self._path_cands(d) if any(ch in d for ch in "\\/:") else [
+                        k + os.sep for k in self.cur.children]
                 off = len(d) - len(text.lstrip('"'))
                 got = [c[off:] for c in cands if c.lower().startswith(d.lower())]
                 if got:
@@ -23339,19 +23994,21 @@ find <pattern> exc <folder> [folder ...]   the same, but leave out these folders
 
     def do_hogs(self, arg):
         """hogs         check well-known space hogs (temp, caches, installers, updates)
-hogs xmp [clear] list the .xmp sidecars in the whole scan whose photo is gone; clear also deletes them (2.2.5)
+hogs xmp         every .xmp sidecar in the whole scan, with its photo;  hogs xmp orphans  only those whose photo is gone
                  A numbered list of the usual places that hold more than 50 MB, each with advice on how to clear it.
                  Scan a whole drive first. Nothing is deleted; show <#> opens the place in Explorer.
-                 hogs xmp clear  goes on to the usual delete: the full list, then the typed phrase, then the Recycle
-                 Bin (add  perma  to skip the Bin). Only here and below:  hogs xmp here clear.
+                 hogs xmp orphans clear  goes on to the usual delete: the full list, then the typed phrase, then the
+                 Recycle Bin (add  perma  to skip the Bin). Only here and below:  hogs xmp here orphans clear.
                  It is the same as  sidecars all  (help sidecars)."""
         words = arg.split()
+        if words and words[0].lower() in ("orphan", "orphans"):
+            words = ["xmp"] + words
         if words and words[0].lower() in ("xmp", ".xmp", "sidecar", "sidecars"):
             low = [w.lower() for w in words[1:]]
             scoped = any(w in ("in", "here", "all", "everything", "scan") for w in low)
             return self.do_sidecars(" ".join(([] if scoped else ["all"]) + words[1:]))
         if words:
-            print(T.hint("Use:  hogs  |  hogs xmp  |  hogs xmp clear"))
+            print(T.hint("Use:  hogs  |  hogs xmp  |  hogs xmp orphans  |  hogs xmp orphans clear"))
             return
         found = self._hogs_found()
         rows = []
@@ -23364,7 +24021,7 @@ hogs xmp [clear] list the .xmp sidecars in the whole scan whose photo is gone; c
         if not found:
             print("  Nothing over 50 MB in the usual places%s." % ("" if self._hogs_users else
                                                                    " (scan a whole drive for this check)"))
-        print(T.hint("  Left-behind .xmp photo sidecars:  hogs xmp  lists them,  hogs xmp clear  deletes them too."))
+        print(T.hint("  .xmp photo sidecars whose photo is gone:  hogs xmp orphans  lists them,  hogs xmp orphans clear  deletes them."))
 
     def do_info(self, arg):
         """info         scan summary
@@ -24576,7 +25233,8 @@ hogs xmp [clear] list the .xmp sidecars in the whole scan whose photo is gone; c
         """ticked [file.txt]   load the items you ticked [x] in a print checklist (default: newest one)"""
         fn = arg.strip().strip('"')
         if not fn:
-            txts = glob.glob(os.path.join(reports_dir(), "*.txt"))
+            txts = [x for x in glob.glob(os.path.join(reports_dir(), "*.txt"))
+                    if not os.path.basename(x).startswith("dsize-help-")]          # print help is no checklist
             if not txts:
                 print("No checklists in %s yet - use print first." % reports_dir())
                 return
@@ -24958,10 +25616,10 @@ hogs xmp [clear] list the .xmp sidecars in the whole scan whose photo is gone; c
                 return False
             return True
         try:
-            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], typed_form(phrase), C["x"]))
         except (EOFError, KeyboardInterrupt):
             ans = ""
-        if ans.strip() != phrase:
+        if not typed_ok(ans, phrase):
             print("Cancelled - nothing was changed.")
             return False
         return self._safepoint_before(items)      # 1.17: safepoint auto (off unless you turned it on)
@@ -25414,7 +26072,8 @@ move <#s|all>    no folder: to a holding folder <drive>\\_dsize_moved\\<date_tim
         """copy <#s|all|mem> [to] <folder>   copy items from the last list into that folder (one line)
                  copy 1-3 D:\\New folder   copy 4 here   copy mem to "E:\\Backup 2026"
                  Every copy is read back and checked (SHA-256); nothing there is ever overwritten. Asks y/N.
-                 ... tree | fast   keep original paths | check sizes only
+                 ... tree | fast   keep original paths | check sizes only (how much time that saves depends on the
+                 drives: little when the writing is what takes long)
 copy <#s>        no folder: remember them for  paste  (go to another folder, type  paste)"""
         sel, dest = self._split_dest(arg)
         if dest:
@@ -27754,8 +28413,11 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         return "kept", ("original deleted" if perm else "original in the Recycle Bin") + ("; " + note if note else "")
 
     def _carry_tip(self, plan, shas, dest, move, fast, stamp, total, keep=False):
-        """2.2.6: arm Dee's tip for a slow copy, move or keep. Measured: without reading every copy back, big files
-        copy about 3 times as fast, small ones hardly faster; on one drive a move is a rename."""
+        """2.2.6: arm Dee's tip for a slow copy, move or keep. 2.2.7: what  fast  saves differs a lot between PCs (from
+        next to nothing to two thirds), so it is measured in this very copy and only named when it is worth it.
+        On one drive a move is a rename."""
+        global COPY_CLOCK
+        COPY_CLOCK = clock_ = CopyClock()
         if not plan or (HIST_STATE.get("cmd") or "").split(None, 1)[:1] not in (
                 ["copy"], ["move"], ["collect"], ["keep"], ["paste"], ["mem"]):       # shelve: no fast way
             return
@@ -27769,10 +28431,11 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
             return
         verb = "move" if move else "copy"
         how = typed_with("fast", ("copy", "move", "collect"), "%s <#s> to %s fast" % (verb, dest), last=True)
-        SlowTip.arm(how, "next time, don't read every copy back. With big files that is up to 3 times as fast.",
+        SlowTip.arm(how, clock_.gain,
                     "only the sizes are compared, so a copy damaged on the way is not noticed" +
                     (", and the originals are removed after that." if move else "."),
-                    None if not move else lambda: not same_volume(plan[-1][3], existing_parent(dest)))
+                    clock_.worth if not move else
+                    lambda: not same_volume(plan[-1][3], existing_parent(dest)) and clock_.worth())
 
     def _collect_run(self, *args, **kw):
         self.one_hold = HoldCtrlC()              # 2.2.2: _collect_one turns it on when it starts to remove originals
@@ -28458,10 +29121,10 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
               % (C["b"], "{:,}".format(len(items)), hs(total), C["x"]))
         phrase = "EMPTY BIN %d" % len(items)
         try:
-            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], phrase, C["x"]))
+            ans = input("%sType  %s  to go ahead (anything else cancels): %s" % (C["danger"], typed_form(phrase), C["x"]))
         except (EOFError, KeyboardInterrupt):
             ans = ""
-        if ans.strip() != phrase:
+        if not typed_ok(ans, phrase):
             print("Cancelled - nothing was changed.")
             return
         t0, still = time.time(), []
@@ -29857,24 +30520,33 @@ last list        the recent batches  |  last <batch>  one of them (e.g. last 202
         print(T.hint("Next: show 1 | delete 1-5 or delete all (Recycle Bin, typed confirmation) | print"))
 
     def do_sidecars(self, arg):
-        """sidecars [here|all|in <#|folder>] [system] [n]   .xmp files left behind by photos that are gone (2.2.5)
-sidecars clear [here|all|in <#|folder>] [perma]   list them and go on to the usual delete (typed phrase)
+        """sidecars [here|all|in <#|folder>] [system] [n]   every .xmp file here and below, with the photo it belongs to
+sidecars orphans [here|all|in <#|folder>]   only the ones whose photo is gone
+sidecars orphans clear [...] [perma]   list those and go on to the usual delete (typed phrase)
                  Photo programs, and  sift xmp on,  keep ratings and edits in a small file next to the photo:
-                 IMG_1.xmp or IMG_1.JPG.xmp. When the photo is deleted, that file stays. This lists only the ones with
-                 no photo left in the same folder; the sidecars of photos you kept are never listed.
-                 A sidecar also counts as left behind when its photo was moved to another folder without it.
+                 IMG_1.xmp or IMG_1.JPG.xmp. When the photo is deleted or moved without it, that file stays: an orphan.
+                 An orphan has no photo left in the same folder. Only orphans are ever cleared, never the sidecar of a
+                 photo you kept.
                  Left out: Lightroom and Camera Raw presets, .xmp files that can't be read or are online-only, and
                  Windows and program folders (add  system  to look there too).
                  A row marked  edits?  was written by another program and may hold edits; the rest hold only a
-                 dsize rating. Default: the folder you are in and below. Clean up with  delete all  or  delete 1-5
-                 (Recycle Bin, the usual typed phrase). From  hogs :  hogs xmp , hogs xmp clear  (whole scan). To get deleted photos back later, restore both."""
-        sw = {"clear": "clear", "clean": "clear", "delete": "clear", "perma": "perma"}
+                 dsize rating. Default: the folder you are in and below.
+                 To get deleted photos back later, restore both the photo and its .xmp file.
+                 sidecar and orphan work too. For the whole scan:  hogs xmp , hogs xmp orphans [clear]"""
+        sw = {"clear": "clear", "clean": "clear", "delete": "clear", "perma": "perma", "orphan": "orphans",
+              "orphans": "orphans"}
         words, given = arg.split(), set()
         while words and words[-1].lower() in sw:       # after the folder's name (quote a name that ends in one)
             given.add(sw[words.pop().lower()])
         k = [w.lower() for w in words].index("in") if "in" in [w.lower() for w in words] else len(words)
         given.update(sw[w.lower()] for w in words[:k] if w.lower() in sw)
         words = [w for w in words[:k] if w.lower() not in sw] + words[k:]
+        lost_only = "orphans" in given
+        if given and not lost_only:                    # 2.2.7: never clear sidecars that still have their photo
+            print(T.hint("Only orphans can be cleared, the .xmp files whose photo is gone:  sidecars orphans clear"
+                         "   (list them first:  sidecars orphans)"))
+            return
+        wants = given - {"orphans"}
         scope, rest = self._scope_words(words, "here")
         if scope is None:
             return
@@ -29885,11 +30557,12 @@ sidecars clear [here|all|in <#|folder>] [perma]   list them and go on to the usu
             elif w.lower() in ("system", "sys", "apps"):
                 system = True
             else:
-                print(T.hint("sidecars takes: here, all, in <#|folder>, clear, system and a number - e.g.  sidecars all"))
+                print(T.hint("sidecars takes: orphans, clear, here, all, in <#|folder>, system and a number - e.g."
+                             "  sidecars all   sidecars orphans"))
                 return
         limit = self._cap(limit)
         top = scope.path()
-        rows, kinds, left, unread, skipped, kept, stopped = [], {}, {}, 0, 0, 0, False
+        rows, kinds, photo, left, unread, skipped, kept, stopped = [], {}, {}, {}, 0, 0, 0, False
         stack = [lp(top)]
         job = Job("looking for sidecars").start()
         try:
@@ -29924,9 +30597,10 @@ sidecars clear [here|all|in <#|folder>] [perma]   list them and go on to the usu
                     stack.append(e.path)
                 if not stats:
                     continue
-                lost = sidecar_orphans(names)
+                lost = set(n for n, _ in sidecar_orphans(names))
                 kept += len(stats) - len(lost)
-                for name, _ in lost:
+                whose = {} if lost_only else sidecar_owners(names)
+                for name in lost if lost_only else stats:
                     e = stats[name]
                     p = disp(e.path)
                     try:
@@ -29946,6 +30620,8 @@ sidecars clear [here|all|in <#|folder>] [perma]   list them and go on to the usu
                         left[why] = left.get(why, 0) + 1
                         continue
                     kinds[p] = kind
+                    if name not in lost:
+                        photo[p] = whose.get(name) or "?"
                     rows.append(("file", st.st_size, st.st_mtime, p))
                     if len(rows) % 100 == 0:
                         job.set(len(rows), name)
@@ -29957,7 +30633,7 @@ sidecars clear [here|all|in <#|folder>] [perma]   list them and go on to the usu
         if stopped:
             print("  %s" % T.c("warn", "Stopped with Ctrl+C - the list has the files found so far."))
         notes = []
-        if kept:
+        if kept and lost_only:
             notes.append("%s with their photo still there, not listed" % T.count(kept))
         if left:
             notes.append("left out: " + ", ".join("%s: %d" % (k, left[k]) for k in sorted(left)))
@@ -29965,9 +30641,19 @@ sidecars clear [here|all|in <#|folder>] [perma]   list them and go on to the usu
             notes.append(skip_note(skipped, "system/app folders"))
         if unread:
             notes.append("%d folder%s that can't be read" % (unread, "" if unread == 1 else "s"))
-        self.remember("sidecars without a photo in %s" % top, rows)
+        gone = len(rows) - len(photo)
+        self.remember("sidecars %sin %s" % ("without a photo " if lost_only else "", top), rows)
         if not rows:
-            print("  %s no .xmp files without their photo in %s" % (T.mark("done"), top))
+            print("  %s no .xmp %s in %s" % (T.mark("done"), "files without their photo" if lost_only else "sidecars", top))
+        elif not lost_only:
+            print("%s%s .xmp sidecar%s in and below %s, %s: %s with %s photo, %s%s" % (
+                C["b"], T.count(len(rows)), "" if len(rows) == 1 else "s", top, hs(sum(r[1] for r in rows)),
+                "{:,}".format(len(photo)), "its" if len(photo) == 1 else "their",
+                "%s orphan%s (photo gone)" % ("{:,}".format(gone), "" if gone == 1 else "s") if gone else "no orphans", C["x"]))
+            for i, (_, sz, mt, p) in enumerate(rows[:limit], 1):
+                print("%s  %s %s  %s  %s %s" % (
+                    self._rn(i, p, 4), T.size(hs(sz)), T.date(fd(mt)), p, T.g("arrow"),
+                    photo[p] if p in photo else T.c("warn", "orphan, photo gone")))
         else:
             print("%s%s .xmp file%s without %s photo in and below %s, %s%s" % (
                 C["b"], T.count(len(rows)), "" if len(rows) == 1 else "s", "its" if len(rows) == 1 else "their", top,
@@ -29975,19 +30661,33 @@ sidecars clear [here|all|in <#|folder>] [perma]   list them and go on to the usu
             for i, (_, sz, mt, p) in enumerate(rows[:limit], 1):
                 print("%s  %s %s  %-6s  %s" % (self._rn(i, p, 4), T.size(hs(sz)), T.date(fd(mt)),
                                                "edits?" if kinds[p] == "other" else "", p))
+        if rows:
             if len(rows) > limit:
                 print(T.hint("  ... %d more (more | all | print saves the whole list)" % (len(rows) - limit), "meta"))
         if notes:
             print("%s  (%s)%s" % (C["d"], "; ".join(notes), C["x"]))
-        other = sum(1 for k in kinds.values() if k == "other")
+        other = sum(1 for p, k in kinds.items() if k == "other" and p not in photo)
         if other:
             print("  %s" % T.c("warn", "%s written by another program and may hold edits. They are of no use without the photo,"
                                        " but keep them if you may bring it back." % (
                                            "1 was" if other == 1 else "%d were" % other)))
-        if rows and given and not stopped:
-            return self.do_delete("all perma" if "perma" in given else "all")
-        if rows:
+        if rows and wants and not stopped:
+            return self.do_delete("all perma" if "perma" in wants else "all")
+        if gone and not lost_only:
+            print(T.hint("Next: sidecars orphans  lists only the %s whose photo is gone,  sidecars orphans clear  deletes %s"
+                         " | open 1 | print" % ("{:,}".format(gone), "it" if gone == 1 else "them")))
+        elif rows and not lost_only:
+            print(T.hint("Next: open 1 | show 1 | print"))
+        elif rows:
             print(T.hint("Next: delete all  or  delete 1-5 (Recycle Bin, typed confirmation) | open 1 | print"))
+
+    do_sidecar = do_sidecars
+
+    def do_orphans(self, arg):
+        """orphans [clear] [here|all|in <#|folder>]   .xmp files whose photo is gone; the same as  sidecars orphans"""
+        return self.do_sidecars(("orphans " + arg).strip())
+
+    do_orphan = do_orphans
 
     def _sidecars_left(self, gone):
         """2.2.5: after a delete: say so when .xmp files of the deleted photos are still there. Deletes nothing."""
@@ -30011,10 +30711,10 @@ sidecars clear [here|all|in <#|folder>] [perma]   list them and go on to the usu
             return
         here = os.path.normcase(self.cur.path()).rstrip("\\/") + os.sep
         if all((os.path.normcase(d).rstrip("\\/") + os.sep).startswith(here) for d in where):
-            cmd_ = "sidecars"
+            cmd_ = "sidecars orphans"
         else:
-            cmd_ = "sidecars in %s" % where[0] if len(where) == 1 else "sidecars all"
-        print(T.hint("  %d .xmp sidecar%s of %s still there. To list and delete %s:  %s" % (
+            cmd_ = "sidecars orphans in %s" % where[0] if len(where) == 1 else "sidecars orphans all"
+        print(T.hint("  %d .xmp sidecar%s of %s still there. To list %s:  %s" % (
             n, "" if n == 1 else "s", "that photo is" if n == 1 else "those photos are", "it" if n == 1 else "them", cmd_)))
 
     def do_inactive(self, arg):
@@ -31449,6 +32149,9 @@ help asst off   (in the main window) closes the assistant; it also closes when y
             import atexit
             atexit.register(lambda: self.asst and asst_forget(self.asst))
         self.asst = ident
+        live = threading.Thread(target=self._asst_live)
+        live.daemon = True
+        live.start()
         end = time.monotonic() + 10
         while time.monotonic() < end and not asst_alive(ident):
             time.sleep(0.1)
@@ -31466,15 +32169,68 @@ help asst off   (in the main window) closes the assistant; it also closes when y
               % T.mark("ok"))
         print(T.hint("  If your typing goes to the other window, Alt+Tab brings you back here."))
 
-    def _asst_follow(self, line):
-        if self.asst is None:
+    _asst_last = None                 # the line the assistant shows now
+
+    def _asst_follow(self, line, live=False):
+        """Send the help of this line's command to the assistant window; in Ultra mode also the full command.
+        live: the line is still being typed (see _asst_live)."""
+        if self.asst is None or not line.strip() or (line == self._asst_last and not live):
             return
         try:
-            got = self._asst_topic(line)
+            full, ux = line, ultra_on()
+            if ux:
+                full = self._ultra_line(line)
+            got = self._asst_topic(full)
+            first = line.split()[0].lower()
+            if ux and live and len(line.split()) == 1 and not line[-1:].isspace() and first not in ULTRA_SHORT \
+                    and first not in ULTRA_CMDS:
+                near = [n for n in ULTRA_CMDS if n.startswith(first) or ULTRA_CMDS[n].startswith(first)]
+                near = [n for n in near if n not in LABS_COMMANDS or labs_on(LABS_COMMANDS[n])]
+                if near:
+                    got = ("%s ..." % first, "\n".join("%s   %s" % (ULTRA_CMDS[n], n) for n in sorted(near)), "", ())
+                    full = None
             if got:
-                asst_write(self.asst, *got)
+                if ux and len(got) == 4 and full is not None:
+                    name = full.split()[0].lower().lstrip("?") if full.split() else ""
+                    own = ultra_help(name)
+                    if own:
+                        k = 2 if got[2] else 1
+                        got = got[:k] + (got[k] + "\nUltra mode\n" + "\n".join(own),) + got[k + 1:]
+                asst_write(self.asst, *got, full=(line, full) if ux and full is not None else None)
+                self._asst_last = None if live else line
         except Exception:                               # help on the side must never disturb the command itself
             pass
+
+    def _asst_live(self):
+        """Ultra mode with the assistant open: show the full command while the line is being typed. Runs on its own
+        thread and only reads the line from the editor; it prints nothing here."""
+        seen = None
+        while self.asst is not None:
+            time.sleep(0.25)
+            try:
+                rl = sys.modules.get("readline")
+                if self._labs_busy or rl is None or not ultra_on():
+                    seen = None
+                    continue
+                now = rl.get_line_buffer()
+                if now != seen and now.strip():
+                    self._asst_follow(now, live=True)
+                seen = now
+            except Exception:
+                pass
+
+    def _help_text(self, name):
+        """The help of a command as plain text. Commands' own texts are read, not printed and caught: that way the
+        thread of _asst_live never touches the screen's output."""
+        labs = {"tags": TAGS_HELP, "cover": COVER_HELP, "shelve": SHELVE_HELP, "sift": SIFT_HELP}.get(name)
+        if labs:
+            return labs.rstrip()
+        fn = getattr(type(self), "do_" + name, None)
+        if fn is not None and not hasattr(self, "help_" + name) and fn.__doc__:
+            return "\n".join(x.rstrip() for x in fn.__doc__.splitlines()).rstrip()
+        if threading.current_thread() is not threading.main_thread():
+            return None
+        return self._help_capture(self.do_help, name)
 
     def _asst_topic(self, line):
         """(title, help text, rest, names) for the line typed in the main window, or None: leave what is there.
@@ -31506,7 +32262,7 @@ help asst off   (in the main window) closes the assistant; it also closes when y
             name = labs
         elif name != "labs" and not hasattr(self, "do_" + name) and not hasattr(self, "help_" + name):
             return None
-        text = self._help_capture(self.do_help, name)
+        text = self._help_text(name)
         if not text:
             return None
         fn = getattr(type(self), "do_" + name, None)
@@ -31561,6 +32317,9 @@ help asst off   (in the main window) closes the assistant; it also closes when y
                 return cmd.Cmd.do_help(self, arg)
             for line in str(doc).splitlines():
                 builtins.print(T.hint(line))
+            if ultra_on() and name != "ultra":
+                for line in ultra_help(name):
+                    builtins.print("Ultra:  " + line.strip())
             return
         fam = {"Drives": "look", "Rescan": "look", "Navigate": "look", "Tree": "look", "Analyse": "look",
                "Find": "clean", "Clean": "clean", "Compare": "tools", "Memory": "look", "Reports": "tools",
@@ -31597,7 +32356,7 @@ help asst off   (in the main window) closes the assistant; it also closes when y
               " (help limit) | more [n] (the next 20 rows of the list on screen) | all (every row)" % (C["b"], C["x"]))
         print("%sOpen    %s  open <#|path> (default app / folder) | show <#|path> (Explorer, item selected)"
               "   - from any numbered list" % (C["b"], C["x"]))
-        print("%sAnalyse %s  top [n] | old [6m|2y] [n] | find <pattern> [exc <folders>] | ext | age | hogs [xmp [clear]] | offenders | info | diff [n]"
+        print("%sAnalyse %s  top [n] | old [6m|2y] [n] | find <pattern> [min 500KB] [exc <folders>] | ext | age | hogs [xmp [orphans [clear]]] | offenders | info | diff [n]"
               % (C["b"], C["x"]))
         builtins.print(T.c("meta", "-- Find clutter --"))
         print("%sFind    %s  scour <name words> [exact] [in here|#|folder] (folders by name) | inactive <12m|2y> [all]"
@@ -31605,7 +32364,7 @@ help asst off   (in the main window) closes the assistant; it also closes when y
         print("%sClean   %s  empty [all] [near] [system] | dupes [all] [min 1MB] [system] [names|one] | dupes keep <#|old|new|in ..|one|names|all>"
               " | dupes star/unstar <#s> | dupes more | dupes show all | dupes clean/move | similar [all]"
               % (C["b"], C["x"]))
-        print("          sidecars [all] [clear] (.xmp files whose photo is gone; whole scan: hogs xmp)")
+        print("          sidecars [all] (every .xmp file with its photo) | sidecars orphans [clear] (photo gone; whole scan: hogs xmp orphans)")
         print("%sCompare %s  match <#|file> [in <#|folder|here|all>]   (exact copies by SHA-256)" % (C["b"], C["x"]))
         print("%sDocs    %s  docs [pdf|word|excel|ppt|text] [n] [size] [name] [Ny] [new|old|name] [all] [contains <keywords>]"
               % (C["b"], C["x"]))
@@ -31706,8 +32465,9 @@ help asst off   (in the main window) closes the assistant; it also closes when y
                   " (M01 ...: kept covers)")
             print("          shelve music <folder> [by album|artist|albumartist|year] | shelve movies <folder>"
                   " [by title|year|genre]   (help library, or help lib)")
-        print("Other names: big = offenders | colors = colours | ren, renames = rename | whouse, whousing = whouses"
+        print("Other names: big = offenders | colors = colours | ren, renames = rename | whouse, whousing = whouses | sidecar = sidecars | orphan = orphans"
               " | exit, q = quit | welcome (the first-run welcome again)")
+        print("More topics: help space | help limit | help tips | help ultra")
         print("Scanning is read-only. delete/move always show the list and need a typed confirmation.")
 
     def _help_basic(self, print):
