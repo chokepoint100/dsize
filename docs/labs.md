@@ -44,7 +44,7 @@ A auto-advance, ? all keys, Esc pauses (on the page) or closes the window (in mp
 - `sift xmp on` (off by default) also writes a sidecar for each new rating: `IMG_0001.CR3` gets `IMG_0001.xmp`.
   When RAW and JPEG are rated separately, that file belongs to the RAW and the JPEG gets `IMG_0001.JPG.xmp`.
   It keeps anything else already in the file. `sift xmp write` adds sidecars for photos rated before.
-- Deleted photos leave their sidecars behind. `sidecars` lists those, `sidecars clear` or `hogs xmp clear` deletes them.
+- Deleted photos leave their sidecars behind. `sidecars orphans` lists those, `sidecars orphans clear` or `hogs xmp orphans clear` deletes them.
 - `sift split <folder>` moves keepers there and rejects to a holding folder
   (`<drive>\_dsize_moved\darkroom-rejects-<time>`), each with the usual typed `MOVE n` phrase, verified copy and
   `restore` to undo. Unrated items stay where they are.

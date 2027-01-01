@@ -903,14 +903,14 @@ class TestSidecars(Base):
                 self.put("p/junk.xmp", b"hello")]
         gone = [self.xmp("p/two.xmp"), self.xmp("p/deep/three.CR3.xmp", b"Adobe XMP Core")]
         b = self.browser()
-        self.assertEqual(self.listed(b), ["three.CR3.xmp", "two.xmp"])
+        self.assertEqual(self.listed(b, "sidecars orphans"), ["three.CR3.xmp", "two.xmp"])
         self.assertIn("1 was written by another program", self.out)
         self.assertIn("Lightroom presets: 1", self.out)
         self.assertEqual(self.out.count("edits?"), 1)
         self.run_cmd(b, "delete all perma", "PERMANENTLY DELETE 2")
         self.assertEqual([os.path.exists(p) for p in kept], [True] * 4)
         self.assertEqual([os.path.exists(p) for p in gone], [False] * 2)
-        self.assertEqual(self.listed(b), [])
+        self.assertEqual(self.listed(b, "orphan"), [])
         self.assertIn("no .xmp files without their photo", self.out)
 
     def test_hogs_xmp_covers_the_whole_scan_and_clear_asks_first(self):
@@ -918,15 +918,16 @@ class TestSidecars(Base):
         keep = self.xmp("p/kept.xmp")
         self.put("p/kept.jpg")
         b = self.browser()
-        self.assertIn("hogs xmp clear", self.run_cmd(b, "hogs"))
+        self.assertIn("hogs xmp orphans clear", self.run_cmd(b, "hogs"))
         self.run_cmd(b, "cd p")
-        self.assertEqual(self.listed(b, "hogs xmp"), ["one.xmp", "two.xmp"])
-        self.assertEqual(self.listed(b, "hogs xmp here"), ["one.xmp"])
-        self.run_cmd(b, "hogs xmp clear perma", "no")
+        self.assertEqual(self.listed(b, "hogs xmp"), ["kept.xmp", "one.xmp", "two.xmp"])
+        self.assertEqual(self.listed(b, "hogs sidecar orphan"), ["one.xmp", "two.xmp"])
+        self.assertEqual(self.listed(b, "hogs xmp here orphans"), ["one.xmp"])
+        self.run_cmd(b, "hogs xmp orphans clear perma", "no")
         self.assertTrue(os.path.exists(one) and os.path.exists(two))
-        self.run_cmd(b, "hogs xmp in %s perma clear" % os.path.dirname(two), "PERMANENTLY DELETE 1")
+        self.run_cmd(b, "hogs orphans in %s perma clear" % os.path.dirname(two), "PERMANENTLY DELETE 1")
         self.assertEqual([os.path.exists(p) for p in (one, two)], [True, False])
-        self.run_cmd(b, "hogs xmp clear perma", "PERMANENTLY DELETE 1")
+        self.run_cmd(b, "hogs xmp orphans clear perma", "PERMANENTLY DELETE 1")
         self.assertEqual([os.path.exists(p) for p in (one, keep)], [False, True])
         self.assertIn("Use:  hogs", self.run_cmd(b, "hogs nonsense"))
 
@@ -935,8 +936,25 @@ class TestSidecars(Base):
         b = self.browser()
         with mock.patch.object(dsize, "sidecar_orphans", side_effect=KeyboardInterrupt), \
                 mock.patch.object(b, "do_delete") as d:
-            self.assertIn("Stopped", self.run_cmd(b, "hogs xmp clear"))
+            self.assertIn("Stopped", self.run_cmd(b, "hogs xmp orphans clear"))
         self.assertFalse(d.called)
+
+    def test_every_sidecar_with_its_photo_and_only_orphans_can_be_cleared(self):
+        self.put("p/one.JPG")
+        self.put("p/one.cr3")
+        kept, gone = self.xmp("p/one.xmp"), self.xmp("p/two.xmp")
+        b = self.browser()
+        for line in ("sidecars", "sidecar", "SIDECARS"):
+            self.assertEqual(self.listed(b, line), ["one.xmp", "two.xmp"])
+        self.assertIn("one.cr3, one.JPG", self.out)
+        self.assertIn("orphan, photo gone", self.out)
+        self.assertIn("1 with its photo, 1 orphan", self.out)
+        self.assertIn("Only orphans can be cleared", self.run_cmd(b, "sidecars clear", "DELETE 2"))
+        self.assertTrue(os.path.exists(gone))
+        for line in ("sidecars orphans", "sidecar orphan", "orphans", "orphan here"):
+            self.assertEqual(self.listed(b, line), ["two.xmp"], line)
+        self.run_cmd(b, "sidecar orphan clear perma", "PERMANENTLY DELETE 1")
+        self.assertEqual([os.path.exists(p) for p in (kept, gone)], [True, False])
 
     def test_folder_that_cannot_be_read_lists_nothing_from_it(self):
         self.xmp("p/two.xmp")
@@ -1041,6 +1059,217 @@ class TestFindExclude(Base):
         self.assertEqual(tab("find .mp4 exc old, olde"), ["older" + os.sep])
         self.assertEqual(tab("find .mp4 exc %s" % os.path.join(self.dl, "olde")), [os.path.join(self.dl, "older") + os.sep])
         self.assertEqual(tab("find ol"), [])
+
+    def test_a_folder_here_with_a_slash_in_front(self):
+        def tab(line):
+            text = line.split(" ")[-1]
+            return self.b.complete_find(text, line, len(line) - len(text), len(line))
+        sep = os.sep
+        self.assertEqual(tab("find .mp4 exc %solde" % sep), [sep + "older" + sep])
+        self.assertEqual(tab("find .mp4 exc %sold%sde" % (sep, sep)), [os.path.join(sep + "old", "deep") + sep])
+        self.assertEqual(self.names("find .mp4 exc %solder%s" % (sep, sep)), self.less("four"))
+
+    def test_sizes(self):
+        for name, size in (("s.jpg", 3 * MB), ("m.jpg", 600 * 1024), ("x.jpg", 2000), ("old/y.jpg", 4 * MB)):
+            write(os.path.join(self.dl, *name.split("/")), size)
+        self.assertEqual(self.names("find .jpg min 500KB"), ["m", "s", "y"])
+        self.assertEqual(self.names("find .jpg min 500 KB exc old"), ["m", "s"])
+        self.assertIn("left out 1 more", self.out)
+        self.assertEqual(self.names("find .jpg exc old MIN 500kb"), ["m", "s"])
+        self.assertEqual(self.names("find .jpg min 1mb max 3.5mb"), ["s"])
+        self.assertEqual(self.names("find .jpg max 1mb"), ["m", "x"])
+        self.assertEqual(self.names("find .jpg min 0"), ["m", "s", "x", "y"])
+        self.assertEqual(self.names("find .mp4 min 20mb"), [])
+        self.assertNotIn("smaller", self.out)
+        self.assertEqual(self.names("find .mp4 min 10mb"), self.ALL)
+        self.names("find .mp4 min 5mb max 1mb")
+        self.assertIn("min is bigger than max", self.out)
+        self.names('find "min 5mb"')
+        self.assertIn("0 matches,", self.out)
+
+    def test_nothing_big_but_smaller_files_match(self):
+        write(os.path.join(self.dl, "a.jpg"), 3 * MB)
+        write(os.path.join(self.dl, "b.jpg"), 2000)
+        self.assertEqual(self.names("find .jpg"), [])
+        self.assertIn("2 smaller files match", self.out)
+        self.assertIn("find .jpg min 0", self.out)
+        self.assertIn("find .jpg min 1MB", self.out)
+        self.names("find nosuchname")
+        self.assertNotIn("smaller", self.out)
+        with mock.patch.object(dsize.Browser, "FIND_LOOK", -1):
+            self.names("find .jpg")
+        self.assertIn("Smaller ones too", self.out)
+
+
+# ---------- 2.2.7: capitals, Ultra mode ----------
+class TestCapitals(Base):
+    def test_commands_in_any_case(self):
+        b = self.browser()
+        for line in ("Top 2", "LS", "UNDO", "Ls FILES Deep", "HELP Undo", "SIMILAR HERE", "FIND big MIN 1KB", "TOP LIMIT T S 1"):
+            self.assertNotIn("Unknown command", self.run_cmd(b, line), line)
+        self.run_cmd(b, "TOP")
+        self.run_cmd(b, "PERMA 1", "permanently delete 1")             # the phrase still has to be exact
+        self.assertTrue(os.path.exists(self.big1))
+        self.assertIn("undo", b.completenames("UN"))
+        self.assertEqual(b.parseline("EOF")[0], "EOF")
+
+
+class TestUltra(Base):
+    NO_BIN = True
+
+    def on(self, b):
+        self.assertIn("is on", self.run_cmd(b, "ultra on", "y"))
+
+    def specs(self):
+        def walk(where, spec):
+            yield where, spec
+            for name, (short, sub) in spec.subs.items():
+                for x in walk(where + " " + name, sub):
+                    yield x
+        for name, spec in dsize.ULTRA_ARGS.items():
+            for x in walk(name, spec):
+                yield x
+
+    def test_every_command_has_its_own_short_form(self):
+        by_fn = {}
+        for n in dir(dsize.Browser):
+            if n.startswith("do_") and n != "do_EOF":
+                by_fn.setdefault(getattr(dsize.Browser, n), []).append(n[3:])
+        every = set(x for v in by_fn.values() for x in v) | set(dsize.LABS_COMMANDS) | {"labs"}
+        for names in by_fn.values():
+            self.assertEqual(len([n for n in names if n in dsize.ULTRA_CMDS]), 1, names)
+        self.assertEqual(len(dsize.ULTRA_SHORT), len(dsize.ULTRA_CMDS))
+        for short, full in dsize.ULTRA_SHORT.items():
+            self.assertLessEqual(len(short), 3)
+            self.assertIn(full, every)
+            if short != full and (short, full) != ("q", "quit"):
+                self.assertNotIn(short, every | set(dsize.LABS_ALIASES))
+
+    def test_an_option_word_has_one_meaning(self):
+        means, shorts = {}, {}
+        for where, spec in self.specs():
+            here = {}
+            for d in (spec.lead, spec.sel, spec.words, spec.by, spec.head, {v[0]: k for k, v in spec.subs.items()}):
+                for short, full in d.items():
+                    self.assertEqual(here.setdefault(short, full), full, where)
+                    means.setdefault(short, set()).add(full)
+                    shorts.setdefault(full, set()).add(short)
+        for short, full in dsize.ULTRA_RENAME.items():
+            means.setdefault(short, set()).add(full)
+        alike = [{"changes", "changed"}, {"folder", "folders"}, {"image", "images"}, {"name", "names"}, {"video", "videos"},
+                 {"here", "help"}]
+        for short, full in means.items():
+            self.assertTrue(len(full) == 1 or full in alike, (short, full))
+        for full, short in shorts.items():
+            self.assertEqual(len(short), 1, full)
+
+    def test_full_lines_stay_as_they_are(self):
+        for line in ("copy 1-3 D:\\tiptest2 fast", "find .mp4 exc a  b", "3", "..", "D:\\a f", "dupes keep group 2 copy 3", "nosuch f",
+                     'rename 1-20 replace "a" "b"', "scour f", "mkdir a  f h", "delete review *D here", "lookup f h",
+                     "psterm run cp a f", "find f", 'docs contains a f'):
+            self.assertEqual(dsize.ultra_expand(line), line)
+
+    def test_short_lines(self):
+        for short, full in (
+                ("cp 1-3 D:\\tiptest2 f", "copy 1-3 D:\\tiptest2 fast"),
+                ("CP 1-3 D:\\My a Folder F", "copy 1-3 D:\\My a Folder fast"),
+                ('cp 1-3 "Plan f"', 'copy 1-3 "Plan f"'), ("mv la D:\\Final", "move last D:\\Final"),
+                ("mv 1-3 to D:\\x tr f", "move 1-3 to D:\\x tree fast"), ("cp 4 h", "copy 4 here"),
+                ("dl rv *D h", "delete review *D here"), ("dl f 1-3", "delete fast 1-3"), ("dl a pm", "delete all perma"),
+                ("m rm 3", "mem remove 3"), ("m dl 3", "mem delete 3"), ("rn 3 up", "rename 3 up"),
+                ("rn 1-20 up dry", "rename 1-20 upper dry"), ("rn 1-20 Holiday", "rename 1-20 Holiday"),
+                ("f .mp4 x old_videos mn 500KB", "find .mp4 exc old_videos min 500KB"), ("h cp", "help copy"),
+                ("f .mp4 lm t s 10", "find .mp4 limit t s 10"), ("du kp gr 2 cp 3", "dupes keep group 2 copy 3"),
+                ("em in h", "empty in here"), ("sx or cl", "sidecars orphans clear"), ("hu nw pf Tax a", "hunt new profile Tax a"),
+                ("kp 1-4 D:\\M by ty", "keep 1-4 D:\\M by type"), ("co mv m to D:\\T", "collect move mem to D:\\T"),
+                ("dc wd ct a f x", "docs word contains a f x"), ("cp rv *5 h to E:\\B", "copy review *5 here to E:\\B")):
+            self.assertEqual(dsize.ultra_expand(short), full)
+        self.assertEqual(dsize.ultra_expand("cp 1-3 Plan f", lambda t: t == "Plan f"), "copy 1-3 Plan f")
+
+    def test_phrases(self):
+        for full, short in (("DELETE 3", "D3"), ("PERMANENTLY DELETE 12 READ-ONLY EVERYWHERE", "PD12 RO EV"), ("MOVE 2", "M2"),
+                            ("MOVE 2 OUT OF THE CLOUD", "M2 OC"), ("KEEP 4 PERMANENTLY", "K4 P"), ("LOCK 7 FILES", "L7"),
+                            ("EMPTY BIN 9", "EB9"), ("END WINWORD 4120", "E4120"), ("UNDO 1", "U1"), ("RENAME 5", "R5"),
+                            ("TWEAK 5", "W5"), ("TAG 5", "T5"), ("ENABLE DARKROOM", "EN DAR")):
+            self.assertEqual(dsize.ultra_phrase(full), short)
+            self.assertLessEqual(len(short) * 2, len(full))
+            self.assertFalse(dsize.typed_ok(short, full))               # off: only the full phrase
+        dsize.save_setting("ultra", "on")
+        self.assertTrue(dsize.typed_ok(" d3 ", "DELETE 3"))
+        self.assertTrue(dsize.typed_ok("DELETE 3", "DELETE 3"))
+        for wrong in ("d2", "d", "3", "pd3", "m3", "", "y", "D3 RO"):
+            self.assertFalse(dsize.typed_ok(wrong, "DELETE 3"), wrong)
+        self.assertFalse(dsize.typed_ok("D3", "PERMANENTLY DELETE 3"))
+
+    def test_from_switching_on_to_off(self):
+        b = self.browser()
+        self.assertIn("Unknown command: cp", self.run_cmd(b, "cp 1 x"))
+        self.assertNotIn("ultra", b.completenames("ul"))
+        self.assertIn("Cancelled", self.run_cmd(b, "ultra on", ""))
+        self.assertFalse(dsize.ultra_on())
+        self.on(b)
+        self.run_cmd(b, "t")
+        out = os.path.join(self.tmp, "out")
+        text = self.run_cmd(b, "cp 1-2 %s f" % out, "y")
+        self.assertEqual(sorted(os.listdir(out)), ["big1.bin", "big2.bin"])
+        self.assertEqual(dsize.HIST_STATE["cmd"], "copy 1-2 %s fast" % out)
+        self.run_cmd(b, "t")
+        self.assertIn("Type  PD1  to go ahead", self.run_cmd(b, "pm 1", "D1"))
+        self.assertTrue(os.path.exists(self.big1))
+        self.run_cmd(b, "pm 1", "pd1")
+        self.assertFalse(os.path.exists(self.big1))
+        self.assertIn("copy 1-3 D:\\x fast", self.run_cmd(b, "ux cp 1-3 D:\\x f"))
+        self.assertIn("f fast", self.run_cmd(b, "ux li cp"))
+        self.assertIn("Ultra:", self.run_cmd(b, "h cp"))
+        self.assertTrue(len(self.run_cmd(b, "ultra list").splitlines()) > 10)
+        self.run_cmd(b, "ux off")
+        self.assertIn("Unknown command", self.run_cmd(b, "cp 1 x"))
+
+    def test_hidden_from_the_short_help(self):
+        b = self.browser()
+        self.assertNotIn("ltra", self.run_cmd(b, "help"))
+        self.assertIn("help ultra", self.run_cmd(b, "help adv"))
+
+    def test_assistant_shows_the_full_command(self):
+        b = self.browser()
+        self.on(b)
+        b.asst = "abc"
+        self.addCleanup(setattr, b, "asst", None)
+        b.precmd("cp 1-3 D:\\x f")
+        d = dsize.asst_read(dsize.asst_file("abc"))
+        self.assertEqual(d["full"], ["cp 1-3 D:\\x f", "copy 1-3 D:\\x fast"])
+        text = "\n".join("".join(t for _, t in row) for row in dsize.asst_lines(d, 84))
+        self.assertIn("copy 1-3 D:\\x fast", text)
+        self.assertIn("nothing there is ever", text)
+        self.assertIn("cp = copy", text)
+        b._asst_follow("c", live=True)
+        d = dsize.asst_read(dsize.asst_file("abc"))
+        self.assertIn("cp   copy", d["text"])
+
+    def test_assistant_follows_while_typing(self):
+        b = self.browser()
+        self.on(b)
+        import types
+        line = ["mv 1-3 D:\\x"]
+        fake = types.SimpleNamespace(get_line_buffer=lambda: line[0])
+        with mock.patch.dict(sys.modules, {"readline": fake}):
+            b.asst = "live"
+            t = dsize.threading.Thread(target=b._asst_live)
+            t.daemon = True
+            t.start()
+            want = ["move 1-3 D:\\x", "move 1-3 D:\\x fast"]
+            for full in want:
+                end = time.time() + 5
+                while time.time() < end:
+                    d = dsize.asst_read(dsize.asst_file("live"))
+                    if d and (d.get("full") or ["", ""])[1] == full:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(d["full"][1], full)
+                line[0] += " f"
+            b.asst = None
+            t.join(3)
+            self.assertFalse(t.is_alive())
 
 
 if __name__ == "__main__":
@@ -8311,7 +8540,8 @@ class SpeedTips(Base):
     def _tty(self, b, line, *answers, **kw):
         """Run a line as on a console, with every tip due at once."""
         it, out = iter(answers), Tty()
-        with mock.patch.object(dsize.SlowTip, "AFTER", kw.get("after", 0)), mock.patch.object(dsize.T, "tty", True), \
+        with mock.patch.object(dsize.SlowTip, "AFTER", kw.get("after", 0)), \
+                mock.patch.object(dsize.SlowTip, "AGAIN", 0.05), mock.patch.object(dsize.T, "tty", True), \
                 mock.patch.object(dsize.T, "animate", False), mock.patch.object(dsize.Waiting, "DELAY", 0.05), \
                 mock.patch("builtins.input", lambda p="": next(it, "")), contextlib.redirect_stdout(out):
             b.onecmd(line)
@@ -8376,12 +8606,30 @@ class SpeedTips(Base):
         b = self.browser()
         self.run_cmd(b, "top")
         dest = os.path.join(self.tmp, "out")
-        with self._slow("full_hash", 0.3):
+        with self._slow("full_hash", 0.6), mock.patch.object(dsize.CopyClock, "ENOUGH", 1):
             out = self._tty(b, "copy 1-2 %s" % dest, "y")
         flat = " ".join(out.split())
         self.assertIn("copy 1-2", flat)
         self.assertIn("only the sizes are compared", flat)
+        self.assertIn("% of the time here", flat)
         self.assertEqual(len(os.listdir(dest)), 2)
+
+    def test_copy_tip_only_when_the_check_takes_long(self):
+        c = dsize.CopyClock()
+        self.assertEqual(c.worth(), "later")                   # nothing read back yet
+        c.copied = c.checked = 100 * MB
+        c.copy_s, c.hash_s, c.check_s = 10.0, 0.5, 0.5
+        self.assertFalse(c.worth())
+        c.check_s = 9.0
+        self.assertTrue(c.worth())
+        self.assertIn("about 50%", c.gain())
+        with mock.patch.object(dsize.T, "tty", True), mock.patch.object(dsize.SlowTip, "AFTER", 0):
+            say = ["later"]
+            dsize.SlowTip.arm("x", lambda: "a gain.", "c.", lambda: say[0])
+            self.assertIsNone(dsize.SlowTip.take())
+            self.assertIsNotNone(dsize.SlowTip.now)
+            say[0], dsize.SlowTip.now = True, (0,) + dsize.SlowTip.now[1:]
+            self.assertIn("a gain", dsize.SlowTip.take())
 
     def test_copy_of_small_files_gets_none(self):
         b = self.browser()

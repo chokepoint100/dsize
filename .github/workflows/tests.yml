@@ -45,6 +45,8 @@ jobs:
           smoke/dsize/python/python.exe -I smoke/dsize/dsize.py --version
       - name: Speed of delete and delete fast
         run: python tools/bench_delete.py --files 1000 --in ${{ runner.temp }} --bin
+      - name: Speed of copy and copy fast
+        run: python tools/bench_copy.py --from ${{ runner.temp }}
       - name: Open dsize's own window, change its look, break it
         shell: pwsh
         run: tools/smoke_window.ps1 -App smoke/dsize -Shots shots
