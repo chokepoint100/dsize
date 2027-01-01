@@ -1,9 +1,13 @@
-# dsize – project handover (v2.2.5, 2026-12-30)
+# dsize – project handover (v2.2.6, 2026-12-30)
 
 **What it is:** a disk space auditor for Windows. One Python file, stdlib only, Python 3.11 (3.9-compatible).
 Scanning is read-only; `delete` / `move` change files only after a typed confirmation.
 
 **Files:** `dsize.py` (source) and `dsize-portable-1.18.2.zip` (dsize + `tools/bench_scan.py` + bundled Python 3.11.9 x64 from the official PSF NuGet package, pyreadline3 3.5.6 for Tab completion, launchers `dsize.cmd`, `dsize-admin.cmd`, (1.15) `dsize-hunt.cmd` and (1.17) `dsize-unlock.cmd`, (1.18.1) `dsize-relock.cmd`, README.txt). Previous copy on PC: `C:\myscripts\dsize.py`.
+
+## New in 2.2.6 (speed tips)
+- `SlowTip.arm(how, gain, caveat, when)` right before the work starts (after the question), `SlowTip.off()` when it ends; `onecmd` resets it. `Live` and `Waiting` ask `take()` while they draw. Add a tip only for a way that was measured to be faster. `typed_with(word, verbs, generic)` builds the line from what was typed.
+- Armed in `do_delete`, `_carry_tip` (copy, move, keep), `_dupes_tip` and `scan_tip`. Setting `tips`.
 
 ## New in 2.2.5 (sidecars)
 - `sidecar_orphans(names)`: the .xmp names in one folder's listing without an owner (when in doubt, it has one). `sidecar_type(p)`: dsize / other / preset / no / None. `do_sidecars` walks the disk, not the scan; a folder that can't be read is skipped whole.

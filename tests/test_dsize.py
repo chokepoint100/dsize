@@ -1578,7 +1578,7 @@ class TestRefresh(Base):
     def test_rescan_all_and_at_top(self):
         b = self.browser()
         calls = []
-        with mock.patch.object(dsize, "open_scan", lambda p, load, m: calls.append(p) or (b.top_node, b.sc, None)):
+        with mock.patch.object(dsize, "open_scan", lambda p, load, m, usn=False: calls.append(p) or (b.top_node, b.sc, None)):
             self.run_cmd(b, "cd b")
             self.run_cmd(b, "rescan all")
             self.run_cmd(b, "rescan")              # back at the top after a full rescan: whole scan
@@ -8296,3 +8296,168 @@ class ListsAfterChanges(Base):
         b._tree_add_file(self.big1, 12 * MB, 1)
         dsize.drop_gone(b.sc)
         self.assertEqual([x[2] for x in b.sc.big].count(self.big1), 1)
+
+
+# ---------- 2.2.6: Dee's speed tips ----------
+class SpeedTips(Base):
+    NO_BIN = True
+
+    def setUp(self):
+        super().setUp()
+        dsize.SlowTip.reset()
+        dsize.hist_begin("")
+        self.addCleanup(dsize.SlowTip.reset)
+
+    def _tty(self, b, line, *answers, **kw):
+        """Run a line as on a console, with every tip due at once."""
+        it, out = iter(answers), Tty()
+        with mock.patch.object(dsize.SlowTip, "AFTER", kw.get("after", 0)), mock.patch.object(dsize.T, "tty", True), \
+                mock.patch.object(dsize.T, "animate", False), mock.patch.object(dsize.Waiting, "DELAY", 0.05), \
+                mock.patch("builtins.input", lambda p="": next(it, "")), contextlib.redirect_stdout(out):
+            b.onecmd(line)
+        self.assertIsNone(dsize.SlowTip.now)
+        self.assertEqual(dsize.SlowTip.said, ())
+        return out.getvalue()
+
+    def _slow(self, name, sec=0.4):
+        real = getattr(dsize, name)
+
+        def slow(*a, **k):
+            time.sleep(sec)
+            return real(*a, **k)
+        return mock.patch.object(dsize, name, slow)
+
+    def test_slow_delete_gets_the_same_line_with_fast(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        with self._slow("disk_mark"):
+            out = self._tty(b, "perma 1-2", "PERMANENTLY DELETE 2")
+        self.assertIn("perma fast 1-2", out)
+        self.assertIn("But: files that changed", out)
+        self.assertEqual(out.count("faster way"), 1)
+        self.assertIn("2 of 2 done", out)
+
+    def test_the_tip_comes_every_time_until_tips_off(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        with self._slow("disk_mark"):
+            for _ in range(3):
+                self.assertEqual(self._tty(b, "perma 1", "").count("faster way"), 1)
+            self.run_cmd(b, "tips off")
+            self.assertNotIn("faster way", self._tty(b, "perma 1", ""))
+
+    def test_two_different_tips_in_one_command(self):
+        with mock.patch.object(dsize.T, "tty", True), mock.patch.object(dsize.SlowTip, "AFTER", 0):
+            for how, comes in (("one", True), ("one", False), ("two", True)):
+                dsize.SlowTip.arm(how, "g.", "c.")
+                self.assertEqual(bool(dsize.SlowTip.take()), comes)
+
+    def test_quick_work_fast_way_and_tips_off_say_nothing(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        with self._slow("disk_mark"):
+            self.assertNotIn("faster way", self._tty(b, "perma 1", "", after=10))
+            self.assertNotIn("faster way", self._tty(b, "perma fast 1", ""))
+            self.run_cmd(b, "tips off")
+            self.assertEqual(dsize.load_settings().get("tips"), "off")
+            self.assertNotIn("faster way", self._tty(b, "perma 1", ""))
+        self.run_cmd(b, "tips on")
+        self.assertNotIn("tips", dsize.load_settings())
+
+    def test_bin_delete_tip_only_when_looking_is_the_slow_part(self):
+        b = self.browser()
+        with mock.patch.object(dsize.T, "tty", True), mock.patch.object(dsize.SlowTip, "AFTER", 0):
+            b._delete_tip(False, lambda: False)
+            self.assertIsNone(dsize.SlowTip.take())
+            b._delete_tip(False, lambda: True)
+            self.assertIn("delete fast", dsize.SlowTip.take())
+
+    def test_copy_of_big_files(self):
+        b = self.browser()
+        self.run_cmd(b, "top")
+        dest = os.path.join(self.tmp, "out")
+        with self._slow("full_hash", 0.3):
+            out = self._tty(b, "copy 1-2 %s" % dest, "y")
+        flat = " ".join(out.split())
+        self.assertIn("copy 1-2", flat)
+        self.assertIn("only the sizes are compared", flat)
+        self.assertEqual(len(os.listdir(dest)), 2)
+
+    def test_copy_of_small_files_gets_none(self):
+        b = self.browser()
+        self.run_cmd(b, "ls")
+        with self._slow("full_hash", 0.2):
+            out = self._tty(b, "copy %d %s" % (self.ls_index(b, "b"), os.path.join(self.tmp, "out")), "y")
+        self.assertNotIn("faster way", out)
+
+    def test_dupes_tip_only_when_it_saves_half(self):
+        many = [("s%d" % i, 2 * MB, 1) for i in range(20)] + [("big", 20 * MB, 1)]
+        with mock.patch.object(dsize.T, "tty", True), mock.patch.object(dsize.SlowTip, "AFTER", 0):
+            dsize.hist_begin("dupes all min 1mb")
+            self.addCleanup(dsize.hist_begin, "")
+            dsize.Browser._dupes_tip(many, MB, False)
+            text = " ".join(dsize.SlowTip.take().split())
+            self.assertIn("dupes all min 10mb", text)
+            self.assertIn("1 of 21 files", text)
+            dsize.SlowTip.reset()
+            dsize.Browser._dupes_tip([("b%d" % i, 20 * MB, 1) for i in range(5)], MB, True)
+            self.assertIsNone(dsize.SlowTip.take())
+            dsize.Browser._dupes_tip(many, 200 * MB, False)
+            self.assertIsNone(dsize.SlowTip.take())
+
+    def test_scan_tips(self):
+        with mock.patch.object(dsize.T, "tty", True), mock.patch.object(dsize.SlowTip, "AFTER", 0), \
+                mock.patch.object(dsize, "IS_WIN", True), mock.patch.object(dsize, "SCAN_THREADS", None):
+            dsize.scan_tip("x", 1, True)
+            self.assertIn("rescan changes", dsize.SlowTip.take())
+            dsize.SlowTip.reset()
+            for bus, want in (("NVMe", True), ("SATA", False), ("Storage Spaces", False)):
+                with mock.patch.object(dsize, "disk_info", lambda p: {"bus": bus}):
+                    dsize.scan_tip("x", 1)
+                self.assertEqual("threads 4" in (dsize.SlowTip.take() or ""), want, bus)
+                dsize.SlowTip.reset()
+
+    def test_scan_shows_it_above_the_progress(self):
+        out = Tty()
+        with mock.patch.object(dsize.T, "tty", True), mock.patch.object(dsize.T, "animate", False), \
+                mock.patch.object(dsize.SlowTip, "AFTER", 0), contextlib.redirect_stdout(out):
+            dsize.SlowTip.arm("do this", "it is quick.", "it costs.")
+            with dsize.Job("counting", 10) as j:
+                j.poke(True)
+        self.assertIn("  do this\n", out.getvalue())
+
+    def test_bubble_lines_up(self):
+        for uni in (True, False):
+            with mock.patch.object(dsize.T, "animate", True), mock.patch.object(dsize.T, "faces", True), \
+                    mock.patch.object(dsize.T, "unicode", uni):
+                text = dsize.SlowTip.text("copy 1-300 D:\\" + "long name " * 12, "a gain. " * 9, "a cost. " * 12)
+            rows = text.rstrip("\n").split("\n")
+            self.assertEqual(len(set(dsize.vis_len(x) for x in rows)), 1, text)
+            self.assertLessEqual(dsize.vis_len(rows[0]), dsize.term_cols())
+
+    @unittest.skipUnless(os.environ.get("GITHUB_ACTIONS"), "a measurement for GitHub's machine")
+    def test_the_faster_ways_are_faster(self):
+        d = os.path.join(self.root, "big")
+        for i in range(6):
+            write(os.path.join(d, "f%d.bin" % i), 60 * MB)
+        b = self.browser()
+        took = {}
+        for line, ans in (("copy all %s", "y"), ("copy all %s fast", "y"), ("keep all to %s", "KEEP 6 PERMANENTLY"),):
+            self.run_cmd(b, "cd %s" % d)
+            self.run_cmd(b, "ls files all")
+            t0 = time.time()
+            out = self.run_cmd(b, line % os.path.join(self.tmp, "o%d" % len(took)), ans)
+            took[line] = time.time() - t0
+            self.assertNotIn("Cancelled", out)
+        b = self.browser(os.path.join(self.tmp, "o2"))
+        self.run_cmd(b, "ls files all")
+        t0 = time.time()
+        self.run_cmd(b, "collect move all to %s" % os.path.join(self.tmp, "o3"), "MOVE 6")
+        took["collect move"] = time.time() - t0
+        self.assertEqual(len(os.listdir(os.path.join(self.tmp, "o3"))), 6)
+        sys.stderr.write("\n360 MB in 6 files: %s\n" % ", ".join("%s %.2f s" % x for x in took.items()))
+
+    def test_a_broken_tip_never_stops_the_job(self):
+        with mock.patch.object(dsize.T, "tty", True), mock.patch.object(dsize.SlowTip, "AFTER", 0):
+            dsize.SlowTip.arm("x", "y", "z", lambda: 1 / 0)
+            self.assertIsNone(dsize.SlowTip.take())
